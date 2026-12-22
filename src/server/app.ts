@@ -59,7 +59,7 @@ export function createExpressApp(options: ExpressAppOptions = {}) {
       res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PATCH,DELETE,OPTIONS');
       res.setHeader(
         'Access-Control-Allow-Headers',
-        'Content-Type, Authorization, X-Device-Fingerprint, X-App-Runtime, Idempotency-Key'
+        'Content-Type, Authorization, X-Device-Fingerprint, X-Device-Dna, X-App-Runtime, Idempotency-Key'
       );
       if (req.method === 'OPTIONS') {
         return res.status(204).end();
