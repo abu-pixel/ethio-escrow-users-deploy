@@ -1,0 +1,14 @@
+node_modules
+dist
+dist-admin
+data
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+*.log
+*.pem
+*.key
+*.keystore
+*.jks

@@ -1,0 +1,5180 @@
+import crypto from 'crypto';
+import { Router, type Request, type Response } from 'express';
+import { getAddress, verifyMessage } from 'viem';
+import { z } from 'zod';
+import {
+  generateAuthenticationOptions,
+  generateRegistrationOptions,
+  verifyAuthenticationResponse,
+  verifyRegistrationResponse,
+  type AuthenticationResponseJSON,
+  type RegistrationResponseJSON,
+} from '@simplewebauthn/server';
+import {
+  authRateLimiter,
+  computeCanonicalTermsHash,
+  financialRateLimiter,
+  generateWalletAddress,
+  getDeviceDnaHashFromRequest,
+  getDeviceFingerprintHash,
+  getRequestIp,
+  hashPassword,
+  idempotencyGuard,
+  isEnvAdminEmailConfigured,
+  isEnvAdminPasscodeConfigured,
+  isEnvOwnerSealConfigured,
+  requireActivePlatformAndUser,
+  requireAdmin,
+  requireAdminDeviceBinding,
+  requireAuth,
+  resolveWebAuthnRp,
+  signAdminAuthToken,
+  signAuthToken,
+  strictAdminAuthRateLimiter,
+  verifyAdminAuthToken,
+  verifyEnvAdminEmail,
+  verifyEnvAdminPasscode,
+  verifyEnvOwnerSeal,
+  verifyPassword,
+  verifyWebhookHmac,
+  verifyWebhookSharedSecret,
+  type AuthedAdminRequest,
+  type AuthedRequest,
+} from './security.ts';
+import {
+  buildEtbPaymentMemo,
+  buildReceiptVerificationUrl,
+  extractReferenceFromEthiopianSms,
+  getPlatformDepositAddress,
+  getPublicPaymentCapabilities,
+  verifyOnchainEscrowTx,
+  verifyOnchainWalletBalance,
+} from './payments.ts';
+import {
+  addLinkedDestination,
+  adjustP2POfferLiquidity,
+  allocateOnchainId,
+  applyUserRating,
+  banEntity,
+  banUserAccount,
+  clearAdminAuthStrikes,
+  completeDepositIntent,
+  createDepositIntent,
+  createP2POffer,
+  createUser,
+  creditClaimableBalance,
+  deleteP2POffer,
+  deleteP2POfferByAdmin,
+  deleteUserAccount,
+  executeExternalCryptoTransfer,
+  executeInternalCryptoTransfer,
+  exportAdminDatabase,
+  findAnyP2POfferById,
+  findDepositIntent,
+  findEscrowById,
+  findEscrowByMemoOrId,
+  findGlobalAddressOwner,
+  findP2POfferById,
+  findUserById,
+  findUserByIdentifier,
+  getActiveHoldingAccount,
+  getAdminDatabaseDiagnostics,
+  getAdminPasskeys,
+  getAdminSettings,
+  getClaimableBalances,
+  getPublicStats,
+  getUserFullDossierForAdmin,
+  isDepositTxHashUsedGlobally,
+  isEntityBanned,
+  isOnchainTxHashUsedElsewhere,
+  isProofReferenceUsedElsewhere,
+  issueAdminSession,
+  listActiveAdminSessions,
+  listAllCryptoTransfersForAdmin,
+  listAllEscrows,
+  listAllP2POffersForAdmin,
+  listAllUsersForAdmin,
+  listAllWithdrawalsForAdmin,
+  listBannedEntities,
+  listAllUsers,
+  listCounterparties,
+  listCryptoTransfers,
+  listDepositIntents,
+  listDisputedEscrows,
+  listEscrowsForUser,
+  listFeeRevenues,
+  listLinkedDestinations,
+  listMerchantP2POffers,
+  listP2POffers,
+  listSecurityEvents,
+  listSmsBridgeEventsForAdmin,
+  listSmsBridgeEventsForUser,
+  listWithdrawals,
+  recordAdminAuthStrike,
+  recordFeeRevenue,
+  recordSecurityEvent,
+  recordSmsBridgeEvent,
+  recordUserActivity,
+  removeAdminPasskey,
+  removeLinkedDestination,
+  revokeAdminSession,
+  revokeAllAdminSessions,
+  revokeOtherAdminSessions,
+  saveEscrow,
+  syncStoreFromDisk,
+  toggleP2POfferByAdmin,
+  unbanEntity,
+  updateAdminSettings,
+  updateP2POffer,
+  updateUser,
+  upsertAdminPasskey,
+  withdrawClaimableBalance,
+  withEscrowLock,
+} from './store.ts';
+import {
+  extractCryptoPayloadFromScanOrPaste,
+  isAssetCompatibleWithNetwork,
+  maskCryptoAddress,
+  validateAndNormalizeCryptoAddress,
+} from '../lib/cryptoAddress.ts';
+import { CRYPTO_APP_CATALOG, CRYPTO_NETWORK_CATALOG } from '../types/escrow.ts';
+import {
+  areLikelySamePerson,
+  canonicalizeIdentifier,
+  checkOnePersonConflict,
+  computeIdDocumentBlindHash,
+  computePaymentRailBlindHashes,
+  computePhoneBlindHash,
+  detectScamChatWarning,
+} from './antiFarm.ts';
+import { registerCustomFeatures } from './features/index.ts';
+import type {
+  CryptoAppId,
+  CryptoTransferNetwork,
+  CurrencyCode,
+  DepositIntentRecord,
+  EscrowOrderRecord,
+  EvmChainName,
+  FeeCollectionWallet,
+  LinkedCryptoDestinationRecord,
+  NicheCategory,
+  OperatorHoldingAccount,
+  PaymentRail,
+  PlatformAdminSettings,
+  SettlementMode,
+  UserRecord,
+} from './types.ts';
+
+export const apiRouter = Router();
+
+const NICHE_CATEGORIES: [NicheCategory, ...NicheCategory[]] = [
+  'P2P_CRYPTO_EXCHANGE',
+  'FREELANCE_SOFTWARE',
+  'DESIGN_MEDIA',
+  'ECOMMERCE_GOODS',
+  'REAL_ESTATE_RENTAL',
+  'AUTOMOTIVE_MACHINERY',
+  'AGRICULTURE_COMMODITIES',
+  'DIGITAL_ASSETS_DOMAINS',
+  'LOCAL_SERVICES',
+  'LOGISTICS_FREIGHT',
+  'CUSTOM',
+];
+
+const CURRENCIES: [CurrencyCode, ...CurrencyCode[]] = ['ETB', 'USDT', 'USDC', 'ETH', 'BTC'];
+const PAYMENT_RAILS: [PaymentRail, ...PaymentRail[]] = [
+  'ONCHAIN_VAULT',
+  'TELEBIRR',
+  'CBE_BIRR',
+  'CBE_TRANSFER',
+  'ABYSSINIA',
+  'DASHEN_AMOLE',
+  'AWASH_BIRR',
+  'COOP_BANK',
+  'OROMIA_BANK',
+  'TSEHAY_BANK',
+  'MPESA_ETHIOPIA',
+  'WEGAGEN_BANK',
+  'HIBRET_BANK',
+  'NIB_BANK',
+  'ZEMEN_BANK',
+  'BUNNA_BANK',
+  'BERHAN_BANK',
+  'ABAY_BANK',
+  'ENAT_BANK',
+  'LION_BANK',
+  'ADDIS_BANK',
+  'GLOBAL_BANK',
+  'ZAMZAM_BANK',
+  'HIJRA_BANK',
+  'SHABELLE_BANK',
+  'SINQEE_BANK',
+  'AHADU_BANK',
+  'AMHARA_BANK',
+  'TSIDEY_BANK',
+  'GOH_BETOCH',
+  'GADAA_BANK',
+  'RAMMIS_BANK',
+  'HELLO_CASH',
+  'KACHA',
+  'CHAPA',
+];
+
+function sanitizeUser(u: UserRecord, includeSupportProfile = false) {
+  const base = {
+    id: u.id,
+    identifier: u.identifier,
+    fullName: u.fullName,
+    role: u.role,
+    walletAddress: u.walletAddress,
+    walletVerified: Boolean(u.walletVerified),
+    receivingRails: u.receivingRails || {},
+    kycTier: u.kycTier,
+    totpEnabled: u.totpEnabled,
+    ratingAvg: u.ratingAvg,
+    completedCount: u.completedCount,
+    isFrozen: Boolean(u.isFrozen),
+    frozenReason: u.frozenReason,
+    isBanned: Boolean(u.isBanned),
+    bannedReason: u.bannedReason,
+    bannedAt: u.bannedAt,
+    createdAt: u.createdAt,
+  };
+  if (!includeSupportProfile) {
+    return base;
+  }
+  return {
+    ...base,
+    supportProfile: u.supportProfile
+      ? {
+          phoneNumber: u.supportProfile.phoneNumber,
+          cityRegion: u.supportProfile.cityRegion,
+          telegramHandle: u.supportProfile.telegramHandle,
+          idDocumentType: u.supportProfile.idDocumentType,
+          idNumberRef: u.supportProfile.idNumberRef,
+          supportConsent: u.supportProfile.supportConsent,
+          updatedAt: u.supportProfile.updatedAt,
+        }
+      : {},
+  };
+}
+
+const SupportProfileSchema = z.object({
+  phoneNumber: z.string().max(40).optional(),
+  cityRegion: z.string().max(80).optional(),
+  telegramHandle: z.string().max(60).optional(),
+  idDocumentType: z.enum(['FAYDA', 'PASSPORT', 'DRIVING_LICENSE', 'KEBELE_ID', 'OTHER']).optional(),
+  idNumberRef: z.string().max(80).optional(),
+  supportConsent: z.boolean().optional(),
+});
+
+apiRouter.get('/health', (_req, res) => {
+  res.json({ status: 'ok', service: 'ethio-escrow', stats: getPublicStats() });
+});
+
+apiRouter.get('/p2p/offers', (_req, res) => {
+  res.json({ offers: listP2POffers() });
+});
+
+apiRouter.get('/p2p/my-offers', requireAuth, (req: AuthedRequest, res) => {
+  res.json({ offers: listMerchantP2POffers(req.user!.userId) });
+});
+
+apiRouter.get('/counterparties', (req: AuthedRequest, res) => {
+  res.json({ counterparties: listCounterparties() });
+});
+
+const RegisterSchema = z.object({
+  identifier: z.string().min(4).max(120),
+  fullName: z.string().min(2).max(80),
+  password: z.string().min(8).max(128),
+  role: z.enum(['TRADER', 'MERCHANT']).default('TRADER'),
+  kycTier: z.union([z.literal(0), z.literal(1)]).default(1),
+  supportProfile: SupportProfileSchema.optional(),
+});
+
+const INSTALLED_APP_RUNTIMES = new Set(['installed-pwa', 'native-mobile', 'desktop-app']);
+
+function isInstalledAppRequest(req: Request): boolean {
+  const runtimeHeader = (req.header('x-app-runtime') || '').trim().toLowerCase();
+  return INSTALLED_APP_RUNTIMES.has(runtimeHeader);
+}
+
+apiRouter.post('/auth/register', authRateLimiter, async (req, res) => {
+  if (!isInstalledAppRequest(req)) {
+    return res.status(403).json({
+      error:
+        'No web version exists. Download and install the Ethio-Escrow app on your phone or laptop to register.',
+      appInstallRequired: true,
+    });
+  }
+
+  const parsed = RegisterSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid registration details (Arbitrator role and Tier 2 KYC require Operator approval).' });
+  }
+
+  const { identifier, fullName, password, role, kycTier, supportProfile } = parsed.data;
+  const deviceHash = getDeviceFingerprintHash(req);
+  const deviceDnaHash = getDeviceDnaHashFromRequest(req);
+  const allUsers = listAllUsers();
+
+  const onePersonConflict = checkOnePersonConflict({
+    users: allUsers,
+    identifier,
+    deviceHash,
+    deviceDnaHash,
+    phoneNumber: supportProfile?.phoneNumber,
+    supportProfile,
+  });
+
+  if (onePersonConflict) {
+    await recordSecurityEvent({
+      severity: 'HIGH',
+      type: `ACCOUNT_FARMING_BLOCKED_${onePersonConflict.reasonCode}`,
+      ipAddress: getRequestIp(req),
+      deviceFingerprintHash: deviceHash,
+      path: req.originalUrl,
+      details: `Blocked duplicate registration (${onePersonConflict.reasonCode}) for ${identifier.trim()}.`,
+      actionTaken: 'BLOCKED',
+    });
+    return res.status(409).json({
+      error: onePersonConflict.message,
+      reasonCode: onePersonConflict.reasonCode,
+      onePersonLock: true,
+    });
+  }
+
+  const now = new Date().toISOString();
+  const { hash, salt } = hashPassword(password);
+  const phoneHash = computePhoneBlindHash(supportProfile?.phoneNumber || identifier);
+  const idDocumentHash = computeIdDocumentBlindHash(supportProfile);
+  const newUser: UserRecord = {
+    id: 'usr_' + crypto.randomUUID().slice(0, 12),
+    identifier: identifier.trim(),
+    canonicalIdentifier: canonicalizeIdentifier(identifier),
+    fullName: fullName.trim(),
+    role,
+    walletAddress: generateWalletAddress(),
+    registeredDeviceHash: deviceHash,
+    deviceDnaHash,
+    identityHashes: {
+      phoneHash: phoneHash || undefined,
+      idDocumentHash: idDocumentHash || undefined,
+      paymentRailHashes: [],
+    },
+    supportProfile: supportProfile
+      ? {
+          phoneNumber: supportProfile.phoneNumber?.trim() || undefined,
+          cityRegion: supportProfile.cityRegion?.trim() || undefined,
+          telegramHandle: supportProfile.telegramHandle?.trim() || undefined,
+          idDocumentType: supportProfile.idDocumentType,
+          idNumberRef: supportProfile.idNumberRef?.trim() || undefined,
+          supportConsent: Boolean(supportProfile.supportConsent),
+          updatedAt: now,
+        }
+      : undefined,
+    kycTier,
+    totpEnabled: false,
+    passwordHash: hash,
+    passwordSalt: salt,
+    tokenVersion: 1,
+    ratingAvg: 5.0,
+    completedCount: 0,
+    lastLoginAt: now,
+    lastLoginIp: getRequestIp(req),
+    loginCount: 1,
+    deviceResetCount: 0,
+    createdAt: now,
+  };
+
+  recordUserActivity(
+    newUser,
+    'REGISTER',
+    `Created account as ${role} (${identifier.trim()})`,
+    getRequestIp(req)
+  );
+  await createUser(newUser);
+  const token = signAuthToken(newUser);
+  return res.status(201).json({ token, user: sanitizeUser(newUser, true) });
+});
+
+const LoginSchema = z.object({
+  identifier: z.string().min(4).max(120),
+  password: z.string().min(1).max(128),
+});
+
+apiRouter.post('/auth/login', authRateLimiter, (req, res) => {
+  if (!isInstalledAppRequest(req)) {
+    return res.status(403).json({
+      error:
+        'No web version exists. Open the downloaded Ethio-Escrow app on your phone or laptop.',
+      appInstallRequired: true,
+    });
+  }
+
+  const parsed = LoginSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid credentials format.' });
+  }
+
+  const user = findUserByIdentifier(parsed.data.identifier);
+  if (!user || !user.passwordHash || !verifyPassword(parsed.data.password, user.passwordSalt, user.passwordHash)) {
+    return res.status(401).json({ error: 'Invalid identifier or password.' });
+  }
+
+  const ban = isEntityBanned({
+    ip: getRequestIp(req),
+    deviceHash: getDeviceFingerprintHash(req),
+    userId: user.id,
+  });
+  if (user.isBanned || ban) {
+    return res.status(403).json({
+      error: `Account permanently banned (${user.bannedReason || ban?.reason || 'Security policy violation'}).`,
+      banned: true,
+    });
+  }
+
+  const token = signAuthToken(user);
+  // Lazily bind canonical identity & device lock on returning accounts (only if unclaimed)
+  const loginDeviceHash = getDeviceFingerprintHash(req);
+  const loginDeviceDna = getDeviceDnaHashFromRequest(req);
+  const loginIp = getRequestIp(req);
+  if (!user.canonicalIdentifier) {
+    user.canonicalIdentifier = canonicalizeIdentifier(user.identifier);
+  }
+  const otherUsers = listAllUsers().filter((u) => u.id !== user.id);
+  if (loginDeviceHash && !user.registeredDeviceHash && !otherUsers.some((u) => u.registeredDeviceHash === loginDeviceHash)) {
+    user.registeredDeviceHash = loginDeviceHash;
+  }
+  if (loginDeviceDna && !user.deviceDnaHash && !otherUsers.some((u) => u.deviceDnaHash === loginDeviceDna)) {
+    user.deviceDnaHash = loginDeviceDna;
+  }
+  user.lastLoginAt = new Date().toISOString();
+  user.lastLoginIp = loginIp;
+  user.loginCount = (user.loginCount || 0) + 1;
+  recordUserActivity(user, 'LOGIN', 'Signed in to the app', loginIp);
+  void updateUser(user).catch(() => undefined);
+  return res.json({ token, user: sanitizeUser(user, true) });
+});
+
+const SandboxSchema = z.object({
+  persona: z.enum(['CLIENT', 'MERCHANT', 'ARBITRATOR']).default('CLIENT'),
+});
+
+/**
+ * Issues a preview workspace session strictly when enabled by the Operator Admin.
+ */
+apiRouter.post('/auth/sandbox', authRateLimiter, async (req, res) => {
+  if (!isInstalledAppRequest(req)) {
+    return res.status(403).json({
+      error:
+        'No web version exists. Open the installed Ethio-Escrow app on your phone or laptop.',
+      appInstallRequired: true,
+    });
+  }
+
+  const settings = getAdminSettings();
+  if (!settings.allowSandboxDemo) {
+    return res.status(403).json({
+      error: 'Instant demo accounts are disabled in production mode. Please sign in or create your own verified account.',
+    });
+  }
+
+  const parsed = SandboxSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid persona selection.' });
+  }
+
+  const personaMap = {
+    CLIENT: 'usr_client_selam',
+    MERCHANT: 'usr_merchant_addisfx',
+    ARBITRATOR: 'usr_arb_council',
+  } as const;
+
+  const user = findUserById(personaMap[parsed.data.persona]);
+  if (!user) {
+    return res.status(404).json({ error: 'Persona profile unavailable.' });
+  }
+
+  const ban = isEntityBanned({
+    ip: getRequestIp(req),
+    deviceHash: getDeviceFingerprintHash(req),
+    userId: user.id,
+  });
+  if (user.isBanned || ban) {
+    return res.status(403).json({
+      error: `Account permanently banned (${user.bannedReason || ban?.reason || 'Security policy violation'}).`,
+      banned: true,
+    });
+  }
+
+  const token = signAuthToken(user);
+  return res.json({ token, user: sanitizeUser(user, true) });
+});
+
+apiRouter.get('/auth/me', requireAuth, (req: AuthedRequest, res) => {
+  const user = findUserById(req.user!.userId);
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  return res.json({
+    user: sanitizeUser(user, true),
+    claimableBalances: getClaimableBalances(user.id),
+    withdrawals: listWithdrawals(user.id),
+  });
+});
+
+apiRouter.delete('/auth/me', requireAuth, async (req: AuthedRequest, res: Response) => {
+  const user = findUserById(req.user!.userId);
+  if (!user) return res.status(404).json({ error: 'User not found' });
+
+  const userEscrows = listEscrowsForUser(user.id);
+  const activeEscrows = userEscrows.filter(
+    (e) => e.status === 'CREATED' || e.status === 'FUNDED' || e.status === 'PROOF_SUBMITTED' || e.status === 'DISPUTED'
+  );
+  if (activeEscrows.length > 0) {
+    return res.status(409).json({
+      error: `Complete or cancel your ${activeEscrows.length} active escrow(s) before deleting your account.`,
+    });
+  }
+
+  const balances = getClaimableBalances(user.id);
+  const hasFunds = Object.values(balances).some((v) => (v || 0) > 0);
+  if (hasFunds) {
+    return res.status(409).json({
+      error: 'Please withdraw your remaining claimable balances before deleting your account.',
+    });
+  }
+
+  await deleteUserAccount(user.id);
+  return res.json({ deleted: true });
+});
+
+const KycPinSchema = z.object({
+  kycTier: z.union([z.literal(0), z.literal(1)]).optional(),
+  enablePin: z.string().regex(/^\d{6}$/).optional(),
+  disablePin: z.boolean().optional(),
+  walletAddress: z.string().regex(/^0x[a-fA-F0-9]{40}$/).optional(),
+  receivingRails: z
+    .object({
+      telebirr: z.string().max(80).optional(),
+      cbeBirr: z.string().max(80).optional(),
+      cbeAccount: z.string().max(80).optional(),
+      abyssinia: z.string().max(80).optional(),
+      dashen: z.string().max(80).optional(),
+      awash: z.string().max(80).optional(),
+      coopBank: z.string().max(80).optional(),
+      oromiaBank: z.string().max(80).optional(),
+      tsehayBank: z.string().max(80).optional(),
+      mpesa: z.string().max(80).optional(),
+      otherBanks: z.record(z.enum(PAYMENT_RAILS), z.string().max(80)).optional(),
+    })
+    .optional(),
+  supportProfile: SupportProfileSchema.optional(),
+});
+
+apiRouter.post('/auth/security', requireAuth, async (req: AuthedRequest, res) => {
+  const parsed = KycPinSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid security parameters (KYC Tier 2 requires Operator Admin verification).' });
+  }
+
+  const user = findUserById(req.user!.userId);
+  if (!user) return res.status(404).json({ error: 'User not found' });
+
+  if (parsed.data.kycTier !== undefined && user.kycTier < 2) {
+    user.kycTier = parsed.data.kycTier;
+  }
+  const nextRails = parsed.data.receivingRails
+    ? (() => {
+        const incomingOther = parsed.data.receivingRails.otherBanks;
+        let nextOther = user.receivingRails?.otherBanks ? { ...user.receivingRails.otherBanks } : undefined;
+        if (incomingOther) {
+          nextOther = { ...(nextOther || {}) };
+          for (const [railKey, val] of Object.entries(incomingOther)) {
+            const trimmed = typeof val === 'string' ? val.trim() : '';
+            if (trimmed) {
+              nextOther[railKey as PaymentRail] = trimmed;
+            } else {
+              delete nextOther[railKey as PaymentRail];
+            }
+          }
+        }
+        return {
+          ...(user.receivingRails || {}),
+          ...parsed.data.receivingRails,
+          otherBanks: nextOther,
+        };
+      })()
+    : user.receivingRails;
+
+  const nextSupportProfile = parsed.data.supportProfile
+    ? {
+        ...(user.supportProfile || {}),
+        phoneNumber: parsed.data.supportProfile.phoneNumber?.trim() ?? user.supportProfile?.phoneNumber,
+        cityRegion: parsed.data.supportProfile.cityRegion?.trim() ?? user.supportProfile?.cityRegion,
+        telegramHandle: parsed.data.supportProfile.telegramHandle?.trim() ?? user.supportProfile?.telegramHandle,
+        idDocumentType: parsed.data.supportProfile.idDocumentType ?? user.supportProfile?.idDocumentType,
+        idNumberRef: parsed.data.supportProfile.idNumberRef?.trim() ?? user.supportProfile?.idNumberRef,
+        supportConsent:
+          parsed.data.supportProfile.supportConsent !== undefined
+            ? parsed.data.supportProfile.supportConsent
+            : user.supportProfile?.supportConsent,
+        updatedAt: new Date().toISOString(),
+      }
+    : user.supportProfile;
+
+  // Enforce global One-Person uniqueness on wallet, Telebirr/bank numbers, phone, and ID document
+  const profileConflict = checkOnePersonConflict({
+    users: listAllUsers(),
+    excludeUserId: user.id,
+    walletAddress: parsed.data.walletAddress,
+    receivingRails: parsed.data.receivingRails ? nextRails : undefined,
+    phoneNumber: parsed.data.supportProfile?.phoneNumber,
+    supportProfile: parsed.data.supportProfile ? nextSupportProfile : undefined,
+  });
+  if (profileConflict) {
+    await recordSecurityEvent({
+      severity: 'HIGH',
+      type: `PROFILE_DUPLICATE_BLOCKED_${profileConflict.reasonCode}`,
+      ipAddress: getRequestIp(req),
+      userId: user.id,
+      deviceFingerprintHash: getDeviceFingerprintHash(req),
+      path: req.originalUrl,
+      details: `Blocked duplicate identity/bank bind (${profileConflict.reasonCode}) for ${user.fullName}.`,
+      actionTaken: 'BLOCKED',
+    });
+    return res.status(409).json({
+      error: profileConflict.message,
+      reasonCode: profileConflict.reasonCode,
+      onePersonLock: true,
+    });
+  }
+
+  if (parsed.data.walletAddress) {
+    user.walletAddress = parsed.data.walletAddress;
+  }
+  if (parsed.data.receivingRails) {
+    user.receivingRails = nextRails;
+  }
+  if (parsed.data.supportProfile) {
+    user.supportProfile = nextSupportProfile;
+  }
+
+  // Refresh privacy-safe blind identity hashes
+  user.canonicalIdentifier = user.canonicalIdentifier || canonicalizeIdentifier(user.identifier);
+  user.identityHashes = {
+    phoneHash:
+      computePhoneBlindHash(user.supportProfile?.phoneNumber || user.identifier) ||
+      user.identityHashes?.phoneHash,
+    idDocumentHash:
+      computeIdDocumentBlindHash(user.supportProfile) || user.identityHashes?.idDocumentHash,
+    paymentRailHashes: computePaymentRailBlindHashes(user.receivingRails),
+  };
+
+  if (parsed.data.enablePin) {
+    const { hash, salt } = hashPassword(parsed.data.enablePin, user.id);
+    user.totpEnabled = true;
+    user.totpPinHash = `${salt}:${hash}`;
+  }
+  if (parsed.data.disablePin) {
+    user.totpEnabled = false;
+    user.totpPinHash = undefined;
+  }
+
+  const updatedParts: string[] = [];
+  if (parsed.data.walletAddress) updatedParts.push('wallet');
+  if (parsed.data.receivingRails) updatedParts.push('bank/Telebirr accounts');
+  if (parsed.data.supportProfile) updatedParts.push('contact/ID info');
+  if (parsed.data.enablePin) updatedParts.push('enabled 6-digit PIN');
+  if (parsed.data.disablePin) updatedParts.push('disabled 6-digit PIN');
+  if (parsed.data.kycTier !== undefined) updatedParts.push(`level ${parsed.data.kycTier}`);
+  recordUserActivity(
+    user,
+    'SECURITY_UPDATED',
+    `Updated ${updatedParts.length > 0 ? updatedParts.join(', ') : 'account settings'}`,
+    getRequestIp(req)
+  );
+  await updateUser(user);
+  const token = signAuthToken(user);
+  return res.json({ token, user: sanitizeUser(user, true) });
+});
+
+const MoveDeviceSchema = z.object({
+  password: z.string().min(1).max(128),
+});
+
+// Self-service Lost Phone recovery: re-verifies password, kicks out old phone, and binds new device
+apiRouter.post('/auth/move-device', requireAuth, authRateLimiter, async (req: AuthedRequest, res: Response) => {
+  const parsed = MoveDeviceSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Enter your current password to move your account to this phone.' });
+  }
+
+  const user = findUserById(req.user!.userId);
+  if (!user) return res.status(404).json({ error: 'Account not found.' });
+
+  if (!user.passwordHash || !verifyPassword(parsed.data.password, user.passwordSalt, user.passwordHash)) {
+    return res.status(401).json({ error: 'Wrong password. Your old device was not disconnected.' });
+  }
+
+  const newDeviceHash = getDeviceFingerprintHash(req);
+  const newDeviceDna = getDeviceDnaHashFromRequest(req);
+  const otherUsers = listAllUsers().filter((u) => u.id !== user.id);
+
+  if (newDeviceHash && otherUsers.some((u) => u.registeredDeviceHash === newDeviceHash)) {
+    return res.status(409).json({
+      error: 'This phone already belongs to another account. One person can only use one account.',
+    });
+  }
+  if (newDeviceDna && otherUsers.some((u) => u.deviceDnaHash === newDeviceDna)) {
+    return res.status(409).json({
+      error: 'This device hardware already belongs to another account. One person can only use one account.',
+    });
+  }
+
+  const ip = getRequestIp(req);
+  user.tokenVersion = (user.tokenVersion || 1) + 1;
+  if (newDeviceHash) user.registeredDeviceHash = newDeviceHash;
+  if (newDeviceDna) user.deviceDnaHash = newDeviceDna;
+  user.deviceResetCount = (user.deviceResetCount || 0) + 1;
+  user.lastLoginAt = new Date().toISOString();
+  user.lastLoginIp = ip;
+  recordUserActivity(
+    user,
+    'MOVE_DEVICE',
+    'Moved account to this phone and signed out all old devices (lost phone protection)',
+    ip
+  );
+  await updateUser(user);
+
+  await recordSecurityEvent({
+    severity: 'LOW',
+    type: 'USER_DEVICE_MOVED_LOST_PHONE',
+    ipAddress: ip,
+    userId: user.id,
+    deviceFingerprintHash: newDeviceHash,
+    path: req.originalUrl,
+    details: `${user.fullName} moved their account to a new phone and logged out all old sessions.`,
+    actionTaken: 'LOGGED',
+  });
+
+  const token = signAuthToken(user);
+  return res.json({
+    token,
+    user: sanitizeUser(user, true),
+    message: 'Your account is now locked to this phone. All old devices have been signed out.',
+  });
+});
+
+const CreateOfferSchema = z.object({
+  side: z.enum(['BUY_CRYPTO', 'SELL_CRYPTO']),
+  cryptoAsset: z.enum(['USDT', 'USDC', 'ETH', 'BTC']),
+  chain: z.enum(['Polygon', 'Arbitrum', 'Tron TRC-20', 'Ethereum', 'BSC']),
+  priceEtbPerUnit: z.number().finite().positive(),
+  minEtb: z.number().finite().positive(),
+  maxEtb: z.number().finite().positive(),
+  availableCrypto: z.number().finite().positive(),
+  paymentMethods: z.array(z.enum(PAYMENT_RAILS)).min(1).max(12),
+});
+
+apiRouter.post(
+  '/p2p/offers',
+  requireAuth,
+  requireActivePlatformAndUser,
+  financialRateLimiter,
+  idempotencyGuard,
+  async (req: AuthedRequest, res: Response) => {
+    const parsed = CreateOfferSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid P2P offer parameters', details: parsed.error.flatten() });
+    }
+    const user = findUserById(req.user!.userId);
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    if (user.kycTier < 2) {
+      return res.status(403).json({ error: 'KYC Tier 2 verification required to publish P2P liquidity.' });
+    }
+    if (parsed.data.minEtb > parsed.data.maxEtb) {
+      return res.status(400).json({ error: 'Minimum ETB limit cannot exceed maximum ETB limit.' });
+    }
+
+    const offer = await createP2POffer({
+      id: 'p2p-offer-' + crypto.randomUUID().slice(0, 6),
+      merchantId: user.id,
+      merchantName: user.fullName,
+      completionRate: user.completedCount > 0 ? 99.5 : 100,
+      completedTrades: user.completedCount,
+      avgReleaseMinutes: 5,
+      side: parsed.data.side,
+      cryptoAsset: parsed.data.cryptoAsset,
+      chain: parsed.data.chain,
+      priceEtbPerUnit: parsed.data.priceEtbPerUnit,
+      minEtb: parsed.data.minEtb,
+      maxEtb: parsed.data.maxEtb,
+      availableCrypto: parsed.data.availableCrypto,
+      paymentMethods: parsed.data.paymentMethods,
+      isActive: true,
+      createdAt: new Date().toISOString(),
+    });
+
+    recordUserActivity(
+      user,
+      'OFFER_CREATED',
+      `Posted ${parsed.data.side === 'BUY_CRYPTO' ? 'Buy' : 'Sell'} offer: ${parsed.data.availableCrypto} ${parsed.data.cryptoAsset} at ${parsed.data.priceEtbPerUnit} ETB`,
+      getRequestIp(req)
+    );
+    await updateUser(user);
+
+    return res.status(201).json({ offer });
+  }
+);
+
+const UpdateOfferSchema = z.object({
+  isActive: z.boolean().optional(),
+  priceEtbPerUnit: z.number().finite().positive().optional(),
+  availableCrypto: z.number().finite().min(0).optional(),
+});
+
+apiRouter.patch(
+  '/p2p/offers/:id',
+  requireAuth,
+  requireActivePlatformAndUser,
+  financialRateLimiter,
+  async (req: AuthedRequest, res: Response) => {
+    const parsed = UpdateOfferSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid offer update fields.' });
+    }
+    const offer = findAnyP2POfferById(req.params.id);
+    if (!offer) return res.status(404).json({ error: 'Offer not found.' });
+    if (offer.merchantId !== req.user!.userId) {
+      return res.status(403).json({ error: 'Only the offer owner can modify this offer.' });
+    }
+
+    if (parsed.data.isActive !== undefined) offer.isActive = parsed.data.isActive;
+    if (parsed.data.priceEtbPerUnit !== undefined) offer.priceEtbPerUnit = parsed.data.priceEtbPerUnit;
+    if (parsed.data.availableCrypto !== undefined) offer.availableCrypto = parsed.data.availableCrypto;
+
+    const updated = await updateP2POffer(offer);
+    return res.json({ offer: updated });
+  }
+);
+
+apiRouter.delete(
+  '/p2p/offers/:id',
+  requireAuth,
+  requireActivePlatformAndUser,
+  financialRateLimiter,
+  async (req: AuthedRequest, res: Response) => {
+    const offer = findAnyP2POfferById(req.params.id);
+    if (!offer) return res.status(404).json({ error: 'Offer not found.' });
+    if (offer.merchantId !== req.user!.userId) {
+      return res.status(403).json({ error: 'Only the offer owner can delete this offer.' });
+    }
+    await deleteP2POffer(offer.id);
+    return res.json({ deleted: true, id: offer.id });
+  }
+);
+
+const CreateP2POrderSchema = z.object({
+  offerId: z.string().min(3),
+  cryptoAmount: z.number().finite().positive(),
+  paymentRail: z.enum(PAYMENT_RAILS),
+  settlementMode: z.enum(['DIRECT_P2P', 'OPERATOR_HOLDING']).optional(),
+});
+
+apiRouter.post(
+  '/p2p/orders',
+  requireAuth,
+  requireActivePlatformAndUser,
+  financialRateLimiter,
+  idempotencyGuard,
+  async (req: AuthedRequest, res: Response) => {
+    const parsed = CreateP2POrderSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid P2P order payload' });
+    }
+
+    const actor = findUserById(req.user!.userId);
+    if (!actor) return res.status(404).json({ error: 'User not found' });
+    if (actor.kycTier < 1) {
+      return res.status(403).json({ error: 'KYC Tier 1+ verification required for P2P crypto trades.' });
+    }
+
+    const offer = findP2POfferById(parsed.data.offerId);
+    if (!offer) return res.status(404).json({ error: 'P2P offer not found or inactive.' });
+    const merchantUser = findUserById(offer.merchantId);
+    if (
+      offer.merchantId === actor.id ||
+      areLikelySamePerson(
+        actor,
+        merchantUser,
+        getDeviceFingerprintHash(req),
+        getDeviceDnaHashFromRequest(req)
+      )
+    ) {
+      return res.status(403).json({
+        error: 'Trade blocked: Both accounts appear to belong to the same person or device.',
+      });
+    }
+    if (parsed.data.cryptoAmount > offer.availableCrypto) {
+      return res.status(409).json({ error: 'Requested amount exceeds available merchant liquidity.' });
+    }
+
+    const fiatEtb = Number((parsed.data.cryptoAmount * offer.priceEtbPerUnit).toFixed(2));
+    if (fiatEtb < offer.minEtb || fiatEtb > offer.maxEtb) {
+      return res.status(400).json({
+        error: `Order total (${fiatEtb.toLocaleString()} ETB) must fall between ${offer.minEtb.toLocaleString()} and ${offer.maxEtb.toLocaleString()} ETB.`,
+      });
+    }
+
+    const sellerId = offer.side === 'SELL_CRYPTO' ? offer.merchantId : actor.id;
+    const sellerName = offer.side === 'SELL_CRYPTO' ? offer.merchantName : actor.fullName;
+    const buyerId = offer.side === 'SELL_CRYPTO' ? actor.id : offer.merchantId;
+    const buyerName = offer.side === 'SELL_CRYPTO' ? actor.fullName : offer.merchantName;
+
+    const adminCfg = getAdminSettings();
+    const resolvedMode: SettlementMode = adminCfg.allowUserModeSelection
+      ? parsed.data.settlementMode || adminCfg.defaultSettlementMode
+      : adminCfg.defaultSettlementMode;
+    const holdingAccount =
+      resolvedMode === 'OPERATOR_HOLDING' ? getActiveHoldingAccount(parsed.data.paymentRail) : null;
+
+    const sellerServiceFeeRate = adminCfg.cryptoSellerFeeRate;
+    const sellerServiceFeeAmount = Number((parsed.data.cryptoAmount * sellerServiceFeeRate).toFixed(8));
+    const netRecipientAmount = Number((parsed.data.cryptoAmount - sellerServiceFeeAmount).toFixed(8));
+    const feeAmount = sellerServiceFeeAmount;
+
+    const title = `P2P ${offer.cryptoAsset} ↔ ${fiatEtb.toLocaleString()} ETB (${offer.chain})`;
+    const terms: Record<string, string> = {
+      offerId: offer.id,
+      asset: `${parsed.data.cryptoAmount} ${offer.cryptoAsset} on ${offer.chain}`,
+      rateEtb: `${offer.priceEtbPerUnit} ETB / ${offer.cryptoAsset}`,
+      fiatTotalEtb: `${fiatEtb} ETB`,
+      paymentRail: parsed.data.paymentRail,
+      settlementRoute:
+        resolvedMode === 'OPERATOR_HOLDING'
+          ? 'Operator Holding Account -> Verified Recipient Dispatch'
+          : 'Direct P2P Counterparty Settlement',
+      cryptoSellerServiceCharge: `${(sellerServiceFeeRate * 100).toFixed(2)}% (${sellerServiceFeeAmount} ${offer.cryptoAsset} deducted; ${netRecipientAmount} ${offer.cryptoAsset} net to buyer)`,
+      protection: 'Non-custodial vault lock required before ETB transfer; asymmetric timeout protection.',
+    };
+
+    const termsHash = computeCanonicalTermsHash({
+      title,
+      nicheCategory: 'P2P_CRYPTO_EXCHANGE',
+      terms,
+      currency: offer.cryptoAsset,
+      amount: parsed.data.cryptoAmount,
+      buyerId,
+      sellerId,
+    });
+
+    const now = new Date().toISOString();
+    const escrowId = 'ESC-P2P-' + crypto.randomInt(1000, 9999);
+    const etbPaymentMemo = buildEtbPaymentMemo(escrowId);
+
+    const sellerUser = findUserById(sellerId);
+    const order: EscrowOrderRecord = {
+      id: escrowId,
+      onchainEscrowId: allocateOnchainId(),
+      buyerId,
+      buyerName,
+      sellerId,
+      sellerName,
+      sellerReceivingRails: sellerUser?.receivingRails,
+      nicheCategory: 'P2P_CRYPTO_EXCHANGE',
+      title,
+      terms,
+      termsHash,
+      currency: offer.cryptoAsset,
+      amount: parsed.data.cryptoAmount,
+      feeAmount,
+      sellerServiceFeeRate,
+      sellerServiceFeeAmount,
+      netRecipientAmount,
+      fiatEquivalentEtb: fiatEtb,
+      paymentRail: parsed.data.paymentRail,
+      settlementMode: resolvedMode,
+      operatorHoldingAccountId: holdingAccount?.id,
+      operatorHoldingAccountSnapshot: holdingAccount
+        ? {
+            label: holdingAccount.label,
+            rail: holdingAccount.rail,
+            accountName: holdingAccount.accountName,
+            accountNumber: holdingAccount.accountNumber,
+            notes: holdingAccount.notes,
+          }
+        : undefined,
+      operatorHoldingStage:
+        resolvedMode === 'OPERATOR_HOLDING' ? 'AWAITING_PAYMENT_TO_OPERATOR' : 'NONE',
+      etbPaymentMemo,
+      custodyVerification: offer.side === 'SELL_CRYPTO' ? 'LEDGER_RESERVED' : 'NONE',
+      status: offer.side === 'SELL_CRYPTO' ? 'FUNDED' : 'CREATED',
+      fundingDeadline: new Date(Date.now() + 2 * 3600 * 1000).toISOString(),
+      createdAt: now,
+      updatedAt: now,
+      auditLogs: [
+        {
+          id: crypto.randomUUID(),
+          escrowId,
+          actorId: actor.id,
+          actorName: actor.fullName,
+          action: offer.side === 'SELL_CRYPTO' ? 'P2P_OFFER_RESERVED_IN_VAULT' : 'P2P_SELL_ORDER_CREATED',
+          ipAddress: req.ip || '127.0.0.1',
+          metadata: {
+            offerId: offer.id,
+            fiatEtb,
+            termsHash,
+            settlementMode: resolvedMode,
+            sellerServiceFeeAmount,
+            netRecipientAmount,
+          },
+          createdAt: now,
+        },
+      ],
+    };
+
+    await adjustP2POfferLiquidity(offer.id, -parsed.data.cryptoAmount);
+    recordUserActivity(
+      actor,
+      'P2P_ORDER_CREATED',
+      `Started ${offer.side === 'SELL_CRYPTO' ? 'Buy' : 'Sell'} trade: ${parsed.data.cryptoAmount} ${offer.cryptoAsset} (${fiatEtb.toLocaleString()} ETB)`,
+      getRequestIp(req)
+    );
+    await updateUser(actor);
+    await saveEscrow(order);
+
+    return res.status(201).json({ escrow: order });
+  }
+);
+
+apiRouter.get('/escrows', requireAuth, (req: AuthedRequest, res) => {
+  const user = findUserById(req.user!.userId);
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  const escrows = listEscrowsForUser(user.id, user.role === 'ARBITRATOR');
+  return res.json({ escrows, claimableBalances: getClaimableBalances(user.id) });
+});
+
+apiRouter.get('/arbitration/cases', requireAuth, (req: AuthedRequest, res) => {
+  const user = findUserById(req.user!.userId);
+  if (!user) return res.status(404).json({ error: 'User not found' });
+  if (user.role === 'ARBITRATOR') {
+    return res.json({ cases: listDisputedEscrows() });
+  }
+  const ownDisputes = listEscrowsForUser(user.id).filter((e) => e.status === 'DISPUTED');
+  return res.json({ cases: ownDisputes });
+});
+
+const CreateEscrowSchema = z.object({
+  counterpartyId: z.string().min(3),
+  role: z.enum(['BUYER', 'SELLER']),
+  nicheCategory: z.enum(NICHE_CATEGORIES),
+  title: z.string().min(4).max(120),
+  terms: z.record(z.string(), z.string().max(500)),
+  currency: z.enum(CURRENCIES),
+  amount: z.number().finite().positive(),
+  paymentRail: z.enum(PAYMENT_RAILS).default('TELEBIRR'),
+  settlementMode: z.enum(['DIRECT_P2P', 'OPERATOR_HOLDING']).optional(),
+  expiresInHours: z.number().int().min(1).max(2160).default(72),
+  fundImmediately: z.boolean().default(false),
+});
+
+apiRouter.post(
+  '/escrows',
+  requireAuth,
+  requireActivePlatformAndUser,
+  financialRateLimiter,
+  idempotencyGuard,
+  async (req: AuthedRequest, res: Response) => {
+    const parsed = CreateEscrowSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid escrow parameters', details: parsed.error.flatten() });
+    }
+
+    const actor = findUserById(req.user!.userId);
+    const counterparty = findUserById(parsed.data.counterpartyId);
+    if (!actor || !counterparty) {
+      return res.status(404).json({ error: 'Counterparty account not found.' });
+    }
+    if (actor.id === counterparty.id) {
+      return res.status(400).json({ error: 'Self-escrow is prohibited.' });
+    }
+    if (counterparty.isBanned) {
+      return res.status(403).json({ error: 'Cannot create an escrow with a banned account.' });
+    }
+    if (parsed.data.nicheCategory === 'P2P_CRYPTO_EXCHANGE' && actor.kycTier < 1) {
+      return res.status(403).json({ error: 'KYC Tier 1 verification required for P2P crypto escrow.' });
+    }
+
+    const buyer = parsed.data.role === 'BUYER' ? actor : counterparty;
+    const seller = parsed.data.role === 'SELLER' ? actor : counterparty;
+
+    const adminCfg = getAdminSettings();
+    const resolvedMode: SettlementMode = adminCfg.allowUserModeSelection
+      ? parsed.data.settlementMode || adminCfg.defaultSettlementMode
+      : adminCfg.defaultSettlementMode;
+    const holdingAccount =
+      resolvedMode === 'OPERATOR_HOLDING'
+        ? getActiveHoldingAccount(parsed.data.currency === 'ETB' ? parsed.data.paymentRail : undefined)
+        : null;
+
+    // Unified in-app service fee (default 1.0%) applies across all Ethio-Escrow trades & agreements
+    const sellerServiceFeeRate = adminCfg.cryptoSellerFeeRate;
+    const sellerServiceFeeAmount = Number((parsed.data.amount * sellerServiceFeeRate).toFixed(8));
+    const netRecipientAmount = Number((parsed.data.amount - sellerServiceFeeAmount).toFixed(8));
+    const feeAmount = sellerServiceFeeAmount;
+
+    const termsHash = computeCanonicalTermsHash({
+      title: parsed.data.title.trim(),
+      nicheCategory: parsed.data.nicheCategory,
+      terms: parsed.data.terms,
+      currency: parsed.data.currency,
+      amount: parsed.data.amount,
+      buyerId: buyer.id,
+      sellerId: seller.id,
+    });
+
+    const now = new Date().toISOString();
+    const escrowId = 'ESC-' + new Date().getFullYear() + '-' + crypto.randomInt(1000, 9999);
+    const canImmediatelyFund =
+      parsed.data.fundImmediately &&
+      ((parsed.data.nicheCategory !== 'P2P_CRYPTO_EXCHANGE' && actor.id === buyer.id) ||
+        (parsed.data.nicheCategory === 'P2P_CRYPTO_EXCHANGE' && actor.id === seller.id));
+
+    const order: EscrowOrderRecord = {
+      id: escrowId,
+      onchainEscrowId: allocateOnchainId(),
+      buyerId: buyer.id,
+      buyerName: buyer.fullName,
+      sellerId: seller.id,
+      sellerName: seller.fullName,
+      sellerReceivingRails: seller.receivingRails,
+      nicheCategory: parsed.data.nicheCategory,
+      title: parsed.data.title.trim(),
+      terms: parsed.data.terms,
+      termsHash,
+      currency: parsed.data.currency,
+      amount: parsed.data.amount,
+      feeAmount,
+      sellerServiceFeeRate,
+      sellerServiceFeeAmount,
+      netRecipientAmount,
+      paymentRail: parsed.data.currency === 'ETB' ? parsed.data.paymentRail : 'ONCHAIN_VAULT',
+      settlementMode: resolvedMode,
+      operatorHoldingAccountId: holdingAccount?.id,
+      operatorHoldingAccountSnapshot: holdingAccount
+        ? {
+            label: holdingAccount.label,
+            rail: holdingAccount.rail,
+            accountName: holdingAccount.accountName,
+            accountNumber: holdingAccount.accountNumber,
+            notes: holdingAccount.notes,
+          }
+        : undefined,
+      operatorHoldingStage:
+        resolvedMode === 'OPERATOR_HOLDING' ? 'AWAITING_PAYMENT_TO_OPERATOR' : 'NONE',
+      etbPaymentMemo: parsed.data.currency === 'ETB' ? buildEtbPaymentMemo(escrowId) : undefined,
+      custodyVerification: canImmediatelyFund ? 'LEDGER_RESERVED' : 'NONE',
+      status: canImmediatelyFund ? 'FUNDED' : 'CREATED',
+      fundingDeadline: new Date(Date.now() + parsed.data.expiresInHours * 3600 * 1000).toISOString(),
+      createdAt: now,
+      updatedAt: now,
+      auditLogs: [
+        {
+          id: crypto.randomUUID(),
+          escrowId,
+          actorId: actor.id,
+          actorName: actor.fullName,
+          action: canImmediatelyFund ? 'ESCROW_CREATED_AND_FUNDED' : 'ESCROW_CREATED',
+          ipAddress: req.ip || '127.0.0.1',
+          metadata: {
+            nicheCategory: parsed.data.nicheCategory,
+            currency: parsed.data.currency,
+            amount: parsed.data.amount,
+            termsHash,
+            settlementMode: resolvedMode,
+            sellerServiceFeeAmount,
+          },
+          createdAt: now,
+        },
+      ],
+    };
+
+    await saveEscrow(order);
+    return res.status(201).json({ escrow: order });
+  }
+);
+
+const TransitionSchema = z.object({
+  action: z.enum(['MARK_FUNDED', 'SUBMIT_PROOF', 'RELEASE', 'CANCEL_OR_TIMEOUT', 'DISPUTE']),
+  proofReference: z.string().max(240).optional(),
+  proofNotes: z.string().max(600).optional(),
+  disputeReason: z.string().min(8).max(500).optional(),
+  evidenceNote: z.string().max(500).optional(),
+  securityPin: z.string().regex(/^\d{6}$/).optional(),
+  sellerConfirmedBankApp: z.boolean().optional(),
+});
+
+apiRouter.post(
+  '/escrows/:id/transition',
+  requireAuth,
+  requireActivePlatformAndUser,
+  financialRateLimiter,
+  idempotencyGuard,
+  async (req: AuthedRequest, res: Response) => {
+    const parsed = TransitionSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid state transition request', details: parsed.error.flatten() });
+    }
+
+    const escrowId = req.params.id;
+    const actor = findUserById(req.user!.userId);
+    if (!actor) return res.status(404).json({ error: 'User not found' });
+
+    try {
+      const updated = await withEscrowLock(escrowId, async () => {
+        const current = findEscrowById(escrowId);
+        if (!current) throw new Error('NOT_FOUND');
+        if (current.buyerId !== actor.id && current.sellerId !== actor.id) {
+          throw new Error('FORBIDDEN');
+        }
+
+        const isP2P = current.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+        const now = new Date().toISOString();
+        const {
+          action,
+          proofReference,
+          proofNotes,
+          disputeReason,
+          evidenceNote,
+          securityPin,
+          sellerConfirmedBankApp,
+        } = parsed.data;
+
+        if (action === 'MARK_FUNDED') {
+          if (current.status !== 'CREATED') throw new Error('INVALID_STATE');
+          const requiredFunder = isP2P ? current.sellerId : current.buyerId;
+          if (actor.id !== requiredFunder) {
+            throw new Error(isP2P ? 'ONLY_SELLER_FUNDS_P2P' : 'ONLY_BUYER_FUNDS_UNIVERSAL');
+          }
+          current.status = 'FUNDED';
+          if (!current.custodyVerification || current.custodyVerification === 'NONE') {
+            current.custodyVerification = 'LEDGER_RESERVED';
+          }
+        } else if (action === 'SUBMIT_PROOF') {
+          if (current.status !== 'FUNDED') throw new Error('INVALID_STATE');
+          const requiredProver = isP2P ? current.buyerId : current.sellerId;
+          if (actor.id !== requiredProver) {
+            throw new Error(isP2P ? 'ONLY_BUYER_MARKS_FIAT_PAID' : 'ONLY_SELLER_SUBMITS_WORK_PROOF');
+          }
+          if (!proofReference || proofReference.trim().length < 3) {
+            throw new Error('PROOF_REF_REQUIRED');
+          }
+          const parsedSms = extractReferenceFromEthiopianSms(proofReference);
+          const cleanRef = parsedSms.reference || proofReference.trim();
+          if (isP2P && isProofReferenceUsedElsewhere(cleanRef, current.id)) {
+            throw new Error('DUPLICATE_REFERENCE');
+          }
+          current.status = 'PROOF_SUBMITTED';
+          current.proofReference = cleanRef;
+          current.receiptVerificationUrl = isP2P
+            ? buildReceiptVerificationUrl(
+                current.paymentRail,
+                cleanRef,
+                current.sellerReceivingRails?.cbeAccount
+              )
+            : undefined;
+          current.proofNotes = proofNotes?.trim();
+          current.inspectionDeadline = new Date(Date.now() + 48 * 3600 * 1000).toISOString();
+        } else if (action === 'RELEASE') {
+          if (current.status !== 'FUNDED' && current.status !== 'PROOF_SUBMITTED') {
+            throw new Error('INVALID_STATE');
+          }
+          const expectedHash = computeCanonicalTermsHash({
+            title: current.title,
+            nicheCategory: current.nicheCategory,
+            terms: current.terms,
+            currency: current.currency,
+            amount: current.amount,
+            buyerId: current.buyerId,
+            sellerId: current.sellerId,
+          });
+          if (expectedHash !== current.termsHash) {
+            throw new Error('TERMS_INTEGRITY_MISMATCH');
+          }
+          const requiredReleaser = isP2P ? current.sellerId : current.buyerId;
+          if (actor.id !== requiredReleaser) {
+            throw new Error(isP2P ? 'ONLY_SELLER_RELEASES_CRYPTO' : 'ONLY_BUYER_RELEASES_UNIVERSAL');
+          }
+          if (isP2P && actor.id === current.sellerId && sellerConfirmedBankApp !== true) {
+            throw new Error('SELLER_BANK_CONFIRM_REQUIRED');
+          }
+          if (
+            current.settlementMode === 'OPERATOR_HOLDING' &&
+            current.operatorHoldingStage !== 'HELD_BY_OPERATOR'
+          ) {
+            throw new Error('HOLDING_CONFIRMATION_REQUIRED');
+          }
+          if (actor.totpEnabled && actor.totpPinHash) {
+            const [salt, expected] = actor.totpPinHash.split(':');
+            if (!securityPin || !verifyPassword(securityPin, salt, expected)) {
+              throw new Error('PIN_REQUIRED');
+            }
+          }
+
+          const recipientId = isP2P ? current.buyerId : current.sellerId;
+          const payoutAmount = current.netRecipientAmount ?? current.amount;
+          current.status = 'COMPLETED';
+          if (current.settlementMode === 'OPERATOR_HOLDING') {
+            current.operatorHoldingStage = 'DISPATCHED_TO_RECIPIENT';
+            current.operatorDispatchedAt = now;
+          }
+          await creditClaimableBalance(recipientId, current.currency, payoutAmount);
+          if ((current.sellerServiceFeeAmount || 0) > 0) {
+            await recordFeeRevenue({
+              id: 'rev-' + crypto.randomUUID().slice(0, 8),
+              escrowId: current.id,
+              currency: current.currency,
+              grossAmount: current.amount,
+              feeRate: current.sellerServiceFeeRate ?? 0.01,
+              feeAmount: current.sellerServiceFeeAmount!,
+              netAmount: payoutAmount,
+              sellerId: current.sellerId,
+              sellerName: current.sellerName,
+              createdAt: now,
+            });
+          }
+        } else if (action === 'CANCEL_OR_TIMEOUT') {
+          if (current.status === 'CREATED') {
+            current.status = 'CANCELLED';
+            if (isP2P && current.terms?.offerId) {
+              await adjustP2POfferLiquidity(current.terms.offerId, current.amount);
+            }
+          } else if (current.status === 'FUNDED') {
+            const funderId = isP2P ? current.sellerId : current.buyerId;
+            const counterpartyId = isP2P ? current.buyerId : current.sellerId;
+            const deadlinePassed = Date.now() > new Date(current.fundingDeadline).getTime();
+
+            if (actor.id !== counterpartyId && !(actor.id === funderId && deadlinePassed)) {
+              throw new Error('TIMEOUT_NOT_REACHED');
+            }
+            if (
+              current.settlementMode === 'OPERATOR_HOLDING' &&
+              current.operatorHoldingStage === 'HELD_BY_OPERATOR'
+            ) {
+              throw new Error('HOLDING_REQUIRES_ADMIN_REFUND');
+            }
+            current.status = 'REFUNDED';
+            const isAdditiveLegacyEtb =
+              current.currency === 'ETB' &&
+              current.sellerServiceFeeAmount === undefined &&
+              current.netRecipientAmount === current.amount;
+            const refundAmt = isAdditiveLegacyEtb ? current.amount + current.feeAmount : current.amount;
+            await creditClaimableBalance(funderId, current.currency, refundAmt);
+            if (isP2P && current.terms?.offerId) {
+              await adjustP2POfferLiquidity(current.terms.offerId, current.amount);
+            }
+          } else if (current.status === 'PROOF_SUBMITTED') {
+            if (isP2P) {
+              throw new Error('P2P_REQUIRES_ARBITRATION');
+            }
+            const inspectionPassed =
+              current.inspectionDeadline && Date.now() > new Date(current.inspectionDeadline).getTime();
+            if (actor.id !== current.sellerId || !inspectionPassed) {
+              throw new Error('TIMEOUT_NOT_REACHED');
+            }
+            const payoutAmount = current.netRecipientAmount ?? current.amount;
+            current.status = 'COMPLETED';
+            await creditClaimableBalance(current.sellerId, current.currency, payoutAmount);
+            if ((current.sellerServiceFeeAmount || 0) > 0) {
+              await recordFeeRevenue({
+                id: 'rev-' + crypto.randomUUID().slice(0, 8),
+                escrowId: current.id,
+                currency: current.currency,
+                grossAmount: current.amount,
+                feeRate: current.sellerServiceFeeRate ?? 0.01,
+                feeAmount: current.sellerServiceFeeAmount!,
+                netAmount: payoutAmount,
+                sellerId: current.sellerId,
+                sellerName: current.sellerName,
+                createdAt: now,
+              });
+            }
+          } else {
+            throw new Error('INVALID_STATE');
+          }
+        } else if (action === 'DISPUTE') {
+          if (current.status !== 'FUNDED' && current.status !== 'PROOF_SUBMITTED') {
+            throw new Error('INVALID_STATE');
+          }
+          if (!disputeReason) throw new Error('MISSING_REASON');
+          current.status = 'DISPUTED';
+          current.dispute = {
+            id: 'dsp-' + crypto.randomUUID().slice(0, 8),
+            escrowId: current.id,
+            openedById: actor.id,
+            openedByName: actor.fullName,
+            reason: disputeReason.trim(),
+            evidenceNote: evidenceNote?.trim() || 'Submitted via Ethio-Escrow Vault.',
+            createdAt: now,
+          };
+        }
+
+        current.updatedAt = now;
+        current.auditLogs.unshift({
+          id: crypto.randomUUID(),
+          escrowId: current.id,
+          actorId: actor.id,
+          actorName: actor.fullName,
+          action: `ESCROW_${action}`,
+          ipAddress: req.ip || '127.0.0.1',
+          metadata: {
+            newStatus: current.status,
+            proofReference: current.proofReference,
+          },
+          createdAt: now,
+        });
+
+        await saveEscrow(current);
+        recordUserActivity(
+          actor,
+          `TRADE_${action}`,
+          `${current.title} (${current.amount} ${current.currency}) -> ${current.status}`,
+          getRequestIp(req)
+        );
+        await updateUser(actor);
+        return current;
+      });
+
+      return res.json({ escrow: updated, claimableBalances: getClaimableBalances(actor.id) });
+    } catch (err) {
+      const code = err instanceof Error ? err.message : 'UNKNOWN';
+      const errorMap: Record<string, [number, string]> = {
+        NOT_FOUND: [404, 'Escrow not found.'],
+        FORBIDDEN: [403, 'You are not a party to this escrow.'],
+        INVALID_STATE: [409, 'Action is not permitted in the current escrow state.'],
+        ONLY_SELLER_FUNDS_P2P: [403, 'In P2P Crypto, only the crypto seller locks funds in escrow.'],
+        ONLY_BUYER_FUNDS_UNIVERSAL: [403, 'In Universal Escrow, the buyer funds the contract.'],
+        ONLY_BUYER_MARKS_FIAT_PAID: [403, 'Only the ETB buyer can submit fiat payment proof.'],
+        ONLY_SELLER_SUBMITS_WORK_PROOF: [403, 'Only the seller/provider can submit delivery proof.'],
+        PROOF_REF_REQUIRED: [400, 'Provide a payment reference or delivery link/notes.'],
+        DUPLICATE_REFERENCE: [409, 'This payment reference has already been used on another escrow.'],
+        TERMS_INTEGRITY_MISMATCH: [409, 'Escrow contract terms integrity check failed. Freeze & contact Admin.'],
+        HOLDING_CONFIRMATION_REQUIRED: [409, 'Operator Admin must confirm holding in bank before payout release.'],
+        HOLDING_REQUIRES_ADMIN_REFUND: [409, 'Funds are held in Operator bank; request Admin or Arbitration refund.'],
+        ONLY_SELLER_RELEASES_CRYPTO: [403, 'Only the crypto seller can confirm Birr receipt and release crypto.'],
+        SELLER_BANK_CONFIRM_REQUIRED: [400, 'Please open your own Telebirr or bank app and tick the confirmation box before releasing crypto.'],
+        ONLY_BUYER_RELEASES_UNIVERSAL: [403, 'Only the buyer can authorize release of universal escrow funds.'],
+        PIN_REQUIRED: [403, 'Valid 6-digit security PIN required to release funds.'],
+        TIMEOUT_NOT_REACHED: [409, 'Deadline has not expired yet for timeout reclaim.'],
+        P2P_REQUIRES_ARBITRATION: [409, 'P2P crypto never auto-releases on timeout. Raise a dispute for arbitration.'],
+        MISSING_REASON: [400, 'A dispute reason (min 8 chars) is required.'],
+      };
+      const [status, message] = errorMap[code] || [500, 'Unexpected state transition error.'];
+      return res.status(status).json({ error: message });
+    }
+  }
+);
+
+const ReportFraudSchema = z.object({
+  reason: z.string().min(8).max(400),
+});
+
+apiRouter.post(
+  '/escrows/:id/report',
+  requireAuth,
+  financialRateLimiter,
+  async (req: AuthedRequest, res: Response) => {
+    const parsed = ReportFraudSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Describe the suspicious activity (min 8 chars).' });
+    }
+    const actor = findUserById(req.user!.userId);
+    if (!actor) return res.status(404).json({ error: 'User not found' });
+
+    try {
+      const frozen = await withEscrowLock(req.params.id, async () => {
+        const current = findEscrowById(req.params.id);
+        if (!current) throw new Error('NOT_FOUND');
+        if (current.buyerId !== actor.id && current.sellerId !== actor.id) {
+          throw new Error('FORBIDDEN');
+        }
+        if (current.status === 'COMPLETED' || current.status === 'REFUNDED' || current.status === 'CANCELLED') {
+          throw new Error('ALREADY_FINALIZED');
+        }
+
+        const now = new Date().toISOString();
+        current.status = 'DISPUTED';
+        current.dispute = current.dispute || {
+          id: 'dsp-' + crypto.randomUUID().slice(0, 8),
+          escrowId: current.id,
+          openedById: actor.id,
+          openedByName: actor.fullName,
+          reason: `[SCAM ALERT] ${parsed.data.reason.trim()}`,
+          evidenceNote: 'Instant anti-scam freeze triggered by party.',
+          createdAt: now,
+        };
+        current.updatedAt = now;
+        current.auditLogs.unshift({
+          id: crypto.randomUUID(),
+          escrowId: current.id,
+          actorId: actor.id,
+          actorName: actor.fullName,
+          action: 'SCAM_ALERT_FROZEN',
+          ipAddress: getRequestIp(req),
+          metadata: { reason: parsed.data.reason.trim() },
+          createdAt: now,
+        });
+        await saveEscrow(current);
+        return current;
+      });
+
+      await recordSecurityEvent({
+        severity: 'HIGH',
+        type: 'SCAM_ALERT_REPORTED',
+        ipAddress: getRequestIp(req),
+        userId: actor.id,
+        deviceFingerprintHash: getDeviceFingerprintHash(req),
+        path: req.originalUrl,
+        details: `Party ${actor.fullName} froze escrow ${frozen.id}: ${parsed.data.reason.trim()}`,
+        actionTaken: 'BLOCKED',
+      });
+
+      return res.json({ escrow: frozen });
+    } catch (err) {
+      const code = err instanceof Error ? err.message : 'UNKNOWN';
+      if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });
+      if (code === 'FORBIDDEN') return res.status(403).json({ error: 'Only escrow participants can freeze this trade.' });
+      if (code === 'ALREADY_FINALIZED') return res.status(409).json({ error: 'Escrow is already finalized.' });
+      return res.status(500).json({ error: 'Unable to freeze escrow.' });
+    }
+  }
+);
+
+const ResolveDisputeSchema = z.object({
+  buyerBps: z.number().int().min(0).max(10000),
+  resolutionSummary: z.string().min(8).max(500),
+});
+
+apiRouter.post(
+  '/escrows/:id/resolve',
+  requireAuth,
+  requireActivePlatformAndUser,
+  financialRateLimiter,
+  idempotencyGuard,
+  async (req: AuthedRequest, res: Response) => {
+    const parsed = ResolveDisputeSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid arbitration split parameters.' });
+    }
+
+    const arbitrator = findUserById(req.user!.userId);
+    if (!arbitrator || arbitrator.role !== 'ARBITRATOR') {
+      return res.status(403).json({ error: 'ARBITRATOR_ROLE required to resolve disputed escrows.' });
+    }
+
+    try {
+      const resolved = await withEscrowLock(req.params.id, async () => {
+        const current = findEscrowById(req.params.id);
+        if (!current) throw new Error('NOT_FOUND');
+        if (current.buyerId === arbitrator.id || current.sellerId === arbitrator.id) {
+          throw new Error('CONFLICT_OF_INTEREST');
+        }
+        if (current.status !== 'DISPUTED') throw new Error('INVALID_STATE');
+
+        const expectedHash = computeCanonicalTermsHash({
+          title: current.title,
+          nicheCategory: current.nicheCategory,
+          terms: current.terms,
+          currency: current.currency,
+          amount: current.amount,
+          buyerId: current.buyerId,
+          sellerId: current.sellerId,
+        });
+        if (expectedHash !== current.termsHash) {
+          throw new Error('TERMS_INTEGRITY_MISMATCH');
+        }
+
+        const buyerShare = Number(((current.amount * parsed.data.buyerBps) / 10000).toFixed(8));
+        const sellerShare = Number((current.amount - buyerShare).toFixed(8));
+
+        if (buyerShare > 0) {
+          await creditClaimableBalance(current.buyerId, current.currency, buyerShare);
+        }
+        if (sellerShare > 0) {
+          await creditClaimableBalance(current.sellerId, current.currency, sellerShare);
+        }
+
+        const now = new Date().toISOString();
+        current.status = parsed.data.buyerBps === 10000 ? 'REFUNDED' : 'COMPLETED';
+        current.updatedAt = now;
+        if (current.dispute) {
+          current.dispute.buyerBps = parsed.data.buyerBps;
+          current.dispute.resolution = parsed.data.resolutionSummary.trim();
+          current.dispute.resolvedById = arbitrator.id;
+          current.dispute.resolvedAt = now;
+        }
+        current.auditLogs.unshift({
+          id: crypto.randomUUID(),
+          escrowId: current.id,
+          actorId: arbitrator.id,
+          actorName: arbitrator.fullName,
+          action: 'ARBITRATION_RESOLVED',
+          ipAddress: req.ip || '127.0.0.1',
+          metadata: {
+            buyerBps: parsed.data.buyerBps,
+            buyerShare,
+            sellerShare,
+            resolutionSummary: parsed.data.resolutionSummary.trim(),
+          },
+          createdAt: now,
+        });
+
+        await saveEscrow(current);
+        return current;
+      });
+
+      return res.json({ escrow: resolved });
+    } catch (err) {
+      const code = err instanceof Error ? err.message : 'UNKNOWN';
+      if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Disputed escrow not found.' });
+      if (code === 'CONFLICT_OF_INTEREST') {
+        return res.status(403).json({ error: 'Arbitrator cannot adjudicate an escrow in which they are a participant.' });
+      }
+      if (code === 'TERMS_INTEGRITY_MISMATCH') {
+        return res.status(409).json({ error: 'Escrow terms integrity mismatch. Escalated to Operator Admin.' });
+      }
+      if (code === 'INVALID_STATE') return res.status(409).json({ error: 'Escrow is not in DISPUTED state.' });
+      return res.status(500).json({ error: 'Arbitration execution failed.' });
+    }
+  }
+);
+
+const CRYPTO_APPS: [CryptoAppId, ...CryptoAppId[]] = [
+  'BYBIT',
+  'MEXC',
+  'BINANCE',
+  'OKX',
+  'KUCOIN',
+  'GATEIO',
+  'BITGET',
+  'KRAKEN',
+  'COINBASE',
+  'HTX',
+  'BINGX',
+  'COINEX',
+  'CRYPTO_COM',
+  'BITFINEX',
+  'TELEGRAM_WALLET',
+  'METAMASK',
+  'TRUST_WALLET',
+  'COINBASE_WALLET',
+  'PHANTOM',
+  'RABBY',
+  'LEDGER',
+  'TREZOR',
+  'SAFEPAL',
+  'EXODUS',
+  'OTHER_CRYPTO_APP',
+];
+
+const CRYPTO_NETWORKS: [CryptoTransferNetwork, ...CryptoTransferNetwork[]] = [
+  'POLYGON',
+  'ARBITRUM',
+  'BASE',
+  'ETHEREUM',
+  'BSC',
+  'TRON_TRC20',
+  'BITCOIN',
+  'TON',
+  'SOLANA',
+];
+
+const CRYPTO_ASSETS: [Exclude<CurrencyCode, 'ETB'>, ...Exclude<CurrencyCode, 'ETB'>[]] = [
+  'USDT',
+  'USDC',
+  'ETH',
+  'BTC',
+];
+
+function getCryptoAppName(appId: CryptoAppId): string {
+  return CRYPTO_APP_CATALOG.find((a) => a.id === appId)?.name || appId;
+}
+
+const WithdrawSchema = z.object({
+  currency: z.enum(CURRENCIES),
+  destination: z.string().min(4).max(160).optional(),
+  linkedDestinationId: z.string().min(4).max(80).optional(),
+  securityPin: z.string().regex(/^\d{6}$/).optional(),
+});
+
+apiRouter.post(
+  '/balances/withdraw',
+  requireAuth,
+  requireActivePlatformAndUser,
+  financialRateLimiter,
+  idempotencyGuard,
+  async (req: AuthedRequest, res: Response) => {
+    const parsed = WithdrawSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Provide currency and valid withdrawal destination.' });
+    }
+
+    const actor = findUserById(req.user!.userId);
+    if (!actor) return res.status(404).json({ error: 'User not found.' });
+
+    if (actor.totpEnabled && actor.totpPinHash) {
+      const [salt, expected] = actor.totpPinHash.split(':');
+      if (!parsed.data.securityPin || !verifyPassword(parsed.data.securityPin, salt, expected)) {
+        return res.status(403).json({ error: 'Valid 6-digit security PIN required to withdraw funds.' });
+      }
+    }
+
+    const balances = getClaimableBalances(actor.id);
+    const available = balances[parsed.data.currency] || 0;
+    if (available <= 0) {
+      return res.status(400).json({ error: 'No claimable balance available in that currency.' });
+    }
+
+    try {
+      if (parsed.data.currency !== 'ETB') {
+        if (!parsed.data.linkedDestinationId) {
+          return res.status(400).json({
+            error:
+              'Direct typing of raw crypto addresses is blocked to prevent wiring mistakes. Select a verified QR/Wallet-linked destination or link one in Crypto Apps.',
+          });
+        }
+        const linked = listLinkedDestinations(actor.id).find(
+          (d) => d.id === parsed.data.linkedDestinationId
+        );
+        if (!linked) {
+          return res.status(404).json({ error: 'Verified crypto destination not found in your address book.' });
+        }
+        if (linked.asset !== parsed.data.currency) {
+          return res.status(400).json({
+            error: `Selected destination is verified for ${linked.asset}, not ${parsed.data.currency}.`,
+          });
+        }
+        const cfg = getAdminSettings();
+        const feeRate = cfg.externalTransferFeeRate ?? 0.015;
+        const { withdrawal } = await executeExternalCryptoTransfer({
+          user: actor,
+          destination: linked,
+          amount: available,
+          feeRate,
+        });
+        return res.json({
+          withdrawal,
+          claimableBalances: getClaimableBalances(actor.id),
+        });
+      }
+
+      if (!parsed.data.destination || parsed.data.destination.trim().length < 4) {
+        return res.status(400).json({ error: 'Select or provide your verified Ethiopian ETB payout account.' });
+      }
+
+      const withdrawal = await withdrawClaimableBalance(
+        actor.id,
+        'ETB',
+        parsed.data.destination.trim(),
+        { feeRate: 0 }
+      );
+      recordUserActivity(
+        actor,
+        'WITHDRAWAL',
+        `Withdrew ${withdrawal.amount} ETB to ${parsed.data.destination.trim()}`,
+        getRequestIp(req)
+      );
+      await updateUser(actor);
+      return res.json({
+        withdrawal,
+        claimableBalances: getClaimableBalances(actor.id),
+      });
+    } catch (err) {
+      const code = err instanceof Error ? err.message : '';
+      if (code === 'NO_BALANCE' || code === 'INSUFFICIENT_BALANCE') {
+        return res.status(400).json({ error: 'No claimable balance available in that currency.' });
+      }
+      return res.status(500).json({ error: 'Withdrawal failed.' });
+    }
+  }
+);
+
+// ---------------- External Crypto App Bridge & Zero-Mistake Transfer Routes ----------------
+
+apiRouter.get('/transfers/overview', requireAuth, (req: AuthedRequest, res: Response) => {
+  const user = findUserById(req.user!.userId);
+  if (!user) return res.status(404).json({ error: 'User not found.' });
+  const cfg = getAdminSettings();
+  return res.json({
+    linkedDestinations: listLinkedDestinations(user.id),
+    transfers: listCryptoTransfers(user.id),
+    depositIntents: listDepositIntents(user.id),
+    claimableBalances: getClaimableBalances(user.id),
+    feePolicy: {
+      inAppFeeRate: cfg.cryptoSellerFeeRate,
+      externalTransferFeeRate: cfg.externalTransferFeeRate ?? 0.015,
+      depositFeeRate: 0,
+    },
+  });
+});
+
+const LinkDestinationSchema = z.object({
+  appId: z.enum(CRYPTO_APPS),
+  label: z.string().min(2).max(80),
+  network: z.enum(CRYPTO_NETWORKS),
+  asset: z.enum(CRYPTO_ASSETS),
+  rawScannedOrPasted: z.string().min(10).max(500),
+  memoTag: z.string().max(120).optional(),
+  verificationMethod: z.enum(['WEB3_SIGNATURE', 'QR_SCAN', 'CLIPBOARD_VERIFIED']),
+  signature: z.string().optional(),
+  challengeMessage: z.string().optional(),
+});
+
+apiRouter.post(
+  '/transfers/linked-destinations',
+  requireAuth,
+  requireActivePlatformAndUser,
+  financialRateLimiter,
+  idempotencyGuard,
+  async (req: AuthedRequest, res: Response) => {
+    const parsed = LinkDestinationSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid external crypto destination details.' });
+    }
+
+    const actor = findUserById(req.user!.userId);
+    if (!actor) return res.status(404).json({ error: 'User not found.' });
+
+    const { appId, label, network, asset, rawScannedOrPasted, memoTag, verificationMethod } =
+      parsed.data;
+
+    if (!isAssetCompatibleWithNetwork(asset, network)) {
+      return res.status(400).json({
+        error: `${asset} cannot be routed over the ${network} network. Choose a compatible network to prevent permanent loss.`,
+      });
+    }
+
+    const extracted = extractCryptoPayloadFromScanOrPaste(rawScannedOrPasted);
+    if (!extracted) {
+      return res.status(400).json({
+        error: 'Could not extract a valid crypto receiver address from the scanned QR code or pasted payload.',
+      });
+    }
+    const validation = validateAndNormalizeCryptoAddress(extracted.address, network);
+    if (!validation.valid || !validation.normalizedAddress) {
+      return res.status(400).json({
+        error:
+          validation.reason ||
+          `Address failed ${network} format and cryptographic checksum verification.`,
+      });
+    }
+
+    const normalizedAddress = validation.normalizedAddress;
+    const isEvmNetwork = Boolean(CRYPTO_NETWORK_CATALOG.find((n) => n.id === network)?.isEvm);
+
+    if (verificationMethod === 'WEB3_SIGNATURE') {
+      if (!isEvmNetwork || !parsed.data.signature || !parsed.data.challengeMessage) {
+        return res.status(400).json({
+          error: 'Web3 wallet cryptographic signature and challenge message are required.',
+        });
+      }
+      try {
+        const sigValid = await verifyMessage({
+          address: getAddress(normalizedAddress),
+          message: parsed.data.challengeMessage,
+          signature: parsed.data.signature as `0x${string}`,
+        });
+        if (!sigValid) {
+          return res.status(401).json({
+            error: 'Cryptographic wallet ownership signature failed verification.',
+          });
+        }
+      } catch {
+        return res.status(401).json({ error: 'Unable to verify Web3 wallet signature.' });
+      }
+    }
+
+    const globalOwner = findGlobalAddressOwner(normalizedAddress, network);
+    if (globalOwner && globalOwner.ownerUserId !== actor.id) {
+      await recordSecurityEvent({
+        severity: 'HIGH',
+        type: 'CROSS_USER_ADDRESS_COLLISION_BLOCKED',
+        ipAddress: getRequestIp(req),
+        userId: actor.id,
+        deviceFingerprintHash: getDeviceFingerprintHash(req),
+        path: req.originalUrl,
+        details: `Blocked attempt by ${actor.fullName} to link an external address already owned by ${globalOwner.ownerName}.`,
+        actionTaken: 'BLOCKED',
+      });
+      return res.status(409).json({
+        error:
+          'Security lock: This crypto address is already registered to another Ethio-Escrow account. You cannot send external withdrawals to someone else’s linked address.',
+      });
+    }
+
+    const record: LinkedCryptoDestinationRecord = {
+      id: 'dst_' + crypto.randomUUID().slice(0, 10),
+      userId: actor.id,
+      appId,
+      appName: getCryptoAppName(appId),
+      label: label.trim(),
+      network,
+      asset,
+      address: normalizedAddress,
+      maskedAddress: maskCryptoAddress(normalizedAddress),
+      memoTag: memoTag?.trim() || extracted.memoTag || undefined,
+      verificationMethod,
+      createdAt: new Date().toISOString(),
+    };
+
+    try {
+      const linkedDestinations = await addLinkedDestination(record);
+      return res.status(201).json({ destination: record, linkedDestinations });
+    } catch (err) {
+      if (err instanceof Error && err.message === 'ALREADY_LINKED_SELF') {
+        return res.status(409).json({
+          error: `This ${asset} (${network}) address is already saved in your verified address book.`,
+        });
+      }
+      return res.status(500).json({ error: 'Unable to link crypto destination.' });
+    }
+  }
+);
+
+apiRouter.delete(
+  '/transfers/linked-destinations/:id',
+  requireAuth,
+  async (req: AuthedRequest, res: Response) => {
+    try {
+      const linkedDestinations = await removeLinkedDestination(req.user!.userId, req.params.id);
+      return res.json({ linkedDestinations });
+    } catch (err) {
+      if (err instanceof Error && err.message === 'NOT_FOUND') {
+        return res.status(404).json({ error: 'Linked destination not found.' });
+      }
+      return res.status(500).json({ error: 'Unable to remove linked destination.' });
+    }
+  }
+);
+
+const SendCryptoTransferSchema = z.discriminatedUnion('routeType', [
+  z.object({
+    routeType: z.literal('EXTERNAL_APP'),
+    linkedDestinationId: z.string().min(4).max(80),
+    currency: z.enum(CRYPTO_ASSETS),
+    amount: z.number().finite().positive(),
+    confirmReceiverOwnership: z.literal(true),
+    securityPin: z.string().regex(/^\d{6}$/).optional(),
+  }),
+  z.object({
+    routeType: z.literal('INTERNAL_USER'),
+    recipientUserId: z.string().min(3).max(80),
+    currency: z.enum(CURRENCIES),
+    amount: z.number().finite().positive(),
+    securityPin: z.string().regex(/^\d{6}$/).optional(),
+  }),
+]);
+
+apiRouter.post(
+  '/transfers/send',
+  requireAuth,
+  requireActivePlatformAndUser,
+  financialRateLimiter,
+  idempotencyGuard,
+  async (req: AuthedRequest, res: Response) => {
+    const parsed = SendCryptoTransferSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error:
+          'Invalid transfer request. Confirm receiver ownership and choose a verified destination (no manual typing allowed).',
+      });
+    }
+
+    const actor = findUserById(req.user!.userId);
+    if (!actor) return res.status(404).json({ error: 'User not found.' });
+
+    if (actor.totpEnabled && actor.totpPinHash) {
+      const [salt, expected] = actor.totpPinHash.split(':');
+      if (!parsed.data.securityPin || !verifyPassword(parsed.data.securityPin, salt, expected)) {
+        return res.status(403).json({ error: 'Valid 6-digit security PIN required to authorize transfer.' });
+      }
+    }
+
+    const cfg = getAdminSettings();
+
+    try {
+      if (parsed.data.routeType === 'INTERNAL_USER') {
+        const recipient = findUserById(parsed.data.recipientUserId);
+        if (!recipient) {
+          return res.status(404).json({ error: 'Recipient Ethio-Escrow user not found.' });
+        }
+        if (recipient.id === actor.id) {
+          return res.status(400).json({ error: 'Cannot transfer funds to yourself.' });
+        }
+        if (recipient.isBanned || recipient.isFrozen) {
+          return res.status(403).json({ error: 'Recipient account is currently restricted.' });
+        }
+
+        const feeRate = cfg.cryptoSellerFeeRate; // default 1.0%
+        const { transfer } = await executeInternalCryptoTransfer({
+          fromUser: actor,
+          recipientUser: recipient,
+          currency: parsed.data.currency,
+          amount: parsed.data.amount,
+          feeRate,
+        });
+
+        recordUserActivity(
+          actor,
+          'TRANSFER_INTERNAL',
+          `Sent ${parsed.data.amount} ${parsed.data.currency} in-app to ${recipient.fullName}`,
+          getRequestIp(req)
+        );
+        await updateUser(actor);
+
+        return res.status(201).json({
+          transfer,
+          transfers: listCryptoTransfers(actor.id),
+          claimableBalances: getClaimableBalances(actor.id),
+        });
+      }
+
+      const extData = parsed.data;
+      const dest = listLinkedDestinations(actor.id).find(
+        (d) => d.id === extData.linkedDestinationId
+      );
+      if (!dest) {
+        return res.status(404).json({
+          error: 'Verified external crypto destination not found. Link it via QR scan or Web3 wallet first.',
+        });
+      }
+      if (dest.asset !== extData.currency) {
+        return res.status(400).json({
+          error: `Asset mismatch blocked: destination is locked to ${dest.asset}, not ${extData.currency}.`,
+        });
+      }
+      const recheck = validateAndNormalizeCryptoAddress(dest.address, dest.network);
+      if (!recheck.valid) {
+        return res.status(400).json({
+          error: recheck.reason || 'Destination address failed checksum verification.',
+        });
+      }
+      const owner = findGlobalAddressOwner(dest.address, dest.network);
+      if (owner && owner.ownerUserId !== actor.id) {
+        return res.status(409).json({
+          error: 'Destination address belongs to another user account and is blocked.',
+        });
+      }
+
+      const feeRate = cfg.externalTransferFeeRate ?? 0.015; // default 1.5% external send-out fee
+      const { transfer, withdrawal } = await executeExternalCryptoTransfer({
+        user: actor,
+        destination: dest,
+        amount: extData.amount,
+        feeRate,
+      });
+
+      recordUserActivity(
+        actor,
+        'TRANSFER_EXTERNAL',
+        `Sent ${extData.amount} ${extData.currency} externally to ${dest.appName} (${dest.maskedAddress})`,
+        getRequestIp(req)
+      );
+      await updateUser(actor);
+
+      return res.status(201).json({
+        transfer,
+        withdrawal,
+        transfers: listCryptoTransfers(actor.id),
+        claimableBalances: getClaimableBalances(actor.id),
+      });
+    } catch (err) {
+      const code = err instanceof Error ? err.message : '';
+      if (code === 'INSUFFICIENT_BALANCE') {
+        return res.status(400).json({ error: 'Insufficient balance in your Ethio-Escrow vault.' });
+      }
+      if (code === 'AMOUNT_TOO_SMALL') {
+        return res.status(400).json({ error: 'Transfer amount is too small after fee deduction.' });
+      }
+      return res.status(500).json({ error: 'Unable to execute transfer.' });
+    }
+  }
+);
+
+const CreateDepositIntentSchema = z.object({
+  sourceAppId: z.enum(CRYPTO_APPS),
+  network: z.enum(CRYPTO_NETWORKS),
+  currency: z.enum(CRYPTO_ASSETS),
+  expectedAmount: z.number().finite().positive().optional(),
+});
+
+function buildDepositQrPayload(
+  network: CryptoTransferNetwork,
+  depositAddress: string,
+  memo: string,
+  expectedAmount?: number
+): string {
+  if (network === 'TRON_TRC20') {
+    return `tron:${depositAddress}`;
+  }
+  if (network === 'BITCOIN') {
+    return expectedAmount ? `bitcoin:${depositAddress}?amount=${expectedAmount}` : `bitcoin:${depositAddress}`;
+  }
+  if (network === 'SOLANA') {
+    return expectedAmount ? `solana:${depositAddress}?amount=${expectedAmount}` : `solana:${depositAddress}`;
+  }
+  if (network === 'TON') {
+    return `ton://transfer/${depositAddress}?text=${encodeURIComponent(memo)}`;
+  }
+  return `ethereum:${depositAddress}`;
+}
+
+apiRouter.post(
+  '/transfers/deposit-intent',
+  requireAuth,
+  requireActivePlatformAndUser,
+  financialRateLimiter,
+  idempotencyGuard,
+  async (req: AuthedRequest, res: Response) => {
+    const parsed = CreateDepositIntentSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid deposit intent parameters.' });
+    }
+    const actor = findUserById(req.user!.userId);
+    if (!actor) return res.status(404).json({ error: 'User not found.' });
+
+    const { sourceAppId, network, currency, expectedAmount } = parsed.data;
+    if (!isAssetCompatibleWithNetwork(currency, network)) {
+      return res.status(400).json({
+        error: `${currency} is not supported on ${network}. Choose a matching network before depositing.`,
+      });
+    }
+
+    const depositAddress = getPlatformDepositAddress(network);
+    const depositMemo = 'EE-DEP-' + crypto.randomBytes(4).toString('hex').toUpperCase();
+    const intent: DepositIntentRecord = {
+      id: 'DEP-' + crypto.randomUUID().slice(0, 8).toUpperCase(),
+      userId: actor.id,
+      sourceAppId,
+      sourceAppName: getCryptoAppName(sourceAppId),
+      network,
+      currency,
+      depositAddress,
+      depositMemo,
+      qrPayload: buildDepositQrPayload(network, depositAddress, depositMemo, expectedAmount),
+      expectedAmount,
+      status: 'AWAITING_TX',
+      createdAt: new Date().toISOString(),
+    };
+
+    const depositIntents = await createDepositIntent(intent);
+    return res.status(201).json({ intent, depositIntents });
+  }
+);
+
+const ConfirmDepositIntentSchema = z.object({
+  intentId: z.string().min(4).max(80),
+  txHash: z.string().min(8).max(160),
+  amount: z.number().finite().positive(),
+  verificationMethod: z.enum(['EXCHANGE_WITHDRAWAL_RECEIPT', 'ONCHAIN_TX']),
+  evmChain: z.enum(['Polygon', 'Arbitrum', 'Base', 'Polygon Amoy']).optional(),
+});
+
+apiRouter.post(
+  '/transfers/deposit-confirm',
+  requireAuth,
+  requireActivePlatformAndUser,
+  financialRateLimiter,
+  idempotencyGuard,
+  async (req: AuthedRequest, res: Response) => {
+    const parsed = ConfirmDepositIntentSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Provide intent ID, valid TX hash/ID, and received amount.' });
+    }
+    const actor = findUserById(req.user!.userId);
+    if (!actor) return res.status(404).json({ error: 'User not found.' });
+
+    const { intentId, txHash, amount, verificationMethod, evmChain } = parsed.data;
+    const intent = findDepositIntent(actor.id, intentId);
+    if (!intent) {
+      return res.status(404).json({ error: 'Deposit instruction not found.' });
+    }
+    if (intent.status === 'CREDITED') {
+      return res.status(409).json({ error: 'This deposit instruction has already been credited.' });
+    }
+
+    const cleanTx = txHash.trim();
+    if (isDepositTxHashUsedGlobally(cleanTx)) {
+      return res.status(409).json({ error: 'This transaction hash/receipt ID has already been credited.' });
+    }
+
+    if (verificationMethod === 'ONCHAIN_TX') {
+      if (!/^0x[a-fA-F0-9]{64}$/.test(cleanTx)) {
+        return res.status(400).json({
+          error: 'On-chain EVM verification requires a 66-character 0x transaction hash.',
+        });
+      }
+      try {
+        await verifyOnchainEscrowTx({
+          chain: (evmChain || 'Polygon') as EvmChainName,
+          txHash: cleanTx as `0x${string}`,
+          expectedCurrency: intent.currency,
+          expectedRecipient: intent.depositAddress,
+        });
+      } catch (err) {
+        const code = err instanceof Error ? err.message : '';
+        if (code === 'TX_NOT_FOUND') {
+          return res.status(404).json({ error: 'On-chain transaction not found on RPC yet.' });
+        }
+        if (code === 'TX_REVERTED') {
+          return res.status(400).json({ error: 'On-chain transaction reverted.' });
+        }
+        if (code === 'RECIPIENT_MISMATCH') {
+          return res.status(400).json({ error: 'Transaction recipient did not match your custody address.' });
+        }
+        return res.status(502).json({ error: 'Unable to verify on-chain deposit transaction right now.' });
+      }
+    }
+
+    try {
+      const { intent: updatedIntent, transfer } = await completeDepositIntent({
+        user: actor,
+        intentId,
+        txHash: cleanTx,
+        creditedAmount: amount,
+      });
+
+      return res.json({
+        intent: updatedIntent,
+        transfer,
+        depositIntents: listDepositIntents(actor.id),
+        transfers: listCryptoTransfers(actor.id),
+        claimableBalances: getClaimableBalances(actor.id),
+      });
+    } catch (err) {
+      const code = err instanceof Error ? err.message : '';
+      if (code === 'DUPLICATE_TX_HASH') {
+        return res.status(409).json({ error: 'Transaction hash has already been used.' });
+      }
+      if (code === 'ALREADY_CREDITED') {
+        return res.status(409).json({ error: 'Deposit already credited.' });
+      }
+      return res.status(500).json({ error: 'Unable to credit external deposit.' });
+    }
+  }
+);
+
+apiRouter.post('/webhooks/fiat-callback', (req, res) => {
+  const sig = req.headers['x-ethio-signature'];
+  if (typeof sig !== 'string' || !sig) {
+    return res.status(401).json({ error: 'Missing X-Ethio-Signature header.' });
+  }
+  const rawBody = JSON.stringify(req.body || {});
+  if (!verifyWebhookHmac(rawBody, sig)) {
+    return res.status(401).json({ error: 'Invalid webhook HMAC signature.' });
+  }
+  return res.json({ verified: true });
+});
+
+const MessageSchema = z.object({
+  body: z.string().min(1).max(600),
+});
+
+apiRouter.post(
+  '/escrows/:id/messages',
+  requireAuth,
+  financialRateLimiter,
+  async (req: AuthedRequest, res: Response) => {
+    const parsed = MessageSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Message must be 1 to 600 characters.' });
+    }
+    const actor = findUserById(req.user!.userId);
+    if (!actor) return res.status(404).json({ error: 'User not found' });
+
+    try {
+      const updated = await withEscrowLock(req.params.id, async () => {
+        const current = findEscrowById(req.params.id);
+        if (!current) throw new Error('NOT_FOUND');
+        const isParty = current.buyerId === actor.id || current.sellerId === actor.id;
+        const isArbOnDispute = actor.role === 'ARBITRATOR' && current.status === 'DISPUTED';
+        if (!isParty && !isArbOnDispute) throw new Error('FORBIDDEN');
+
+        const msg = {
+          id: 'msg-' + crypto.randomUUID().slice(0, 8),
+          escrowId: current.id,
+          senderId: actor.id,
+          senderName: actor.fullName,
+          senderRole: actor.role,
+          body: parsed.data.body.trim(),
+          createdAt: new Date().toISOString(),
+        };
+        current.messages = [...(current.messages || []), msg];
+        current.updatedAt = msg.createdAt;
+        await saveEscrow(current);
+        return current;
+      });
+      const scamWarning = detectScamChatWarning(parsed.data.body);
+      return res.status(201).json({ escrow: updated, scamWarning });
+    } catch (err) {
+      const code = err instanceof Error ? err.message : 'UNKNOWN';
+      if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });
+      if (code === 'FORBIDDEN') return res.status(403).json({ error: 'Not authorized to message in this escrow.' });
+      return res.status(500).json({ error: 'Unable to send message.' });
+    }
+  }
+);
+
+const EvidenceSchema = z.object({
+  reference: z.string().min(3).max(160),
+  statement: z.string().min(8).max(600),
+});
+
+apiRouter.post(
+  '/escrows/:id/evidence',
+  requireAuth,
+  financialRateLimiter,
+  idempotencyGuard,
+  async (req: AuthedRequest, res: Response) => {
+    const parsed = EvidenceSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Provide a valid evidence reference and statement (min 8 chars).' });
+    }
+    const actor = findUserById(req.user!.userId);
+    if (!actor) return res.status(404).json({ error: 'User not found' });
+
+    try {
+      const updated = await withEscrowLock(req.params.id, async () => {
+        const current = findEscrowById(req.params.id);
+        if (!current) throw new Error('NOT_FOUND');
+        if (current.buyerId !== actor.id && current.sellerId !== actor.id) throw new Error('FORBIDDEN');
+        if (current.status !== 'DISPUTED' || !current.dispute) throw new Error('INVALID_STATE');
+
+        const now = new Date().toISOString();
+        const item = {
+          id: 'evd-' + crypto.randomUUID().slice(0, 8),
+          submittedById: actor.id,
+          submittedByName: actor.fullName,
+          reference: parsed.data.reference.trim(),
+          statement: parsed.data.statement.trim(),
+          createdAt: now,
+        };
+        current.dispute.evidenceItems = [...(current.dispute.evidenceItems || []), item];
+        current.updatedAt = now;
+        current.auditLogs.unshift({
+          id: crypto.randomUUID(),
+          escrowId: current.id,
+          actorId: actor.id,
+          actorName: actor.fullName,
+          action: 'DISPUTE_EVIDENCE_SUBMITTED',
+          ipAddress: req.ip || '127.0.0.1',
+          metadata: { reference: item.reference },
+          createdAt: now,
+        });
+        await saveEscrow(current);
+        return current;
+      });
+      return res.status(201).json({ escrow: updated });
+    } catch (err) {
+      const code = err instanceof Error ? err.message : 'UNKNOWN';
+      if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });
+      if (code === 'FORBIDDEN') return res.status(403).json({ error: 'Only parties can submit evidence.' });
+      if (code === 'INVALID_STATE') return res.status(409).json({ error: 'Evidence can only be added while DISPUTED.' });
+      return res.status(500).json({ error: 'Failed to attach dispute evidence.' });
+    }
+  }
+);
+
+const RateSchema = z.object({
+  score: z.number().int().min(1).max(5),
+  comment: z.string().max(240).optional(),
+});
+
+apiRouter.post(
+  '/escrows/:id/rate',
+  requireAuth,
+  financialRateLimiter,
+  async (req: AuthedRequest, res: Response) => {
+    const parsed = RateSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Rating must be between 1 and 5 stars.' });
+    }
+    const actor = findUserById(req.user!.userId);
+    if (!actor) return res.status(404).json({ error: 'User not found' });
+
+    try {
+      const updated = await withEscrowLock(req.params.id, async () => {
+        const current = findEscrowById(req.params.id);
+        if (!current) throw new Error('NOT_FOUND');
+        if (current.buyerId !== actor.id && current.sellerId !== actor.id) throw new Error('FORBIDDEN');
+        if (current.status !== 'COMPLETED') throw new Error('INVALID_STATE');
+        if ((current.ratings || []).some((r) => r.fromUserId === actor.id)) {
+          throw new Error('ALREADY_RATED');
+        }
+
+        const targetUserId = actor.id === current.buyerId ? current.sellerId : current.buyerId;
+        const now = new Date().toISOString();
+        current.ratings = [
+          ...(current.ratings || []),
+          {
+            fromUserId: actor.id,
+            toUserId: targetUserId,
+            score: parsed.data.score,
+            comment: parsed.data.comment?.trim(),
+            createdAt: now,
+          },
+        ];
+        current.updatedAt = now;
+        await applyUserRating(targetUserId, parsed.data.score);
+        await saveEscrow(current);
+        return current;
+      });
+      return res.status(201).json({ escrow: updated });
+    } catch (err) {
+      const code = err instanceof Error ? err.message : 'UNKNOWN';
+      if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });
+      if (code === 'FORBIDDEN') return res.status(403).json({ error: 'Not a party to this escrow.' });
+      if (code === 'INVALID_STATE') return res.status(409).json({ error: 'Ratings are enabled only after COMPLETED.' });
+      if (code === 'ALREADY_RATED') return res.status(409).json({ error: 'You have already rated this trade.' });
+      return res.status(500).json({ error: 'Unable to submit rating.' });
+    }
+  }
+);
+
+// ---------------- Direct Ethiopian Receipt & SMS Auto-Verifier + EVM Verification ----------------
+
+apiRouter.get('/payments/config', (_req, res) => {
+  res.json(getPublicPaymentCapabilities());
+});
+
+const VerifyWalletSchema = z.object({
+  walletAddress: z.string().regex(/^0x[a-fA-F0-9]{40}$/),
+  message: z.string().min(20).max(500),
+  signature: z.string().regex(/^0x[a-fA-F0-9]+$/),
+});
+
+apiRouter.post(
+  '/auth/verify-wallet',
+  requireAuth,
+  financialRateLimiter,
+  async (req: AuthedRequest, res: Response) => {
+    const parsed = VerifyWalletSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid wallet signature payload.' });
+    }
+    const user = findUserById(req.user!.userId);
+    if (!user) return res.status(404).json({ error: 'User not found.' });
+
+    const checksummed = getAddress(parsed.data.walletAddress);
+    if (!parsed.data.message.includes(user.id) || !parsed.data.message.toLowerCase().includes(checksummed.toLowerCase())) {
+      return res.status(400).json({ error: 'Wallet challenge message does not match your account.' });
+    }
+
+    try {
+      const valid = await verifyMessage({
+        address: checksummed,
+        message: parsed.data.message,
+        signature: parsed.data.signature as `0x${string}`,
+      });
+      if (!valid) {
+        return res.status(401).json({ error: 'Wallet cryptographic signature check failed.' });
+      }
+      user.walletAddress = checksummed;
+      user.walletVerified = true;
+      await updateUser(user);
+      return res.json({ user: sanitizeUser(user, true) });
+    } catch {
+      return res.status(400).json({ error: 'Malformed wallet signature.' });
+    }
+  }
+);
+
+const SubmitSmsReceiptSchema = z.object({
+  smsOrReference: z.string().min(6).max(1200),
+  notes: z.string().max(400).optional(),
+});
+
+apiRouter.post(
+  '/escrows/:id/submit-sms-receipt',
+  requireAuth,
+  requireActivePlatformAndUser,
+  financialRateLimiter,
+  idempotencyGuard,
+  async (req: AuthedRequest, res: Response) => {
+    const parsed = SubmitSmsReceiptSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Paste your Telebirr/CBE SMS confirmation or transaction reference (min 6 chars).' });
+    }
+
+    const actor = findUserById(req.user!.userId);
+    if (!actor) return res.status(404).json({ error: 'User not found.' });
+
+    const extracted = extractReferenceFromEthiopianSms(parsed.data.smsOrReference);
+    if (!extracted.reference) {
+      return res.status(400).json({
+        error: 'Could not extract a valid Telebirr or CBE transaction ID. Paste the full bank SMS or FT/TX reference code.',
+      });
+    }
+
+    try {
+      const updated = await withEscrowLock(req.params.id, async () => {
+        const current = findEscrowById(req.params.id);
+        if (!current) throw new Error('NOT_FOUND');
+        if (current.buyerId !== actor.id) throw new Error('ONLY_BUYER');
+
+        if (isProofReferenceUsedElsewhere(extracted.reference!, current.id)) {
+          throw new Error('DUPLICATE_REFERENCE');
+        }
+
+        const isP2P = current.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+        const expectedEtb = isP2P
+          ? Number((current.fiatEquivalentEtb || 0).toFixed(2))
+          : Number((current.amount + current.feeAmount).toFixed(2));
+
+        if (extracted.amountEtb !== null && extracted.amountEtb + 0.01 < expectedEtb) {
+          throw new Error('AMOUNT_TOO_LOW');
+        }
+
+        const railUsed = extracted.detectedRail || current.paymentRail;
+        const verificationUrl = buildReceiptVerificationUrl(
+          railUsed,
+          extracted.reference!,
+          current.sellerReceivingRails?.cbeAccount
+        );
+        const now = new Date().toISOString();
+
+        if (isP2P) {
+          if (current.status !== 'FUNDED') throw new Error('INVALID_STATE');
+          current.status = 'PROOF_SUBMITTED';
+          current.proofReference = extracted.reference!;
+          current.receiptVerificationUrl = verificationUrl;
+          current.proofNotes =
+            parsed.data.notes?.trim() ||
+            `Direct ${railUsed} receipt attached (${extracted.amountEtb ? `${extracted.amountEtb.toLocaleString()} ETB` : 'reference verified'}).`;
+          current.inspectionDeadline = new Date(Date.now() + 48 * 3600 * 1000).toISOString();
+        } else {
+          if (current.currency !== 'ETB' || current.status !== 'CREATED') {
+            throw new Error('INVALID_STATE');
+          }
+          current.status = 'FUNDED';
+          current.custodyVerification = 'ETB_SMS_VERIFIED';
+          current.proofReference = extracted.reference!;
+          current.receiptVerificationUrl = verificationUrl;
+          current.proofNotes = parsed.data.notes?.trim() || `Direct ${railUsed} transfer reference attached.`;
+        }
+
+        current.updatedAt = now;
+        current.auditLogs.unshift({
+          id: crypto.randomUUID(),
+          escrowId: current.id,
+          actorId: actor.id,
+          actorName: actor.fullName,
+          action: 'ETB_RECEIPT_SUBMITTED',
+          ipAddress: req.ip || '127.0.0.1',
+          metadata: {
+            reference: extracted.reference,
+            detectedAmountEtb: extracted.amountEtb,
+            verificationUrl,
+          },
+          createdAt: now,
+        });
+        await saveEscrow(current);
+        return current;
+      });
+
+      return res.json({ escrow: updated });
+    } catch (err) {
+      const code = err instanceof Error ? err.message : 'UNKNOWN';
+      if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });
+      if (code === 'ONLY_BUYER') return res.status(403).json({ error: 'Only the ETB payer can submit bank receipts.' });
+      if (code === 'DUPLICATE_REFERENCE') {
+        return res.status(409).json({ error: 'This Telebirr/CBE transaction reference has already been claimed on another escrow.' });
+      }
+      if (code === 'AMOUNT_TOO_LOW') {
+        return res.status(400).json({ error: 'Detected SMS ETB amount is less than the required escrow total.' });
+      }
+      if (code === 'INVALID_STATE') {
+        return res.status(409).json({ error: 'Escrow is not in the expected state for ETB receipt submission.' });
+      }
+      return res.status(500).json({ error: 'Unable to attach ETB receipt.' });
+    }
+  }
+);
+
+const EtbSmsWebhookSchema = z
+  .object({
+    smsText: z.string().max(1200).optional(),
+    text: z.string().max(1200).optional(),
+    message: z.string().max(1200).optional(),
+    msg: z.string().max(1200).optional(),
+    content: z.string().max(1200).optional(),
+    body: z.string().max(1200).optional(),
+    sender: z.string().max(80).optional(),
+    from: z.string().max(80).optional(),
+    escrowId: z.string().max(60).optional(),
+  })
+  .refine(
+    (d) =>
+      [d.smsText, d.text, d.message, d.msg, d.content, d.body].some(
+        (v) => typeof v === 'string' && v.trim().length >= 8
+      ),
+    { message: 'Provide smsText (or text/message/msg/content/body) with at least 8 characters.' }
+  );
+
+async function processIncomingEtbSms(input: {
+  smsText: string;
+  sender?: string;
+  escrowId?: string;
+  source: 'ANDROID_WEBHOOK' | 'SIMULATOR';
+  ipAddress: string;
+}): Promise<
+  | { ok: true; escrow: EscrowOrderRecord; reference: string; amountEtb: number }
+  | { ok: false; statusCode: number; error: string }
+> {
+  const escrow = input.escrowId
+    ? findEscrowById(input.escrowId)
+    : findEscrowByMemoOrId(input.smsText);
+
+  const extracted = extractReferenceFromEthiopianSms(input.smsText);
+  const now = new Date().toISOString();
+
+  if (!escrow) {
+    await recordSmsBridgeEvent({
+      id: crypto.randomUUID(),
+      escrowId: input.escrowId || 'UNMATCHED',
+      sender: input.sender,
+      detectedRail: extracted.detectedRail || undefined,
+      reference: extracted.reference || undefined,
+      amountEtb: extracted.amountEtb,
+      status: 'REJECTED',
+      reason: 'No matching active escrow found by memo code (EE-XXXX-XXXX) or escrow ID.',
+      source: input.source,
+      createdAt: now,
+    });
+    return {
+      ok: false,
+      statusCode: 404,
+      error: 'No matching escrow found by ID or ETB payment memo.',
+    };
+  }
+
+  if (!extracted.reference) {
+    await recordSmsBridgeEvent({
+      id: crypto.randomUUID(),
+      escrowId: escrow.id,
+      etbPaymentMemo: escrow.etbPaymentMemo,
+      sender: input.sender,
+      amountEtb: extracted.amountEtb,
+      status: 'REJECTED',
+      reason: 'Could not extract Telebirr/CBE transaction reference from SMS.',
+      source: input.source,
+      createdAt: now,
+    });
+    return {
+      ok: false,
+      statusCode: 400,
+      error: 'Could not extract Telebirr/CBE transaction reference from SMS.',
+    };
+  }
+
+  if (isProofReferenceUsedElsewhere(extracted.reference, escrow.id)) {
+    await recordSmsBridgeEvent({
+      id: crypto.randomUUID(),
+      escrowId: escrow.id,
+      etbPaymentMemo: escrow.etbPaymentMemo,
+      sender: input.sender,
+      detectedRail: extracted.detectedRail || escrow.paymentRail,
+      reference: extracted.reference,
+      amountEtb: extracted.amountEtb,
+      status: 'REJECTED',
+      reason: 'Duplicate Telebirr/CBE transaction reference already claimed on another escrow.',
+      source: input.source,
+      createdAt: now,
+    });
+    return {
+      ok: false,
+      statusCode: 409,
+      error: 'This Telebirr/CBE transaction reference was already used on another escrow.',
+    };
+  }
+
+  const isP2P = escrow.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+  const expectedEtb = isP2P
+    ? Number((escrow.fiatEquivalentEtb || 0).toFixed(2))
+    : Number((escrow.amount + escrow.feeAmount).toFixed(2));
+
+  if (extracted.amountEtb === null || extracted.amountEtb + 0.01 < expectedEtb) {
+    await recordSmsBridgeEvent({
+      id: crypto.randomUUID(),
+      escrowId: escrow.id,
+      etbPaymentMemo: escrow.etbPaymentMemo,
+      sender: input.sender,
+      detectedRail: extracted.detectedRail || escrow.paymentRail,
+      reference: extracted.reference,
+      amountEtb: extracted.amountEtb,
+      status: 'REJECTED',
+      reason: `Detected ETB (${extracted.amountEtb ?? 'missing'}) is below expected total (${expectedEtb} ETB).`,
+      source: input.source,
+      createdAt: now,
+    });
+    return {
+      ok: false,
+      statusCode: 409,
+      error: 'SMS ETB amount missing or below expected escrow total.',
+    };
+  }
+
+  try {
+    const updated = await withEscrowLock(escrow.id, async () => {
+      const current = findEscrowById(escrow.id);
+      if (!current) throw new Error('NOT_FOUND');
+
+      const railUsed = extracted.detectedRail || current.paymentRail;
+      const verificationUrl = buildReceiptVerificationUrl(
+        railUsed,
+        extracted.reference!,
+        current.sellerReceivingRails?.cbeAccount
+      );
+
+      // Idempotent repeat delivery of same verified TX
+      if (
+        current.smsVerified &&
+        current.proofReference?.toUpperCase() === extracted.reference!.toUpperCase()
+      ) {
+        return current;
+      }
+
+      if (isP2P) {
+        if (current.status !== 'FUNDED') throw new Error('INVALID_STATE');
+        current.status = 'PROOF_SUBMITTED';
+        current.inspectionDeadline = new Date(Date.now() + 48 * 3600 * 1000).toISOString();
+      } else {
+        if (current.currency !== 'ETB' || current.status !== 'CREATED') {
+          throw new Error('INVALID_STATE');
+        }
+        current.status = 'FUNDED';
+        current.custodyVerification = 'ETB_SMS_VERIFIED';
+      }
+
+      current.smsVerified = true;
+      current.proofReference = extracted.reference!;
+      current.receiptVerificationUrl = verificationUrl;
+      current.proofNotes = `Auto-verified via ${input.source === 'SIMULATOR' ? 'SMS Bridge Simulator' : 'Android SMS Bridge'}${input.sender ? ` [${input.sender}]` : ''} (${extracted.amountEtb!.toLocaleString()} ETB)`;
+      current.updatedAt = now;
+      current.auditLogs.unshift({
+        id: crypto.randomUUID(),
+        escrowId: current.id,
+        actorId: current.sellerId,
+        actorName:
+          input.source === 'SIMULATOR' ? 'Solo SMS Bridge (Simulator)' : 'Android ETB SMS Bridge',
+        action: 'ETB_SMS_AUTO_VERIFIED',
+        ipAddress: input.ipAddress,
+        metadata: {
+          reference: extracted.reference,
+          amountEtb: extracted.amountEtb,
+          sender: input.sender,
+          memo: current.etbPaymentMemo,
+          verificationUrl,
+        },
+        createdAt: now,
+      });
+
+      await saveEscrow(current);
+      await recordSmsBridgeEvent({
+        id: crypto.randomUUID(),
+        escrowId: current.id,
+        etbPaymentMemo: current.etbPaymentMemo,
+        sender: input.sender,
+        detectedRail: railUsed,
+        reference: extracted.reference!,
+        amountEtb: extracted.amountEtb!,
+        verificationUrl,
+        status: 'VERIFIED',
+        reason: `Auto-verified ${extracted.amountEtb!.toLocaleString()} ETB via ${railUsed}`,
+        source: input.source,
+        createdAt: now,
+      });
+      return current;
+    });
+
+    return {
+      ok: true,
+      escrow: updated,
+      reference: extracted.reference!,
+      amountEtb: extracted.amountEtb!,
+    };
+  } catch (err) {
+    const code = err instanceof Error ? err.message : 'UNKNOWN';
+    if (code === 'INVALID_STATE') {
+      return {
+        ok: false,
+        statusCode: 409,
+        error: 'Escrow is no longer awaiting ETB payment confirmation.',
+      };
+    }
+    return {
+      ok: false,
+      statusCode: 500,
+      error: 'Failed to process ETB SMS verification.',
+    };
+  }
+}
+
+/**
+ * Zero-license Solo Operator Webhook:
+ * Receives forwarded Telebirr/CBE SMS alerts from Android SMS-Forwarder apps
+ * authenticated with either:
+ *   1. X-Ethio-Signature (HMAC-SHA256 hex digest of raw body)
+ *   2. X-Ethio-Secret / Authorization: Bearer (constant-time match against ETHIO_ESCROW_WEBHOOK_SECRET)
+ */
+apiRouter.post('/webhooks/etb-sms', financialRateLimiter, async (req: Request, res: Response) => {
+  const sig =
+    typeof req.headers['x-ethio-signature'] === 'string' ? req.headers['x-ethio-signature'] : '';
+  const sharedHeader =
+    typeof req.headers['x-ethio-secret'] === 'string'
+      ? req.headers['x-ethio-secret']
+      : typeof req.headers['x-ethio-webhook-secret'] === 'string'
+      ? req.headers['x-ethio-webhook-secret']
+      : typeof req.headers.authorization === 'string' && req.headers.authorization.startsWith('Bearer ')
+      ? req.headers.authorization.slice(7)
+      : '';
+
+  const rawBody = (req as Request & { rawBody?: string }).rawBody || JSON.stringify(req.body || {});
+  const hmacOk = Boolean(sig && verifyWebhookHmac(rawBody, sig));
+  const secretOk = Boolean(sharedHeader && verifyWebhookSharedSecret(sharedHeader));
+
+  if (!hmacOk && !secretOk) {
+    return res.status(401).json({
+      error: 'Unauthorized webhook. Provide a valid X-Ethio-Signature HMAC or X-Ethio-Secret header.',
+    });
+  }
+
+  const parsed = EtbSmsWebhookSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Provide smsText (or text/message/msg/content) in webhook payload.' });
+  }
+
+  const smsText = (
+    parsed.data.smsText ||
+    parsed.data.text ||
+    parsed.data.message ||
+    parsed.data.msg ||
+    parsed.data.content ||
+    parsed.data.body ||
+    ''
+  ).trim();
+  const sender = (parsed.data.sender || parsed.data.from || '').trim() || undefined;
+
+  const result = await processIncomingEtbSms({
+    smsText,
+    sender,
+    escrowId: parsed.data.escrowId,
+    source: 'ANDROID_WEBHOOK',
+    ipAddress: req.ip || '127.0.0.1',
+  });
+
+  if (!result.ok) {
+    return res.status(result.statusCode).json({ error: result.error });
+  }
+
+  return res.json({
+    verified: true,
+    escrowId: result.escrow.id,
+    etbPaymentMemo: result.escrow.etbPaymentMemo,
+    reference: result.reference,
+    amountEtb: result.amountEtb,
+    status: result.escrow.status,
+    receiptVerificationUrl: result.escrow.receiptVerificationUrl,
+  });
+});
+
+apiRouter.get('/webhooks/etb-sms/events', requireAuth, (req: AuthedRequest, res: Response) => {
+  const user = findUserById(req.user!.userId);
+  if (!user) return res.status(404).json({ error: 'User not found.' });
+  const events = listSmsBridgeEventsForUser(
+    user.id,
+    user.role === 'ARBITRATOR' || user.role === 'MERCHANT'
+  );
+  return res.json({ events });
+});
+
+apiRouter.post(
+  '/webhooks/etb-sms/test',
+  requireAuth,
+  financialRateLimiter,
+  async (req: AuthedRequest, res: Response) => {
+    const user = findUserById(req.user!.userId);
+    if (!user) return res.status(404).json({ error: 'User not found.' });
+
+    const parsed = EtbSmsWebhookSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Provide smsText (min 8 chars) to test the SMS bridge.' });
+    }
+
+    const smsText = (
+      parsed.data.smsText ||
+      parsed.data.text ||
+      parsed.data.message ||
+      parsed.data.msg ||
+      parsed.data.content ||
+      parsed.data.body ||
+      ''
+    ).trim();
+    const sender = (parsed.data.sender || parsed.data.from || 'Telebirr (127)').trim();
+
+    const targetEscrow = parsed.data.escrowId
+      ? findEscrowById(parsed.data.escrowId)
+      : findEscrowByMemoOrId(smsText);
+
+    if (!targetEscrow) {
+      return res.status(404).json({
+        error: 'No active escrow matched that memo code (EE-XXXX-XXXX) or escrow ID.',
+      });
+    }
+
+    if (targetEscrow.sellerId !== user.id && user.role !== 'ARBITRATOR') {
+      return res.status(403).json({
+        error: 'Only the receiving seller (or arbitrator) can simulate incoming SMS verification on this escrow.',
+      });
+    }
+
+    const result = await processIncomingEtbSms({
+      smsText,
+      sender,
+      escrowId: targetEscrow.id,
+      source: 'SIMULATOR',
+      ipAddress: req.ip || '127.0.0.1',
+    });
+
+    if (!result.ok) {
+      return res.status(result.statusCode).json({ error: result.error });
+    }
+
+    return res.json({
+      verified: true,
+      escrow: result.escrow,
+      reference: result.reference,
+      amountEtb: result.amountEtb,
+    });
+  }
+);
+
+const VerifyOnchainSchema = z.object({
+  chain: z.enum(['Polygon', 'Arbitrum', 'Base', 'Polygon Amoy']),
+  txHash: z.string().regex(/^0x[a-fA-F0-9]{64}$/),
+  customVaultAddress: z.string().regex(/^0x[a-fA-F0-9]{40}$/).optional(),
+  purpose: z.enum(['FUND', 'SETTLE_PAYOUT']).default('FUND'),
+});
+
+apiRouter.post(
+  '/escrows/:id/verify-onchain',
+  requireAuth,
+  requireActivePlatformAndUser,
+  financialRateLimiter,
+  idempotencyGuard,
+  async (req: AuthedRequest, res: Response) => {
+    const parsed = VerifyOnchainSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Provide a valid chain and 0x transaction hash.' });
+    }
+
+    const actor = findUserById(req.user!.userId);
+    if (!actor) return res.status(404).json({ error: 'User not found.' });
+
+    try {
+      const escrowSnapshot = findEscrowById(req.params.id);
+      if (!escrowSnapshot) {
+        return res.status(404).json({ error: 'Escrow not found.' });
+      }
+      if (isOnchainTxHashUsedElsewhere(parsed.data.txHash, escrowSnapshot.id)) {
+        return res.status(409).json({ error: 'This on-chain transaction hash has already been claimed on another escrow.' });
+      }
+
+      const recipientUser =
+        parsed.data.purpose === 'SETTLE_PAYOUT'
+          ? findUserById(escrowSnapshot.buyerId)
+          : findUserById(escrowSnapshot.sellerId);
+
+      const receiptInfo = await verifyOnchainEscrowTx({
+        chain: parsed.data.chain as EvmChainName,
+        txHash: parsed.data.txHash as `0x${string}`,
+        expectedCurrency: escrowSnapshot.currency,
+        expectedRecipient: recipientUser?.walletAddress,
+        customVaultAddress: parsed.data.customVaultAddress,
+      });
+
+      const updated = await withEscrowLock(req.params.id, async () => {
+        const current = findEscrowById(req.params.id);
+        if (!current) throw new Error('NOT_FOUND');
+        if (current.buyerId !== actor.id && current.sellerId !== actor.id) {
+          throw new Error('FORBIDDEN');
+        }
+
+        const expectedHash = computeCanonicalTermsHash({
+          title: current.title,
+          nicheCategory: current.nicheCategory,
+          terms: current.terms,
+          currency: current.currency,
+          amount: current.amount,
+          buyerId: current.buyerId,
+          sellerId: current.sellerId,
+        });
+        if (expectedHash !== current.termsHash) {
+          throw new Error('TERMS_INTEGRITY_MISMATCH');
+        }
+
+        const isP2P = current.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+        const now = new Date().toISOString();
+
+        if (parsed.data.purpose === 'SETTLE_PAYOUT') {
+          if (!isP2P || actor.id !== current.sellerId) {
+            throw new Error('ONLY_FUNDER_CAN_LOCK');
+          }
+          if (current.status !== 'FUNDED' && current.status !== 'PROOF_SUBMITTED') {
+            throw new Error('INVALID_STATE');
+          }
+          current.status = 'COMPLETED';
+          current.custodyVerification = 'ONCHAIN_TX';
+          current.onchainTxHash = receiptInfo.txHash;
+          current.onchainChain = receiptInfo.chain;
+          current.onchainContractAddress = receiptInfo.to;
+          current.updatedAt = now;
+          if ((current.sellerServiceFeeAmount || 0) > 0) {
+            await recordFeeRevenue({
+              id: 'rev-' + crypto.randomUUID().slice(0, 8),
+              escrowId: current.id,
+              currency: current.currency,
+              grossAmount: current.amount,
+              feeRate: current.sellerServiceFeeRate ?? 0.01,
+              feeAmount: current.sellerServiceFeeAmount!,
+              netAmount: current.netRecipientAmount ?? current.amount,
+              sellerId: current.sellerId,
+              sellerName: current.sellerName,
+              createdAt: now,
+            });
+          }
+          current.auditLogs.unshift({
+            id: crypto.randomUUID(),
+            escrowId: current.id,
+            actorId: actor.id,
+            actorName: actor.fullName,
+            action: 'ONCHAIN_PAYOUT_SETTLED',
+            ipAddress: req.ip || '127.0.0.1',
+            metadata: receiptInfo,
+            createdAt: now,
+          });
+          await saveEscrow(current);
+          return current;
+        }
+
+        const expectedFunder = isP2P ? current.sellerId : current.buyerId;
+        if (actor.id !== expectedFunder) {
+          throw new Error('ONLY_FUNDER_CAN_LOCK');
+        }
+        if (current.status !== 'CREATED' && current.status !== 'FUNDED') {
+          throw new Error('INVALID_STATE');
+        }
+
+        current.status = 'FUNDED';
+        current.custodyVerification = 'ONCHAIN_TX';
+        current.onchainTxHash = receiptInfo.txHash;
+        current.onchainChain = receiptInfo.chain;
+        current.onchainContractAddress = receiptInfo.to;
+        current.updatedAt = now;
+        current.auditLogs.unshift({
+          id: crypto.randomUUID(),
+          escrowId: current.id,
+          actorId: actor.id,
+          actorName: actor.fullName,
+          action: 'ONCHAIN_RECEIPT_VERIFIED',
+          ipAddress: req.ip || '127.0.0.1',
+          metadata: receiptInfo,
+          createdAt: now,
+        });
+        await saveEscrow(current);
+        return current;
+      });
+
+      return res.json({ escrow: updated, receipt: receiptInfo });
+    } catch (err) {
+      const code = err instanceof Error ? err.message : 'UNKNOWN';
+      if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });
+      if (code === 'FORBIDDEN' || code === 'ONLY_FUNDER_CAN_LOCK') {
+        return res.status(403).json({ error: 'Only the authorized party can attach this on-chain receipt.' });
+      }
+      if (code === 'INVALID_STATE') return res.status(409).json({ error: 'Escrow state is not valid for this on-chain step.' });
+      if (code === 'TX_NOT_FOUND') {
+        return res.status(404).json({ error: 'Transaction hash was not found on the selected network yet.' });
+      }
+      if (code === 'TX_REVERTED') {
+        return res.status(400).json({ error: 'On-chain transaction reverted and did not transfer funds.' });
+      }
+      if (code === 'CONTRACT_MISMATCH') {
+        return res.status(400).json({ error: 'Transaction target does not match the specified EthioEscrowVault contract.' });
+      }
+      if (code === 'RECIPIENT_MISMATCH') {
+        return res.status(400).json({ error: 'On-chain transfer logs did not match the counterparty wallet address.' });
+      }
+      return res.status(502).json({ error: 'Unable to verify transaction on the selected RPC network.' });
+    }
+  }
+);
+
+const VerifyOnchainBalanceLockSchema = z.object({
+  chain: z.enum(['Polygon', 'Arbitrum', 'Base', 'Polygon Amoy']),
+  walletAddress: z.string().regex(/^0x[a-fA-F0-9]{40}$/),
+  message: z.string().min(20).max(600),
+  signature: z.string().regex(/^0x[a-fA-F0-9]+$/),
+});
+
+apiRouter.post(
+  '/escrows/:id/verify-onchain-lock',
+  requireAuth,
+  requireActivePlatformAndUser,
+  financialRateLimiter,
+  idempotencyGuard,
+  async (req: AuthedRequest, res: Response) => {
+    const parsed = VerifyOnchainBalanceLockSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid wallet balance lock signature payload.' });
+    }
+
+    const actor = findUserById(req.user!.userId);
+    if (!actor) return res.status(404).json({ error: 'User not found.' });
+
+    const checksummed = getAddress(parsed.data.walletAddress);
+    const snapshot = findEscrowById(req.params.id);
+    if (!snapshot) return res.status(404).json({ error: 'Escrow not found.' });
+
+    if (
+      !parsed.data.message.includes(snapshot.id) ||
+      !parsed.data.message.toLowerCase().includes(checksummed.toLowerCase())
+    ) {
+      return res.status(400).json({ error: 'Lock challenge message does not match this escrow and wallet.' });
+    }
+
+    try {
+      const valid = await verifyMessage({
+        address: checksummed,
+        message: parsed.data.message,
+        signature: parsed.data.signature as `0x${string}`,
+      });
+      if (!valid) {
+        return res.status(401).json({ error: 'Wallet cryptographic signature verification failed.' });
+      }
+
+      const balCheck = await verifyOnchainWalletBalance({
+        chain: parsed.data.chain as EvmChainName,
+        walletAddress: checksummed,
+        currency: snapshot.currency,
+        minAmount: snapshot.amount,
+      });
+      if (!balCheck.sufficient) {
+        return res.status(400).json({
+          error: `Insufficient ${snapshot.currency} on ${parsed.data.chain}. Wallet holds ${balCheck.balanceFormatted} ${snapshot.currency}, needs ${snapshot.amount}.`,
+        });
+      }
+
+      const updated = await withEscrowLock(req.params.id, async () => {
+        const current = findEscrowById(req.params.id);
+        if (!current) throw new Error('NOT_FOUND');
+        const isP2P = current.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+        const expectedFunder = isP2P ? current.sellerId : current.buyerId;
+        if (actor.id !== expectedFunder) throw new Error('ONLY_FUNDER');
+        if (current.status !== 'CREATED' && current.status !== 'FUNDED') {
+          throw new Error('INVALID_STATE');
+        }
+
+        const now = new Date().toISOString();
+        current.status = 'FUNDED';
+        current.custodyVerification = 'ONCHAIN_BALANCE_LOCK';
+        current.onchainChain = parsed.data.chain as EvmChainName;
+        current.onchainContractAddress = checksummed;
+        current.updatedAt = now;
+        current.auditLogs.unshift({
+          id: crypto.randomUUID(),
+          escrowId: current.id,
+          actorId: actor.id,
+          actorName: actor.fullName,
+          action: 'ONCHAIN_BALANCE_PROOF_LOCKED',
+          ipAddress: req.ip || '127.0.0.1',
+          metadata: {
+            chain: parsed.data.chain,
+            walletAddress: checksummed,
+            verifiedBalance: balCheck.balanceFormatted,
+            currency: current.currency,
+          },
+          createdAt: now,
+        });
+        await saveEscrow(current);
+        return current;
+      });
+
+      return res.json({
+        escrow: updated,
+        balanceVerified: balCheck.balanceFormatted,
+        chain: parsed.data.chain,
+      });
+    } catch (err) {
+      const code = err instanceof Error ? err.message : 'UNKNOWN';
+      if (code === 'ONLY_FUNDER') {
+        return res.status(403).json({ error: 'Only the crypto funder can sign this balance lock.' });
+      }
+      if (code === 'INVALID_STATE') {
+        return res.status(409).json({ error: 'Escrow is already past the funding state.' });
+      }
+      return res.status(502).json({ error: 'Unable to verify live wallet balance on RPC network.' });
+    }
+  }
+);
+
+// ---------------- Secure Master Operator Admin Portal Routes ----------------
+
+apiRouter.use('/admin', requireAdminDeviceBinding);
+
+interface PendingWebAuthnChallenge {
+  challengeId: string;
+  challenge: string;
+  purpose: 'BOOTSTRAP' | 'AUTH' | 'ADD_DEVICE';
+  ip: string;
+  deviceHash: string;
+  rpID: string;
+  expectedOrigin: string[];
+  expiresAt: number;
+  tempEmail?: string;
+  tempPasscode?: string;
+  deviceLabel?: string;
+}
+
+const pendingWebAuthnChallenges = new Map<string, PendingWebAuthnChallenge>();
+
+function pruneChallenges() {
+  const now = Date.now();
+  for (const [k, v] of pendingWebAuthnChallenges.entries()) {
+    if (v.expiresAt <= now) {
+      pendingWebAuthnChallenges.delete(k);
+    }
+  }
+}
+
+function consumeChallenge(
+  challengeId: string,
+  expectedPurpose: PendingWebAuthnChallenge['purpose'],
+  _ip: string,
+  deviceHash?: string
+): PendingWebAuthnChallenge | null {
+  pruneChallenges();
+  const entry = pendingWebAuthnChallenges.get(challengeId);
+  if (!entry) return null;
+  pendingWebAuthnChallenges.delete(challengeId);
+  if (
+    !deviceHash ||
+    !entry.deviceHash ||
+    entry.purpose !== expectedPurpose ||
+    entry.expiresAt <= Date.now() ||
+    entry.deviceHash !== deviceHash
+  ) {
+    return null;
+  }
+  return entry;
+}
+
+function maskEmailHint(email?: string): string | null {
+  if (!email || !email.includes('@')) return null;
+  const [local, domain] = email.split('@');
+  if (local.length <= 2) return `${local[0] || '*'}***@${domain}`;
+  return `${local[0]}***${local[local.length - 1]}@${domain}`;
+}
+
+async function createTrackedAdminSession(
+  req: Request,
+  opts: { adminLabel: string; credentialId?: string }
+): Promise<string> {
+  const ip = getRequestIp(req);
+  const deviceHash = getDeviceFingerprintHash(req);
+  const { token, jti, expiresAt } = signAdminAuthToken(opts);
+  await issueAdminSession({
+    jti,
+    credentialId: opts.credentialId,
+    deviceFingerprintHash: deviceHash,
+    ipAddress: ip,
+    adminLabel: opts.adminLabel,
+    createdAt: new Date().toISOString(),
+    expiresAt,
+    revoked: false,
+  });
+  clearAdminAuthStrikes(ip, deviceHash);
+  return token;
+}
+
+function sanitizePasskeysForClient(settings: PlatformAdminSettings) {
+  return (settings.passkeys || []).map((p) => ({
+    id: p.id,
+    deviceLabel: p.deviceLabel,
+    credentialDeviceType: p.credentialDeviceType,
+    credentialBackedUp: p.credentialBackedUp,
+    userVerified: p.userVerified,
+    counter: p.counter,
+    createdAt: p.createdAt,
+    lastUsedAt: p.lastUsedAt,
+  }));
+}
+
+function sanitizeAdminSettings(settings: PlatformAdminSettings) {
+  return {
+    defaultSettlementMode: settings.defaultSettlementMode,
+    allowUserModeSelection: settings.allowUserModeSelection,
+    cryptoSellerFeeRate: settings.cryptoSellerFeeRate,
+    externalTransferFeeRate: settings.externalTransferFeeRate ?? 0.015,
+    adminSecurityLevel: settings.adminSecurityLevel || 'OPEN',
+    allowAnyAdminDevice: settings.allowAnyAdminDevice !== false,
+    hasRecoveryKey: Boolean(settings.recoveryCodeHash && settings.recoveryCodeSalt),
+    hasPasscodeConfigured:
+      isEnvAdminPasscodeConfigured() ||
+      Boolean(settings.adminPasscodeHash && settings.adminPasscodeSalt),
+    platformFrozen: Boolean(settings.platformFrozen),
+    platformFreezeReason: settings.platformFreezeReason || '',
+    allowSandboxDemo: Boolean(settings.allowSandboxDemo),
+    activeHoldingAccountId: settings.activeHoldingAccountId,
+    holdingAccounts: settings.holdingAccounts,
+    feeCollectionWallets: settings.feeCollectionWallets || [],
+    masterEmailHint: maskEmailHint(settings.masterEmail || process.env.ETHIO_ESCROW_ADMIN_EMAIL),
+    masterEnrollmentLocked: Boolean(settings.masterEnrollmentLocked),
+    envOwnerSealConfigured: isEnvOwnerSealConfigured(),
+    updatedAt: settings.updatedAt,
+  };
+}
+
+apiRouter.get('/admin/status', (_req: Request, res: Response) => {
+  syncStoreFromDisk();
+  const cfg = getAdminSettings();
+  const passkeys = cfg.passkeys || [];
+  return res.json({
+    securityLevel: cfg.adminSecurityLevel || 'OPEN',
+    allowAnyAdminDevice: cfg.allowAnyAdminDevice !== false,
+    hasRecoveryKey: Boolean(cfg.recoveryCodeHash && cfg.recoveryCodeSalt),
+    hasPasscodeConfigured:
+      isEnvAdminPasscodeConfigured() || Boolean(cfg.adminPasscodeHash && cfg.adminPasscodeSalt),
+    envPasscodeConfigured: isEnvAdminPasscodeConfigured(),
+    envEmailConfigured: isEnvAdminEmailConfigured(),
+    envOwnerSealConfigured: isEnvOwnerSealConfigured(),
+    bootstrapClaimed: Boolean(cfg.adminPasscodeHash && cfg.adminPasscodeSalt),
+    masterEnrollmentLocked: Boolean(cfg.masterEnrollmentLocked || passkeys.length > 0),
+    hasHardwarePasskeys: passkeys.length > 0,
+  });
+});
+
+// 0) Instant Open-Access Entry (Enabled while adminSecurityLevel === 'OPEN')
+apiRouter.post('/admin/quick-enter', strictAdminAuthRateLimiter, async (req: Request, res: Response) => {
+  syncStoreFromDisk();
+  const cfg = getAdminSettings();
+  const level = cfg.adminSecurityLevel || 'OPEN';
+  if (level !== 'OPEN') {
+    return res.status(403).json({
+      error: `Open instant entry is disabled (current security level: ${level}). Sign in with your Admin credentials.`,
+      securityLevel: level,
+    });
+  }
+  const token = await createTrackedAdminSession(req, {
+    adminLabel: 'Owner (Open Access)',
+  });
+  return res.json({ token, securityLevel: level });
+});
+
+// 1) One-Time Master Operator Hardware Biometric + Recovery Enrollment
+const PasskeyBootstrapOptionsSchema = z.object({
+  email: z.string().email().max(120).optional(),
+  recoveryPasscode: z.string().min(8).max(128),
+  ownerSeal: z.string().max(160).optional(),
+  deviceLabel: z.string().min(2).max(60).optional(),
+});
+
+apiRouter.post(
+  '/admin/passkey/bootstrap-options',
+  strictAdminAuthRateLimiter,
+  async (req: Request, res: Response) => {
+    const ip = getRequestIp(req);
+    const deviceHash = getDeviceFingerprintHash(req);
+    const cfg = getAdminSettings();
+    const passkeys = cfg.passkeys || [];
+
+    if (cfg.masterEnrollmentLocked || passkeys.length > 0 || (cfg.adminPasscodeHash && cfg.adminPasscodeSalt)) {
+      await recordAdminAuthStrike({
+        ip,
+        deviceHash,
+        reason: 'Attempted unauthorized biometric re-enrollment while Master Operator is locked',
+        path: req.originalUrl,
+        immediateBan: true,
+      });
+      return res.status(403).json({
+        error: 'Master Operator hardware biometrics are already enrolled and locked. Device and IP permanently banned.',
+        banned: true,
+      });
+    }
+
+    const parsed = PasskeyBootstrapOptionsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({
+        error: 'Provide a valid backup recovery password.',
+      });
+    }
+
+    if (isEnvOwnerSealConfigured() && !verifyEnvOwnerSeal(parsed.data.ownerSeal || '')) {
+      const strike = await recordAdminAuthStrike({
+        ip,
+        deviceHash,
+        reason: 'Invalid ETHIO_ESCROW_OWNER_SEAL during Master Operator enrollment',
+        path: req.originalUrl,
+      });
+      return res.status(strike.bannedNow ? 403 : 401).json({
+        error: strike.bannedNow
+          ? 'Permanently banned after invalid Owner Seal enrollment attempt.'
+          : 'Owner Seal key does not match server ETHIO_ESCROW_OWNER_SEAL.',
+        banned: strike.bannedNow,
+      });
+    }
+
+    if (!isEnvAdminPasscodeConfigured() && parsed.data.recoveryPasscode.trim().length < 12) {
+      return res.status(400).json({
+        error: 'Backup recovery password must be at least 12 characters.',
+      });
+    }
+
+    if (isEnvAdminEmailConfigured() && !verifyEnvAdminEmail(parsed.data.email || '')) {
+      const strike = await recordAdminAuthStrike({
+        ip,
+        deviceHash,
+        reason: 'Email mismatch during Master Operator enrollment',
+        path: req.originalUrl,
+      });
+      return res.status(strike.bannedNow ? 403 : 401).json({
+        error: strike.bannedNow
+          ? 'Permanently banned after repeated failed enrollment attempts.'
+          : 'Operator email does not match ETHIO_ESCROW_ADMIN_EMAIL.',
+        banned: strike.bannedNow,
+      });
+    }
+
+    if (isEnvAdminPasscodeConfigured() && !verifyEnvAdminPasscode(parsed.data.recoveryPasscode)) {
+      const strike = await recordAdminAuthStrike({
+        ip,
+        deviceHash,
+        reason: 'Passcode mismatch against ETHIO_ESCROW_ADMIN_PASSCODE during enrollment',
+        path: req.originalUrl,
+      });
+      return res.status(strike.bannedNow ? 403 : 401).json({
+        error: strike.bannedNow
+          ? 'Permanently banned after repeated failed enrollment attempts.'
+          : 'Passcode must match ETHIO_ESCROW_ADMIN_PASSCODE configured on the server.',
+        banned: strike.bannedNow,
+      });
+    }
+
+    const { rpID, expectedOrigin } = resolveWebAuthnRp(req);
+    const ownerEmail =
+      parsed.data.email?.trim().toLowerCase() ||
+      process.env.ETHIO_ESCROW_ADMIN_EMAIL?.trim().toLowerCase() ||
+      'master-operator@ethio-escrow';
+
+    const options = await generateRegistrationOptions({
+      rpName: 'Ethio-Escrow Master Operator',
+      rpID,
+      userName: ownerEmail,
+      userDisplayName: 'Ethio-Escrow Owner',
+      timeout: 90_000,
+      attestationType: 'none',
+      authenticatorSelection: {
+        residentKey: 'required',
+        userVerification: 'required',
+      },
+    });
+
+    const challengeId = 'wac_' + crypto.randomUUID();
+    pendingWebAuthnChallenges.set(challengeId, {
+      challengeId,
+      challenge: options.challenge,
+      purpose: 'BOOTSTRAP',
+      ip,
+      deviceHash: deviceHash || '',
+      rpID,
+      expectedOrigin,
+      expiresAt: Date.now() + 5 * 60 * 1000,
+      tempEmail: ownerEmail,
+      tempPasscode: parsed.data.recoveryPasscode.trim(),
+      deviceLabel: parsed.data.deviceLabel?.trim() || 'Primary Owner Device',
+    });
+
+    return res.json({ challengeId, options });
+  }
+);
+
+const PasskeyVerifySchema = z.object({
+  challengeId: z.string().min(8).max(120),
+  response: z.record(z.string(), z.unknown()),
+  deviceLabel: z.string().min(2).max(60).optional(),
+});
+
+apiRouter.post(
+  '/admin/passkey/bootstrap-verify',
+  strictAdminAuthRateLimiter,
+  async (req: Request, res: Response) => {
+    const ip = getRequestIp(req);
+    const deviceHash = getDeviceFingerprintHash(req);
+    const parsed = PasskeyVerifySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid WebAuthn enrollment payload.' });
+    }
+
+    const pending = consumeChallenge(parsed.data.challengeId, 'BOOTSTRAP', ip, deviceHash);
+    if (!pending) {
+      return res.status(400).json({ error: 'Enrollment challenge expired, invalid, or device mismatch. Retry setup.' });
+    }
+
+    const cfg = getAdminSettings();
+    if (cfg.masterEnrollmentLocked || (cfg.passkeys && cfg.passkeys.length > 0)) {
+      await recordAdminAuthStrike({
+        ip,
+        deviceHash,
+        reason: 'Unauthorized bootstrap-verify probe while Master Operator is already locked',
+        path: req.originalUrl,
+        immediateBan: true,
+      });
+      return res.status(403).json({ error: 'Master Operator biometrics are already enrolled and locked.', banned: true });
+    }
+
+    try {
+      const verification = await verifyRegistrationResponse({
+        response: parsed.data.response as unknown as RegistrationResponseJSON,
+        expectedChallenge: pending.challenge,
+        expectedOrigin: pending.expectedOrigin,
+        expectedRPID: pending.rpID,
+        requireUserVerification: true,
+      });
+
+      if (!verification.verified || !verification.registrationInfo || !verification.registrationInfo.userVerified) {
+        const strike = await recordAdminAuthStrike({
+          ip,
+          deviceHash,
+          reason: 'Biometric userVerification check failed during Master enrollment',
+          path: req.originalUrl,
+        });
+        return res.status(strike.bannedNow ? 403 : 401).json({
+          error: 'Hardware biometric verification failed (Face ID / Fingerprint required).',
+        });
+      }
+
+      const info = verification.registrationInfo;
+      const now = new Date().toISOString();
+      const recoveryKey = 'EE-OP-' + crypto.randomBytes(12).toString('hex').toUpperCase();
+      const { hash: passHash, salt: passSalt } = hashPassword(pending.tempPasscode || crypto.randomBytes(24).toString('hex'));
+      const { hash: recHash, salt: recSalt } = hashPassword(recoveryKey);
+
+      const passkeyRecord = {
+        id: info.credential.id,
+        publicKeyBase64: Buffer.from(info.credential.publicKey).toString('base64'),
+        counter: info.credential.counter,
+        transports: info.credential.transports,
+        deviceLabel: parsed.data.deviceLabel?.trim() || pending.deviceLabel || 'Primary Owner Device',
+        deviceFingerprintHash: deviceHash || 'unbound',
+        userVerified: info.userVerified,
+        credentialDeviceType: info.credentialDeviceType,
+        credentialBackedUp: info.credentialBackedUp,
+        createdAt: now,
+        lastUsedAt: now,
+      };
+
+      await updateAdminSettings((s) => {
+        s.adminPasscodeHash = passHash;
+        s.adminPasscodeSalt = passSalt;
+        s.recoveryCodeHash = recHash;
+        s.recoveryCodeSalt = recSalt;
+        s.masterEmail = pending.tempEmail;
+        s.passkeys = [passkeyRecord];
+        s.masterEnrollmentLocked = true;
+      });
+
+      await recordSecurityEvent({
+        severity: 'LOW',
+        type: 'MASTER_BIOMETRIC_ENROLLED',
+        ipAddress: ip,
+        deviceFingerprintHash: deviceHash,
+        path: req.originalUrl,
+        details: `Master Operator enrolled hardware passkey "${passkeyRecord.deviceLabel}" and locked enrollment.`,
+        actionTaken: 'LOGGED',
+      });
+
+      const token = await createTrackedAdminSession(req, {
+        adminLabel: `Master Operator (${passkeyRecord.deviceLabel})`,
+        credentialId: passkeyRecord.id,
+      });
+
+      return res.status(201).json({
+        token,
+        recoveryKey,
+        passkey: {
+          id: passkeyRecord.id,
+          deviceLabel: passkeyRecord.deviceLabel,
+          credentialDeviceType: passkeyRecord.credentialDeviceType,
+          createdAt: passkeyRecord.createdAt,
+        },
+      });
+    } catch {
+      await recordAdminAuthStrike({
+        ip,
+        deviceHash,
+        reason: 'Malformed or forged WebAuthn attestation during enrollment',
+        path: req.originalUrl,
+      });
+      return res.status(401).json({ error: 'Biometric attestation could not be verified for this origin.' });
+    }
+  }
+);
+
+// 2) Automatic / 1-Tap Biometric Recognition Authentication
+apiRouter.post(
+  '/admin/passkey/auth-options',
+  strictAdminAuthRateLimiter,
+  async (req: Request, res: Response) => {
+    const ip = getRequestIp(req);
+    const deviceHash = getDeviceFingerprintHash(req);
+    const passkeys = getAdminPasskeys();
+
+    if (passkeys.length === 0) {
+      return res.status(400).json({ error: 'No biometric passkeys enrolled yet.' });
+    }
+
+    const { rpID, expectedOrigin } = resolveWebAuthnRp(req);
+    const options = await generateAuthenticationOptions({
+      rpID,
+      timeout: 90_000,
+      userVerification: 'required',
+      allowCredentials: passkeys.map((p) => ({
+        id: p.id,
+        transports: p.transports,
+      })),
+    });
+
+    const challengeId = 'waa_' + crypto.randomUUID();
+    pendingWebAuthnChallenges.set(challengeId, {
+      challengeId,
+      challenge: options.challenge,
+      purpose: 'AUTH',
+      ip,
+      deviceHash: deviceHash || '',
+      rpID,
+      expectedOrigin,
+      expiresAt: Date.now() + 5 * 60 * 1000,
+    });
+
+    return res.json({ challengeId, options });
+  }
+);
+
+apiRouter.post(
+  '/admin/passkey/auth-verify',
+  strictAdminAuthRateLimiter,
+  async (req: Request, res: Response) => {
+    const ip = getRequestIp(req);
+    const deviceHash = getDeviceFingerprintHash(req);
+    const parsed = PasskeyVerifySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid biometric verification payload.' });
+    }
+
+    const pending = consumeChallenge(parsed.data.challengeId, 'AUTH', ip, deviceHash);
+    if (!pending) {
+      return res.status(400).json({ error: 'Biometric challenge expired, device mismatched, or already used.' });
+    }
+
+    const authResp = parsed.data.response as unknown as AuthenticationResponseJSON;
+    const passkeys = getAdminPasskeys();
+    const matched = passkeys.find((p) => p.id === authResp.id);
+
+    if (!matched) {
+      const strike = await recordAdminAuthStrike({
+        ip,
+        deviceHash,
+        reason: 'Unknown or spoofed biometric credential ID presented at Admin login',
+        path: req.originalUrl,
+      });
+      return res.status(strike.bannedNow ? 403 : 401).json({
+        error: strike.bannedNow
+          ? 'Permanently banned after unrecognized credential attempts.'
+          : 'Unrecognized biometric credential.',
+        banned: strike.bannedNow,
+      });
+    }
+
+    try {
+      const verification = await verifyAuthenticationResponse({
+        response: authResp,
+        expectedChallenge: pending.challenge,
+        expectedOrigin: pending.expectedOrigin,
+        expectedRPID: pending.rpID,
+        requireUserVerification: true,
+        credential: {
+          id: matched.id,
+          publicKey: new Uint8Array(Buffer.from(matched.publicKeyBase64, 'base64')),
+          counter: matched.counter,
+          transports: matched.transports,
+        },
+      });
+
+      if (!verification.verified || !verification.authenticationInfo.userVerified) {
+        const strike = await recordAdminAuthStrike({
+          ip,
+          deviceHash,
+          reason: 'Biometric signature or Face ID / Fingerprint userVerification failed',
+          path: req.originalUrl,
+        });
+        return res.status(strike.bannedNow ? 403 : 401).json({
+          error: strike.bannedNow
+            ? 'Permanently banned after repeated failed biometric checks.'
+            : 'Biometric verification failed.',
+          banned: strike.bannedNow,
+        });
+      }
+
+      const newCounter = verification.authenticationInfo.newCounter;
+      if (matched.counter > 0 && newCounter <= matched.counter) {
+        await revokeAllAdminSessions();
+        await recordAdminAuthStrike({
+          ip,
+          deviceHash,
+          reason: `Cloned or replayed biometric authenticator counter detected (${newCounter} <= ${matched.counter})`,
+          path: req.originalUrl,
+          immediateBan: true,
+        });
+        return res.status(403).json({
+          error: 'Cloned authenticator counter detected. All sessions revoked and device permanently banned.',
+          banned: true,
+        });
+      }
+
+      matched.counter = newCounter;
+      matched.lastUsedAt = new Date().toISOString();
+      await upsertAdminPasskey(matched);
+
+      const token = await createTrackedAdminSession(req, {
+        adminLabel: `Master Operator (${matched.deviceLabel})`,
+        credentialId: matched.id,
+      });
+
+      return res.json({
+        token,
+        recognizedDevice: matched.deviceLabel,
+      });
+    } catch {
+      const strike = await recordAdminAuthStrike({
+        ip,
+        deviceHash,
+        reason: 'Cryptographic assertion verification error on Admin biometric login',
+        path: req.originalUrl,
+      });
+      return res.status(strike.bannedNow ? 403 : 401).json({
+        error: strike.bannedNow
+          ? 'Permanently banned after repeated invalid biometric assertions.'
+          : 'Biometric signature verification failed.',
+        banned: strike.bannedNow,
+      });
+    }
+  }
+);
+
+// 3) Emergency Backup Recovery Login (requires passcode + recovery key + optional ownerSeal)
+const AdminRecoveryLoginSchema = z.object({
+  passcode: z.string().min(8).max(128),
+  recoveryKey: z.string().max(128).optional(),
+  email: z.string().max(120).optional(),
+  ownerSeal: z.string().max(160).optional(),
+});
+
+apiRouter.post(
+  '/admin/auth/recovery-login',
+  strictAdminAuthRateLimiter,
+  async (req: Request, res: Response) => {
+    const ip = getRequestIp(req);
+    const deviceHash = getDeviceFingerprintHash(req);
+    const parsed = AdminRecoveryLoginSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid recovery credentials format.' });
+    }
+
+    if (isEnvOwnerSealConfigured() && !verifyEnvOwnerSeal(parsed.data.ownerSeal || '')) {
+      const strike = await recordAdminAuthStrike({
+        ip,
+        deviceHash,
+        reason: 'Invalid ETHIO_ESCROW_OWNER_SEAL during Admin recovery login',
+        path: req.originalUrl,
+      });
+      return res.status(strike.bannedNow ? 403 : 401).json({
+        error: strike.bannedNow ? 'Permanently banned.' : 'Invalid Owner Seal or recovery credentials.',
+        banned: strike.bannedNow,
+      });
+    }
+
+    const cfg = getAdminSettings();
+    if (isEnvAdminEmailConfigured() && !verifyEnvAdminEmail(parsed.data.email || '')) {
+      const strike = await recordAdminAuthStrike({
+        ip,
+        deviceHash,
+        reason: 'Invalid operator email during Admin recovery login',
+        path: req.originalUrl,
+      });
+      return res.status(strike.bannedNow ? 403 : 401).json({
+        error: strike.bannedNow ? 'Permanently banned.' : 'Invalid recovery credentials.',
+        banned: strike.bannedNow,
+      });
+    }
+
+    const passOk = isEnvAdminPasscodeConfigured()
+      ? verifyEnvAdminPasscode(parsed.data.passcode)
+      : Boolean(
+          cfg.adminPasscodeHash &&
+            cfg.adminPasscodeSalt &&
+            verifyPassword(parsed.data.passcode.trim(), cfg.adminPasscodeSalt, cfg.adminPasscodeHash)
+        );
+
+    const hasRecCode = Boolean(cfg.recoveryCodeHash && cfg.recoveryCodeSalt);
+    const recOk =
+      !hasRecCode ||
+      Boolean(
+        parsed.data.recoveryKey &&
+          verifyPassword(parsed.data.recoveryKey.trim(), cfg.recoveryCodeSalt!, cfg.recoveryCodeHash!)
+      );
+
+    if (!passOk || !recOk) {
+      const strike = await recordAdminAuthStrike({
+        ip,
+        deviceHash,
+        reason: 'Failed Admin emergency recovery login attempt',
+        path: req.originalUrl,
+      });
+      return res.status(strike.bannedNow ? 403 : 401).json({
+        error: strike.bannedNow
+          ? 'Permanently banned after failed Admin recovery attempts.'
+          : 'Invalid recovery password or Master Recovery Key.',
+        banned: strike.bannedNow,
+      });
+    }
+
+    await recordSecurityEvent({
+      severity: 'HIGH',
+      type: 'ADMIN_RECOVERY_LOGIN',
+      ipAddress: ip,
+      deviceFingerprintHash: deviceHash,
+      path: req.originalUrl,
+      details: 'Emergency recovery login used to access Operator Admin Console.',
+      actionTaken: 'LOGGED',
+    });
+
+    const token = await createTrackedAdminSession(req, {
+      adminLabel: 'Master Operator (Recovery)',
+    });
+    return res.json({ token });
+  }
+);
+
+// Legacy bootstrap/login preserved strictly for pre-passkey fallback only; blocked once biometrics or env secrets are set
+const AdminBootstrapSchema = z.object({
+  passcode: z.string().min(12).max(128),
+  ownerSeal: z.string().max(160).optional(),
+});
+
+apiRouter.post('/admin/bootstrap', strictAdminAuthRateLimiter, async (req: Request, res: Response) => {
+  const ip = getRequestIp(req);
+  const deviceHash = getDeviceFingerprintHash(req);
+  const cfg = getAdminSettings();
+  if (
+    isEnvAdminPasscodeConfigured() ||
+    isEnvAdminEmailConfigured() ||
+    isEnvOwnerSealConfigured() ||
+    cfg.masterEnrollmentLocked ||
+    (cfg.passkeys && cfg.passkeys.length > 0) ||
+    (cfg.adminPasscodeHash && cfg.adminPasscodeSalt)
+  ) {
+    await recordAdminAuthStrike({
+      ip,
+      deviceHash,
+      reason: 'Unauthorized legacy Admin bootstrap probe after owner lock or env protection',
+      path: req.originalUrl,
+      immediateBan: true,
+    });
+    return res.status(403).json({ error: 'Admin access is locked to Owner enrollment. Device permanently banned.', banned: true });
+  }
+
+  const parsed = AdminBootstrapSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Admin password must be at least 12 characters.' });
+  }
+  const { hash, salt } = hashPassword(parsed.data.passcode.trim());
+  await updateAdminSettings((s) => {
+    s.adminPasscodeHash = hash;
+    s.adminPasscodeSalt = salt;
+    s.masterEnrollmentLocked = true;
+  });
+  const token = await createTrackedAdminSession(req, { adminLabel: 'Solo Operator Admin' });
+  return res.status(201).json({ token });
+});
+
+const AdminLoginSchema = z.object({
+  passcode: z.string().min(1).max(128),
+  email: z.string().max(120).optional(),
+  ownerSeal: z.string().max(160).optional(),
+});
+
+apiRouter.post('/admin/login', strictAdminAuthRateLimiter, async (req: Request, res: Response) => {
+  syncStoreFromDisk();
+  const ip = getRequestIp(req);
+  const deviceHash = getDeviceFingerprintHash(req);
+  const cfg = getAdminSettings();
+  const level = cfg.adminSecurityLevel || 'OPEN';
+
+  const parsed = AdminLoginSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Enter your Admin password.' });
+  }
+
+  // Email verification enforced in BIOMETRIC / FORTRESS levels when configured
+  const emailRequired = level === 'FORTRESS' || level === 'BIOMETRIC';
+  if (emailRequired && isEnvAdminEmailConfigured() && !verifyEnvAdminEmail(parsed.data.email || '')) {
+    const strike = await recordAdminAuthStrike({
+      ip,
+      deviceHash,
+      reason: 'Invalid Operator Email on Admin login',
+      path: req.originalUrl,
+    });
+    return res.status(strike.bannedNow ? 403 : 401).json({
+      error: strike.bannedNow ? 'Too many failed attempts.' : 'Operator email does not match configured owner email.',
+      banned: strike.bannedNow,
+    });
+  }
+
+  // When Admin switches off "Any Device" mode in BIOMETRIC/FORTRESS and has passkeys enrolled,
+  // password-only login is blocked to enforce strict approved-device-only access (use passkey or recovery key).
+  if (
+    cfg.allowAnyAdminDevice === false &&
+    (level === 'BIOMETRIC' || level === 'FORTRESS') &&
+    (cfg.passkeys || []).length > 0
+  ) {
+    await recordAdminAuthStrike({
+      ip,
+      deviceHash,
+      reason: 'Password-only login blocked while Approved Devices Only lock is active',
+      path: req.originalUrl,
+    });
+    return res.status(403).json({
+      error:
+        'Approved Devices Only mode is turned on. Sign in with Face ID / Fingerprint on an approved device, or use your backup Recovery Key.',
+    });
+  }
+
+  // Hardware Owner Seal enforced strictly in FORTRESS level
+  if (level === 'FORTRESS' && isEnvOwnerSealConfigured() && !verifyEnvOwnerSeal(parsed.data.ownerSeal || '')) {
+    const strike = await recordAdminAuthStrike({
+      ip,
+      deviceHash,
+      reason: 'Invalid Owner Seal on Admin login',
+      path: req.originalUrl,
+    });
+    return res.status(strike.bannedNow ? 403 : 401).json({
+      error: strike.bannedNow ? 'Too many failed attempts.' : 'Invalid Owner Seal or password.',
+      banned: strike.bannedNow,
+    });
+  }
+
+  const candidatePass = parsed.data.passcode.trim();
+  const hasUiPasscode = Boolean(cfg.adminPasscodeHash && cfg.adminPasscodeSalt);
+  const uiPassValid = hasUiPasscode
+    ? verifyPassword(candidatePass, cfg.adminPasscodeSalt!, cfg.adminPasscodeHash!)
+    : false;
+  const envPassValid = isEnvAdminPasscodeConfigured() ? verifyEnvAdminPasscode(candidatePass) : false;
+
+  if (!hasUiPasscode && !isEnvAdminPasscodeConfigured()) {
+    return res.status(403).json({ error: 'Admin password is not configured yet.' });
+  }
+
+  // Accept UI-configured passcode OR env passcode cleanly
+  if (!uiPassValid && !envPassValid) {
+    const strike = await recordAdminAuthStrike({
+      ip,
+      deviceHash,
+      reason: 'Invalid Admin password',
+      path: req.originalUrl,
+    });
+    return res.status(strike.bannedNow ? 403 : 401).json({
+      error: strike.bannedNow ? 'Too many failed attempts.' : 'Invalid Admin password.',
+      banned: strike.bannedNow,
+    });
+  }
+
+  const token = await createTrackedAdminSession(req, { adminLabel: 'Master Operator (Passcode)' });
+  return res.json({ token });
+});
+
+const AdminSecurityLevelUpdateSchema = z.object({
+  securityLevel: z.enum(['OPEN', 'PASSCODE', 'BIOMETRIC', 'FORTRESS']),
+  allowAnyAdminDevice: z.boolean().optional(),
+  newPasscode: z.string().min(6).max(128).optional(),
+  ownerEmail: z.string().email().max(120).optional(),
+});
+
+apiRouter.post('/admin/security-level', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const parsed = AdminSecurityLevelUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({
+      error: 'Select a valid security level (password must be at least 6 characters if provided).',
+    });
+  }
+
+  const cfg = getAdminSettings();
+  const previousLevel = cfg.adminSecurityLevel || 'OPEN';
+  const targetLevel = parsed.data.securityLevel;
+  const rotatedPasscode = Boolean(parsed.data.newPasscode?.trim());
+  const hasExistingPass =
+    Boolean(cfg.adminPasscodeHash && cfg.adminPasscodeSalt) || isEnvAdminPasscodeConfigured();
+
+  if (targetLevel !== 'OPEN' && !rotatedPasscode && !hasExistingPass) {
+    return res.status(400).json({
+      error: 'Set an Admin Password first (min 6 characters) before locking down Admin access.',
+    });
+  }
+
+  const updated = await updateAdminSettings((s) => {
+    if (parsed.data.newPasscode?.trim()) {
+      const { hash, salt } = hashPassword(parsed.data.newPasscode.trim());
+      s.adminPasscodeHash = hash;
+      s.adminPasscodeSalt = salt;
+    }
+    if (parsed.data.ownerEmail?.trim()) {
+      s.masterEmail = parsed.data.ownerEmail.trim().toLowerCase();
+    }
+    if (parsed.data.allowAnyAdminDevice !== undefined) {
+      s.allowAnyAdminDevice = parsed.data.allowAnyAdminDevice;
+    }
+    s.adminSecurityLevel = targetLevel;
+  });
+
+  // When hardening from OPEN or rotating the password, kick out all other old sessions
+  // and immediately return a fresh token so the Admin's current device never gets locked out.
+  let freshToken: string | undefined;
+  let revokedOthers = 0;
+  if ((targetLevel !== 'OPEN' && previousLevel === 'OPEN') || rotatedPasscode || parsed.data.allowAnyAdminDevice === false) {
+    freshToken = await createTrackedAdminSession(req, {
+      adminLabel: `Admin (${targetLevel})`,
+    });
+    revokedOthers = await revokeOtherAdminSessions(verifyAdminAuthToken(freshToken).payload?.jti || '');
+  }
+
+  await recordSecurityEvent({
+    severity: targetLevel === 'OPEN' ? 'HIGH' : 'LOW',
+    type: 'ADMIN_SECURITY_LEVEL_CHANGED',
+    ipAddress: getRequestIp(req),
+    deviceFingerprintHash: getDeviceFingerprintHash(req),
+    path: req.originalUrl,
+    details: `Admin security set to ${targetLevel}, anyDevice=${updated.allowAnyAdminDevice !== false}, rotatedPassword=${rotatedPasscode}, revokedOtherSessions=${revokedOthers}.`,
+    actionTaken: 'LOGGED',
+  });
+
+  return res.json({
+    settings: sanitizeAdminSettings(updated),
+    token: freshToken,
+    revokedOthers,
+    adminSessions: listActiveAdminSessions(),
+  });
+});
+
+apiRouter.post('/admin/recovery-key/rotate', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const rawKey = `EE-REC-${crypto.randomBytes(4).toString('hex').toUpperCase()}-${crypto
+    .randomBytes(4)
+    .toString('hex')
+    .toUpperCase()}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+  const { hash, salt } = hashPassword(rawKey);
+  const updated = await updateAdminSettings((s) => {
+    s.recoveryCodeHash = hash;
+    s.recoveryCodeSalt = salt;
+  });
+  await recordSecurityEvent({
+    severity: 'LOW',
+    type: 'ADMIN_RECOVERY_KEY_ROTATED',
+    ipAddress: getRequestIp(req),
+    deviceFingerprintHash: getDeviceFingerprintHash(req),
+    path: req.originalUrl,
+    details: 'Admin generated a new one-time backup recovery key.',
+    actionTaken: 'LOGGED',
+  });
+  return res.json({
+    recoveryKey: rawKey,
+    settings: sanitizeAdminSettings(updated),
+  });
+});
+
+apiRouter.post('/admin/logout', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  if (req.admin?.jti) {
+    await revokeAdminSession(req.admin.jti);
+  }
+  return res.json({ locked: true });
+});
+
+apiRouter.get('/admin/dashboard', requireAdmin, (_req: AuthedAdminRequest, res: Response) => {
+  const raw = getAdminSettings();
+  return res.json({
+    settings: sanitizeAdminSettings(raw),
+    users: listAllUsersForAdmin(),
+    escrows: listAllEscrows(),
+    feeRevenues: listFeeRevenues(),
+    passkeys: sanitizePasskeysForClient(raw),
+    bannedEntities: listBannedEntities(),
+    securityEvents: listSecurityEvents(),
+    p2pOffers: listAllP2POffersForAdmin(),
+    withdrawals: listAllWithdrawalsForAdmin(),
+    cryptoTransfers: listAllCryptoTransfersForAdmin(),
+    smsEvents: listSmsBridgeEventsForAdmin(),
+    adminSessions: listActiveAdminSessions(),
+    dbDiagnostics: getAdminDatabaseDiagnostics(),
+  });
+});
+
+apiRouter.get('/admin/database/stats', requireAdmin, (_req: AuthedAdminRequest, res: Response) => {
+  return res.json(getAdminDatabaseDiagnostics());
+});
+
+const AdminDbExportQuerySchema = z.object({
+  dataset: z.enum(['all', 'users', 'support', 'escrows', 'incidents', 'withdrawals', 'security']).default('all'),
+  format: z.enum(['json', 'csv']).default('csv'),
+});
+
+apiRouter.get('/admin/database/export', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const parsed = AdminDbExportQuerySchema.safeParse(req.query);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid export dataset or format.' });
+  }
+  const out = exportAdminDatabase(parsed.data.dataset, parsed.data.format);
+  await recordSecurityEvent({
+    severity: 'LOW',
+    type: 'ADMIN_DATABASE_EXPORT',
+    ipAddress: getRequestIp(req),
+    deviceFingerprintHash: getDeviceFingerprintHash(req),
+    path: req.originalUrl,
+    details: `Operator exported ${parsed.data.dataset} (${parsed.data.format.toUpperCase()}).`,
+    actionTaken: 'LOGGED',
+  });
+  res.setHeader('Content-Type', out.contentType);
+  res.setHeader('Content-Disposition', `attachment; filename="${out.filename}"`);
+  return res.send(out.body);
+});
+
+apiRouter.get('/admin/security', requireAdmin, (_req: AuthedAdminRequest, res: Response) => {
+  const raw = getAdminSettings();
+  return res.json({
+    passkeys: sanitizePasskeysForClient(raw),
+    bannedEntities: listBannedEntities(),
+    securityEvents: listSecurityEvents(),
+    adminSessions: listActiveAdminSessions(),
+  });
+});
+
+// Enroll additional trusted hardware device while authenticated as Master Operator
+const AddPasskeyOptionsSchema = z.object({
+  deviceLabel: z.string().min(2).max(60),
+});
+
+apiRouter.post(
+  '/admin/passkeys/add-options',
+  requireAdmin,
+  async (req: AuthedAdminRequest, res: Response) => {
+    const parsed = AddPasskeyOptionsSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Provide a device label (e.g., iPhone 16 Face ID).' });
+    }
+    const cfg = getAdminSettings();
+    const passkeys = cfg.passkeys || [];
+    const { rpID, expectedOrigin } = resolveWebAuthnRp(req);
+    const options = await generateRegistrationOptions({
+      rpName: 'Ethio-Escrow Master Operator',
+      rpID,
+      userName: cfg.masterEmail || 'master-operator@ethio-escrow',
+      userDisplayName: 'Ethio-Escrow Owner',
+      timeout: 90_000,
+      attestationType: 'none',
+      excludeCredentials: passkeys.map((p) => ({ id: p.id, transports: p.transports })),
+      authenticatorSelection: {
+        residentKey: 'required',
+        userVerification: 'required',
+      },
+    });
+    const challengeId = 'wad_' + crypto.randomUUID();
+    pendingWebAuthnChallenges.set(challengeId, {
+      challengeId,
+      challenge: options.challenge,
+      purpose: 'ADD_DEVICE',
+      ip: getRequestIp(req),
+      deviceHash: getDeviceFingerprintHash(req) || '',
+      rpID,
+      expectedOrigin,
+      expiresAt: Date.now() + 5 * 60 * 1000,
+      deviceLabel: parsed.data.deviceLabel.trim(),
+    });
+    return res.json({ challengeId, options });
+  }
+);
+
+apiRouter.post(
+  '/admin/passkeys/add-verify',
+  requireAdmin,
+  async (req: AuthedAdminRequest, res: Response) => {
+    const ip = getRequestIp(req);
+    const deviceHash = getDeviceFingerprintHash(req);
+    const parsed = PasskeyVerifySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ error: 'Invalid WebAuthn device enrollment payload.' });
+    }
+    const pending = consumeChallenge(parsed.data.challengeId, 'ADD_DEVICE', ip, deviceHash);
+    if (!pending) {
+      return res.status(400).json({ error: 'Device enrollment challenge expired or hardware mismatch.' });
+    }
+    try {
+      const verification = await verifyRegistrationResponse({
+        response: parsed.data.response as unknown as RegistrationResponseJSON,
+        expectedChallenge: pending.challenge,
+        expectedOrigin: pending.expectedOrigin,
+        expectedRPID: pending.rpID,
+        requireUserVerification: true,
+      });
+      if (!verification.verified || !verification.registrationInfo || !verification.registrationInfo.userVerified) {
+        return res.status(401).json({ error: 'Device biometric verification failed.' });
+      }
+      const info = verification.registrationInfo;
+      const now = new Date().toISOString();
+      const rec = {
+        id: info.credential.id,
+        publicKeyBase64: Buffer.from(info.credential.publicKey).toString('base64'),
+        counter: info.credential.counter,
+        transports: info.credential.transports,
+        deviceLabel: parsed.data.deviceLabel?.trim() || pending.deviceLabel || 'Trusted Backup Device',
+        deviceFingerprintHash: deviceHash || 'unbound',
+        userVerified: info.userVerified,
+        credentialDeviceType: info.credentialDeviceType,
+        credentialBackedUp: info.credentialBackedUp,
+        createdAt: now,
+        lastUsedAt: now,
+      };
+      await upsertAdminPasskey(rec);
+      await recordSecurityEvent({
+        severity: 'LOW',
+        type: 'TRUSTED_DEVICE_ADDED',
+        ipAddress: ip,
+        deviceFingerprintHash: deviceHash,
+        path: req.originalUrl,
+        details: `Master Operator added trusted biometric device "${rec.deviceLabel}".`,
+        actionTaken: 'LOGGED',
+      });
+      return res.status(201).json({ passkeys: sanitizePasskeysForClient(getAdminSettings()) });
+    } catch {
+      return res.status(400).json({ error: 'Unable to verify new biometric device.' });
+    }
+  }
+);
+
+apiRouter.delete('/admin/passkeys/:id', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const current = getAdminPasskeys();
+  if (current.length <= 1) {
+    return res.status(400).json({ error: 'Cannot remove your last remaining biometric passkey.' });
+  }
+  const removed = await removeAdminPasskey(req.params.id);
+  if (!removed) {
+    return res.status(404).json({ error: 'Passkey not found.' });
+  }
+  return res.json({ passkeys: sanitizePasskeysForClient(getAdminSettings()) });
+});
+
+const AdminBanSchema = z.object({
+  type: z.enum(['USER', 'IP', 'DEVICE']),
+  value: z.string().min(2).max(200),
+  label: z.string().max(120).optional(),
+  reason: z.string().min(4).max(300),
+});
+
+apiRouter.post('/admin/bans', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const parsed = AdminBanSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Provide entity type, target value, and permanent ban reason.' });
+  }
+  const reason = parsed.data.reason.trim();
+  if (parsed.data.type === 'USER') {
+    const bannedUser = await banUserAccount(parsed.data.value.trim(), reason);
+    if (!bannedUser) {
+      return res.status(404).json({ error: 'Target user account not found.' });
+    }
+  } else {
+    await banEntity({
+      type: parsed.data.type,
+      value: parsed.data.value.trim(),
+      label: parsed.data.label?.trim(),
+      reason,
+    });
+  }
+  await recordSecurityEvent({
+    severity: 'CRITICAL',
+    type: 'MANUAL_OPERATOR_PERMANENT_BAN',
+    ipAddress: getRequestIp(req),
+    userId: parsed.data.type === 'USER' ? parsed.data.value.trim() : undefined,
+    path: req.originalUrl,
+    details: `Operator permanently banned ${parsed.data.type} (${parsed.data.value}): ${reason}`,
+    actionTaken: 'PERMANENT_BAN',
+  });
+  return res.status(201).json({
+    bannedEntities: listBannedEntities(),
+    users: listAllUsersForAdmin(),
+    securityEvents: listSecurityEvents(),
+  });
+});
+
+apiRouter.delete('/admin/bans/:id', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const ok = await unbanEntity(req.params.id);
+  if (!ok) {
+    return res.status(404).json({ error: 'Ban record not found.' });
+  }
+  return res.json({
+    bannedEntities: listBannedEntities(),
+    users: listAllUsersForAdmin(),
+  });
+});
+
+const AdminSettingsUpdateSchema = z.object({
+  defaultSettlementMode: z.enum(['DIRECT_P2P', 'OPERATOR_HOLDING']).optional(),
+  allowUserModeSelection: z.boolean().optional(),
+  cryptoSellerFeeRate: z.number().min(0).max(0.25).optional(),
+  externalTransferFeeRate: z.number().min(0).max(0.25).optional(),
+  platformFrozen: z.boolean().optional(),
+  platformFreezeReason: z.string().max(300).optional(),
+  allowSandboxDemo: z.boolean().optional(),
+  activeHoldingAccountId: z.string().min(3).max(80).optional(),
+});
+
+apiRouter.patch('/admin/settings', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const parsed = AdminSettingsUpdateSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid Admin settings payload.' });
+  }
+  const wasFrozen = Boolean(getAdminSettings().platformFrozen);
+  const updated = await updateAdminSettings((s) => {
+    if (parsed.data.defaultSettlementMode !== undefined) {
+      s.defaultSettlementMode = parsed.data.defaultSettlementMode;
+    }
+    if (parsed.data.allowUserModeSelection !== undefined) {
+      s.allowUserModeSelection = parsed.data.allowUserModeSelection;
+    }
+    if (parsed.data.cryptoSellerFeeRate !== undefined) {
+      s.cryptoSellerFeeRate = Number(parsed.data.cryptoSellerFeeRate.toFixed(5));
+    }
+    if (parsed.data.externalTransferFeeRate !== undefined) {
+      s.externalTransferFeeRate = Number(parsed.data.externalTransferFeeRate.toFixed(5));
+    }
+    if (parsed.data.platformFrozen !== undefined) {
+      s.platformFrozen = parsed.data.platformFrozen;
+    }
+    if (parsed.data.platformFreezeReason !== undefined) {
+      s.platformFreezeReason = parsed.data.platformFreezeReason.trim();
+    }
+    if (parsed.data.allowSandboxDemo !== undefined) {
+      s.allowSandboxDemo = parsed.data.allowSandboxDemo;
+    }
+    if (parsed.data.activeHoldingAccountId) {
+      const target = s.holdingAccounts.find((a) => a.id === parsed.data.activeHoldingAccountId);
+      if (target) {
+        s.activeHoldingAccountId = target.id;
+        s.holdingAccounts.forEach((a) => {
+          if (a.id === target.id) a.isActive = true;
+          else if (a.rail === target.rail) a.isActive = false;
+        });
+      }
+    }
+  });
+
+  if (parsed.data.platformFrozen !== undefined && parsed.data.platformFrozen !== wasFrozen) {
+    await recordSecurityEvent({
+      severity: parsed.data.platformFrozen ? 'CRITICAL' : 'LOW',
+      type: parsed.data.platformFrozen ? 'PLATFORM_EMERGENCY_FREEZE_ENABLED' : 'PLATFORM_EMERGENCY_FREEZE_LIFTED',
+      ipAddress: getRequestIp(req),
+      deviceFingerprintHash: getDeviceFingerprintHash(req),
+      path: req.originalUrl,
+      details: parsed.data.platformFrozen
+        ? `Operator enabled global emergency freeze: ${updated.platformFreezeReason || 'Operator hold'}`
+        : 'Operator lifted global platform freeze.',
+      actionTaken: 'LOGGED',
+    });
+  }
+
+  return res.json({ settings: sanitizeAdminSettings(updated) });
+});
+
+const CreateHoldingAccountSchema = z.object({
+  label: z.string().min(2).max(80),
+  rail: z.enum(PAYMENT_RAILS),
+  accountName: z.string().min(2).max(80),
+  accountNumber: z.string().min(4).max(120),
+  notes: z.string().max(240).optional(),
+  makeActive: z.boolean().default(true),
+});
+
+apiRouter.post('/admin/holding-accounts', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const parsed = CreateHoldingAccountSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Provide label, rail, account holder name, and account number.' });
+  }
+  const newAcc: OperatorHoldingAccount = {
+    id: 'hold_' + crypto.randomUUID().slice(0, 8),
+    label: parsed.data.label.trim(),
+    rail: parsed.data.rail,
+    accountName: parsed.data.accountName.trim(),
+    accountNumber: parsed.data.accountNumber.trim(),
+    notes: parsed.data.notes?.trim() || undefined,
+    isActive: parsed.data.makeActive,
+    createdAt: new Date().toISOString(),
+  };
+
+  const updated = await updateAdminSettings((s) => {
+    if (parsed.data.makeActive) {
+      s.holdingAccounts.forEach((a) => {
+        if (a.rail === newAcc.rail) a.isActive = false;
+      });
+      s.activeHoldingAccountId = newAcc.id;
+    }
+    s.holdingAccounts.unshift(newAcc);
+  });
+
+  return res.status(201).json({ account: newAcc, settings: sanitizeAdminSettings(updated) });
+});
+
+const UpdateHoldingAccountSchema = z.object({
+  label: z.string().min(2).max(80).optional(),
+  rail: z.enum(PAYMENT_RAILS).optional(),
+  accountName: z.string().min(2).max(80).optional(),
+  accountNumber: z.string().min(4).max(120).optional(),
+  notes: z.string().max(240).optional(),
+  isActive: z.boolean().optional(),
+});
+
+apiRouter.patch('/admin/holding-accounts/:id', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const parsed = UpdateHoldingAccountSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid holding account update fields.' });
+  }
+
+  let found = false;
+  const updated = await updateAdminSettings((s) => {
+    const acc = s.holdingAccounts.find((a) => a.id === req.params.id);
+    if (!acc) return;
+    found = true;
+    if (parsed.data.label !== undefined) acc.label = parsed.data.label.trim();
+    if (parsed.data.rail !== undefined) acc.rail = parsed.data.rail;
+    if (parsed.data.accountName !== undefined) acc.accountName = parsed.data.accountName.trim();
+    if (parsed.data.accountNumber !== undefined) acc.accountNumber = parsed.data.accountNumber.trim();
+    if (parsed.data.notes !== undefined) acc.notes = parsed.data.notes.trim() || undefined;
+    if (parsed.data.isActive !== undefined) {
+      acc.isActive = parsed.data.isActive;
+      if (parsed.data.isActive) {
+        s.holdingAccounts.forEach((other) => {
+          if (other.id !== acc.id && other.rail === acc.rail) other.isActive = false;
+        });
+        s.activeHoldingAccountId = acc.id;
+      }
+    }
+  });
+
+  if (!found) {
+    return res.status(404).json({ error: 'Holding account not found.' });
+  }
+  return res.json({ settings: sanitizeAdminSettings(updated) });
+});
+
+const FeeWalletNetworkEnum = z.enum([
+  'POLYGON',
+  'ARBITRUM',
+  'BASE',
+  'ETHEREUM',
+  'BSC',
+  'TRON_TRC20',
+  'BITCOIN',
+  'TON',
+  'SOLANA',
+]);
+
+const CreateFeeWalletSchema = z.object({
+  label: z.string().trim().min(2).max(80),
+  currency: z.enum(['USDT', 'USDC', 'ETH', 'BTC']),
+  network: FeeWalletNetworkEnum,
+  address: z.string().trim().min(10).max(160),
+  notes: z.string().trim().max(240).optional(),
+  isActive: z.boolean().optional(),
+});
+
+apiRouter.post('/admin/fee-wallets', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const parsed = CreateFeeWalletSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Fill in label, coin, network, and a valid crypto address.' });
+  }
+  const { label, currency, network, address, notes } = parsed.data;
+  if (!isAssetCompatibleWithNetwork(currency, network)) {
+    return res.status(400).json({
+      error: `${currency} cannot be received on the ${network} network. Pick the matching network.`,
+    });
+  }
+  const check = validateAndNormalizeCryptoAddress(address, network);
+  if (!check.valid || !check.normalizedAddress) {
+    return res.status(400).json({
+      error: check.reason || `Invalid ${network} wallet address format.`,
+    });
+  }
+
+  const wallet: FeeCollectionWallet = {
+    id: 'fw_' + crypto.randomUUID().slice(0, 8),
+    label,
+    currency,
+    network,
+    address: check.normalizedAddress,
+    notes: notes || undefined,
+    isActive: parsed.data.isActive ?? true,
+    createdAt: new Date().toISOString(),
+  };
+
+  const updated = await updateAdminSettings((s) => {
+    if (!Array.isArray(s.feeCollectionWallets)) s.feeCollectionWallets = [];
+    if (wallet.isActive) {
+      s.feeCollectionWallets = s.feeCollectionWallets.map((w) =>
+        w.currency === currency && w.network === network ? { ...w, isActive: false } : w
+      );
+    }
+    s.feeCollectionWallets.unshift(wallet);
+  });
+
+  await recordSecurityEvent({
+    severity: 'LOW',
+    type: 'ADMIN_FEE_WALLET_ADDED',
+    ipAddress: getRequestIp(req),
+    deviceFingerprintHash: getDeviceFingerprintHash(req),
+    path: req.originalUrl,
+    details: `Admin added fee wallet "${label}" (${currency} · ${network}): ${wallet.address}`,
+    actionTaken: 'LOGGED',
+  });
+
+  return res.status(201).json({ settings: sanitizeAdminSettings(updated), feeWallet: wallet });
+});
+
+const UpdateFeeWalletSchema = z.object({
+  label: z.string().trim().min(2).max(80).optional(),
+  address: z.string().trim().min(10).max(160).optional(),
+  notes: z.string().trim().max(240).optional(),
+  isActive: z.boolean().optional(),
+});
+
+apiRouter.patch('/admin/fee-wallets/:id', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const parsed = UpdateFeeWalletSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid fee wallet update.' });
+  }
+  const existing = (getAdminSettings().feeCollectionWallets || []).find(
+    (w) => w.id === req.params.id
+  );
+  if (!existing) {
+    return res.status(404).json({ error: 'Fee wallet not found.' });
+  }
+
+  let normalizedAddress = existing.address;
+  if (parsed.data.address !== undefined) {
+    const check = validateAndNormalizeCryptoAddress(parsed.data.address, existing.network);
+    if (!check.valid || !check.normalizedAddress) {
+      return res.status(400).json({
+        error: check.reason || `Invalid ${existing.network} wallet address format.`,
+      });
+    }
+    normalizedAddress = check.normalizedAddress;
+  }
+
+  const updated = await updateAdminSettings((s) => {
+    const list = s.feeCollectionWallets || [];
+    if (parsed.data.isActive === true) {
+      for (const item of list) {
+        if (item.currency === existing.currency && item.network === existing.network) {
+          item.isActive = item.id === existing.id;
+        }
+      }
+    }
+    const target = list.find((w) => w.id === existing.id);
+    if (!target) return;
+    if (parsed.data.label !== undefined) target.label = parsed.data.label;
+    if (parsed.data.address !== undefined) target.address = normalizedAddress;
+    if (parsed.data.notes !== undefined) target.notes = parsed.data.notes || undefined;
+    if (parsed.data.isActive !== undefined) target.isActive = parsed.data.isActive;
+  });
+
+  await recordSecurityEvent({
+    severity: 'LOW',
+    type: 'ADMIN_FEE_WALLET_UPDATED',
+    ipAddress: getRequestIp(req),
+    deviceFingerprintHash: getDeviceFingerprintHash(req),
+    path: req.originalUrl,
+    details: `Admin updated fee wallet "${existing.label}" (${existing.currency} · ${existing.network})`,
+    actionTaken: 'LOGGED',
+  });
+
+  return res.json({ settings: sanitizeAdminSettings(updated) });
+});
+
+apiRouter.delete('/admin/fee-wallets/:id', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const existing = (getAdminSettings().feeCollectionWallets || []).find(
+    (w) => w.id === req.params.id
+  );
+  if (!existing) {
+    return res.status(404).json({ error: 'Fee wallet not found.' });
+  }
+  const updated = await updateAdminSettings((s) => {
+    s.feeCollectionWallets = (s.feeCollectionWallets || []).filter((w) => w.id !== req.params.id);
+  });
+  await recordSecurityEvent({
+    severity: 'LOW',
+    type: 'ADMIN_FEE_WALLET_DELETED',
+    ipAddress: getRequestIp(req),
+    deviceFingerprintHash: getDeviceFingerprintHash(req),
+    path: req.originalUrl,
+    details: `Admin removed fee wallet "${existing.label}" (${existing.currency} · ${existing.network})`,
+    actionTaken: 'LOGGED',
+  });
+  return res.json({ settings: sanitizeAdminSettings(updated) });
+});
+
+apiRouter.delete('/admin/holding-accounts/:id', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const current = getAdminSettings();
+  if (current.holdingAccounts.length <= 1) {
+    return res.status(400).json({ error: 'Keep at least one holding account configured.' });
+  }
+  if (!current.holdingAccounts.some((a) => a.id === req.params.id)) {
+    return res.status(404).json({ error: 'Holding account not found.' });
+  }
+
+  const updated = await updateAdminSettings((s) => {
+    s.holdingAccounts = s.holdingAccounts.filter((a) => a.id !== req.params.id);
+    if (s.activeHoldingAccountId === req.params.id) {
+      s.activeHoldingAccountId = s.holdingAccounts[0]?.id;
+      if (s.holdingAccounts[0]) s.holdingAccounts[0].isActive = true;
+    }
+  });
+
+  return res.json({ settings: sanitizeAdminSettings(updated) });
+});
+
+const AdminUserSupportSchema = z.object({
+  kycTier: z.union([z.literal(0), z.literal(1), z.literal(2)]).optional(),
+  supportNotes: z.string().max(500).optional(),
+  supportProfile: SupportProfileSchema.optional(),
+});
+
+apiRouter.patch('/admin/users/:id/support', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const parsed = AdminUserSupportSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid user support update payload.' });
+  }
+  const target = findUserById(req.params.id);
+  if (!target) {
+    return res.status(404).json({ error: 'User not found.' });
+  }
+
+  if (parsed.data.kycTier !== undefined) {
+    target.kycTier = parsed.data.kycTier;
+  }
+  target.supportProfile = {
+    ...(target.supportProfile || {}),
+    ...(parsed.data.supportProfile || {}),
+    supportNotes:
+      parsed.data.supportNotes !== undefined
+        ? parsed.data.supportNotes.trim()
+        : target.supportProfile?.supportNotes,
+    updatedAt: new Date().toISOString(),
+  };
+
+  await updateUser(target);
+  const updatedEntry = listAllUsersForAdmin().find((u) => u.id === target.id);
+  return res.json({ user: updatedEntry });
+});
+
+apiRouter.get('/admin/users/:id/details', requireAdmin, (req: AuthedAdminRequest, res: Response) => {
+  const dossier = getUserFullDossierForAdmin(req.params.id);
+  if (!dossier) {
+    return res.status(404).json({ error: 'User not found.' });
+  }
+  return res.json(dossier);
+});
+
+const AdminUserControlSchema = z.object({
+  role: z.enum(['TRADER', 'MERCHANT', 'ARBITRATOR']).optional(),
+  kycTier: z.union([z.literal(0), z.literal(1), z.literal(2)]).optional(),
+  isFrozen: z.boolean().optional(),
+  frozenReason: z.string().max(300).optional(),
+  revokeSessions: z.boolean().optional(),
+  resetDeviceLock: z.boolean().optional(),
+  supportNotes: z.string().max(500).optional(),
+});
+
+apiRouter.patch('/admin/users/:id/control', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const parsed = AdminUserControlSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid user governance payload.' });
+  }
+  const target = findUserById(req.params.id);
+  if (!target) {
+    return res.status(404).json({ error: 'User not found.' });
+  }
+
+  const actions: string[] = [];
+  if (parsed.data.role !== undefined) {
+    target.role = parsed.data.role;
+    actions.push(`role=${target.role}`);
+  }
+  if (parsed.data.kycTier !== undefined) {
+    target.kycTier = parsed.data.kycTier;
+    actions.push(`level=${target.kycTier}`);
+  }
+  if (parsed.data.isFrozen !== undefined) {
+    target.isFrozen = parsed.data.isFrozen;
+    target.frozenReason = parsed.data.isFrozen
+      ? parsed.data.frozenReason?.trim() || 'Paused by Admin.'
+      : undefined;
+    actions.push(parsed.data.isFrozen ? 'paused account' : 'unpaused account');
+  }
+  if (parsed.data.revokeSessions) {
+    target.tokenVersion = (target.tokenVersion || 1) + 1;
+    actions.push('signed out all devices');
+  }
+  if (parsed.data.resetDeviceLock) {
+    target.registeredDeviceHash = undefined;
+    target.deviceDnaHash = undefined;
+    target.tokenVersion = (target.tokenVersion || 1) + 1;
+    target.deviceResetCount = (target.deviceResetCount || 0) + 1;
+    actions.push('reset phone lock (lost phone recovery)');
+  }
+  if (parsed.data.supportNotes !== undefined) {
+    target.supportProfile = {
+      ...(target.supportProfile || {}),
+      supportNotes: parsed.data.supportNotes.trim(),
+      updatedAt: new Date().toISOString(),
+    };
+    actions.push('updated support note');
+  }
+
+  if (actions.length > 0) {
+    recordUserActivity(
+      target,
+      parsed.data.resetDeviceLock
+        ? 'ADMIN_DEVICE_RESET'
+        : parsed.data.revokeSessions
+        ? 'ADMIN_LOGOUT_ALL'
+        : 'ADMIN_UPDATED',
+      `Admin action: ${actions.join(', ')}`,
+      getRequestIp(req)
+    );
+  }
+
+  await updateUser(target);
+  await recordSecurityEvent({
+    severity: parsed.data.isFrozen ? 'HIGH' : 'LOW',
+    type: parsed.data.resetDeviceLock
+      ? 'ADMIN_DEVICE_LOCK_RESET'
+      : 'ADMIN_USER_GOVERNANCE_UPDATED',
+    ipAddress: getRequestIp(req),
+    userId: target.id,
+    path: req.originalUrl,
+    details: `Admin updated ${target.fullName}: ${actions.join(', ') || 'no changes'}`,
+    actionTaken: 'LOGGED',
+  });
+
+  const updatedEntry = listAllUsersForAdmin().find((u) => u.id === target.id);
+  return res.json({ user: updatedEntry });
+});
+
+const AdminSwitchModeSchema = z.object({
+  settlementMode: z.enum(['DIRECT_P2P', 'OPERATOR_HOLDING']),
+});
+
+apiRouter.patch('/admin/escrows/:id/settlement-mode', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const parsed = AdminSwitchModeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid settlementMode.' });
+  }
+  try {
+    const updated = await withEscrowLock(req.params.id, async () => {
+      const current = findEscrowById(req.params.id);
+      if (!current) throw new Error('NOT_FOUND');
+      if (current.status === 'COMPLETED' || current.status === 'REFUNDED' || current.status === 'CANCELLED') {
+        throw new Error('ALREADY_FINALIZED');
+      }
+
+      const now = new Date().toISOString();
+      current.settlementMode = parsed.data.settlementMode;
+      if (parsed.data.settlementMode === 'OPERATOR_HOLDING') {
+        const holdAcc = getActiveHoldingAccount(
+          current.currency === 'ETB' || current.nicheCategory === 'P2P_CRYPTO_EXCHANGE'
+            ? current.paymentRail
+            : undefined
+        );
+        current.operatorHoldingAccountId = holdAcc?.id;
+        current.operatorHoldingAccountSnapshot = holdAcc
+          ? {
+              label: holdAcc.label,
+              rail: holdAcc.rail,
+              accountName: holdAcc.accountName,
+              accountNumber: holdAcc.accountNumber,
+              notes: holdAcc.notes,
+            }
+          : undefined;
+        if (!current.operatorHoldingStage || current.operatorHoldingStage === 'NONE') {
+          current.operatorHoldingStage = 'AWAITING_PAYMENT_TO_OPERATOR';
+        }
+      } else {
+        current.operatorHoldingStage = 'NONE';
+      }
+
+      current.updatedAt = now;
+      current.auditLogs.unshift({
+        id: crypto.randomUUID(),
+        escrowId: current.id,
+        actorId: 'admin_operator',
+        actorName: req.admin?.adminLabel || 'Solo Operator Admin',
+        action: 'ADMIN_SWITCHED_SETTLEMENT_MODE',
+        ipAddress: req.ip || '127.0.0.1',
+        metadata: { settlementMode: parsed.data.settlementMode },
+        createdAt: now,
+      });
+
+      await saveEscrow(current);
+      return current;
+    });
+    return res.json({ escrow: updated });
+  } catch (err) {
+    const code = err instanceof Error ? err.message : 'UNKNOWN';
+    if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });
+    if (code === 'ALREADY_FINALIZED') return res.status(409).json({ error: 'Finalized escrows cannot change mode.' });
+    return res.status(500).json({ error: 'Unable to update escrow settlement mode.' });
+  }
+});
+
+const AdminHoldingActionSchema = z.object({
+  action: z.enum(['CONFIRM_HELD', 'DISPATCH_PAYOUT']),
+  payoutReference: z.string().max(120).optional(),
+  notes: z.string().max(400).optional(),
+});
+
+apiRouter.post('/admin/escrows/:id/holding-action', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const parsed = AdminHoldingActionSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid Admin holding action payload.' });
+  }
+
+  try {
+    const updated = await withEscrowLock(req.params.id, async () => {
+      const current = findEscrowById(req.params.id);
+      if (!current) throw new Error('NOT_FOUND');
+      if (current.status === 'COMPLETED' || current.status === 'REFUNDED' || current.status === 'CANCELLED') {
+        throw new Error('ALREADY_FINALIZED');
+      }
+
+      const now = new Date().toISOString();
+      const isP2P = current.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+      current.settlementMode = 'OPERATOR_HOLDING';
+
+      if (!current.operatorHoldingAccountSnapshot) {
+        const holdAcc = getActiveHoldingAccount(current.paymentRail);
+        if (holdAcc) {
+          current.operatorHoldingAccountId = holdAcc.id;
+          current.operatorHoldingAccountSnapshot = {
+            label: holdAcc.label,
+            rail: holdAcc.rail,
+            accountName: holdAcc.accountName,
+            accountNumber: holdAcc.accountNumber,
+            notes: holdAcc.notes,
+          };
+        }
+      }
+
+      if (parsed.data.action === 'CONFIRM_HELD') {
+        current.operatorHoldingStage = 'HELD_BY_OPERATOR';
+        current.custodyVerification = 'OPERATOR_BANK_HELD';
+        if (current.status === 'CREATED') {
+          current.status = 'FUNDED';
+        } else if (isP2P && current.status === 'FUNDED') {
+          current.status = 'PROOF_SUBMITTED';
+        }
+        if (parsed.data.notes?.trim()) {
+          current.proofNotes = parsed.data.notes.trim();
+        }
+        current.auditLogs.unshift({
+          id: crypto.randomUUID(),
+          escrowId: current.id,
+          actorId: 'admin_operator',
+          actorName: req.admin?.adminLabel || 'Solo Operator Admin',
+          action: 'ADMIN_CONFIRMED_HELD_IN_BANK',
+          ipAddress: req.ip || '127.0.0.1',
+          metadata: {
+            holdingAccount: current.operatorHoldingAccountSnapshot?.accountNumber,
+            notes: parsed.data.notes?.trim(),
+          },
+          createdAt: now,
+        });
+      } else {
+        if (!parsed.data.payoutReference || parsed.data.payoutReference.trim().length < 4) {
+          throw new Error('PAYOUT_REF_REQUIRED');
+        }
+        const payoutAmount = current.netRecipientAmount ?? current.amount;
+        const recipientId = isP2P ? current.buyerId : current.sellerId;
+
+        current.operatorHoldingStage = 'DISPATCHED_TO_RECIPIENT';
+        current.operatorPayoutReference = parsed.data.payoutReference.trim();
+        current.operatorDispatchedAt = now;
+        current.status = 'COMPLETED';
+
+        await creditClaimableBalance(recipientId, current.currency, payoutAmount);
+        if ((current.sellerServiceFeeAmount || 0) > 0) {
+          await recordFeeRevenue({
+            id: 'rev-' + crypto.randomUUID().slice(0, 8),
+            escrowId: current.id,
+            currency: current.currency,
+            grossAmount: current.amount,
+            feeRate: current.sellerServiceFeeRate ?? 0.01,
+            feeAmount: current.sellerServiceFeeAmount!,
+            netAmount: payoutAmount,
+            sellerId: current.sellerId,
+            sellerName: current.sellerName,
+            createdAt: now,
+          });
+        }
+
+        current.auditLogs.unshift({
+          id: crypto.randomUUID(),
+          escrowId: current.id,
+          actorId: 'admin_operator',
+          actorName: req.admin?.adminLabel || 'Solo Operator Admin',
+          action: 'ADMIN_DISPATCHED_PAYOUT',
+          ipAddress: req.ip || '127.0.0.1',
+          metadata: {
+            payoutReference: current.operatorPayoutReference,
+            recipientId,
+            payoutAmount,
+            feeDeducted: current.sellerServiceFeeAmount || 0,
+          },
+          createdAt: now,
+        });
+      }
+
+      current.updatedAt = now;
+      await saveEscrow(current);
+      return current;
+    });
+
+    return res.json({ escrow: updated, feeRevenues: listFeeRevenues() });
+  } catch (err) {
+    const code = err instanceof Error ? err.message : 'UNKNOWN';
+    if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });
+    if (code === 'ALREADY_FINALIZED') return res.status(409).json({ error: 'Escrow is already finalized.' });
+    if (code === 'PAYOUT_REF_REQUIRED') {
+      return res.status(400).json({ error: 'Provide the outbound bank / wallet TX reference (min 4 chars) to dispatch payout.' });
+    }
+    return res.status(500).json({ error: 'Failed to execute Admin holding action.' });
+  }
+});
+
+const AdminForceActionSchema = z.object({
+  action: z.enum([
+    'FREEZE_TO_DISPUTE',
+    'APPROVE_PROOF',
+    'FORCE_REFUND_BUYER',
+    'FORCE_RELEASE_PAYOUT',
+  ]),
+  notes: z.string().max(400).optional(),
+});
+
+apiRouter.post('/admin/escrows/:id/force-action', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const parsed = AdminForceActionSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid Admin force-action payload.' });
+  }
+
+  try {
+    const updated = await withEscrowLock(req.params.id, async () => {
+      const current = findEscrowById(req.params.id);
+      if (!current) throw new Error('NOT_FOUND');
+      if (current.status === 'COMPLETED' || current.status === 'REFUNDED' || current.status === 'CANCELLED') {
+        throw new Error('ALREADY_FINALIZED');
+      }
+
+      const now = new Date().toISOString();
+      const isP2P = current.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+      const note = parsed.data.notes?.trim() || 'Executed directly by Master Operator Admin.';
+
+      if (parsed.data.action === 'FREEZE_TO_DISPUTE') {
+        current.status = 'DISPUTED';
+        current.dispute = current.dispute || {
+          id: 'dsp-' + crypto.randomUUID().slice(0, 8),
+          escrowId: current.id,
+          openedById: 'admin_operator',
+          openedByName: req.admin?.adminLabel || 'Master Operator Admin',
+          reason: `[ADMIN FREEZE] ${note}`,
+          evidenceNote: 'Escrow frozen by Master Operator for compliance inspection.',
+          createdAt: now,
+        };
+      } else if (parsed.data.action === 'APPROVE_PROOF') {
+        if (current.status !== 'FUNDED' && current.status !== 'CREATED') {
+          throw new Error('INVALID_STATE');
+        }
+        current.status = 'PROOF_SUBMITTED';
+        current.proofNotes = note;
+        current.inspectionDeadline = new Date(Date.now() + 48 * 3600 * 1000).toISOString();
+      } else if (parsed.data.action === 'FORCE_REFUND_BUYER') {
+        const funderId = isP2P ? current.sellerId : current.buyerId;
+        const isAdditiveLegacyEtb =
+          current.currency === 'ETB' &&
+          current.sellerServiceFeeAmount === undefined &&
+          current.netRecipientAmount === current.amount;
+        const refundAmt = isAdditiveLegacyEtb ? current.amount + current.feeAmount : current.amount;
+        current.status = 'REFUNDED';
+        if (current.settlementMode === 'OPERATOR_HOLDING') {
+          current.operatorHoldingStage = 'DISPATCHED_TO_RECIPIENT';
+          current.operatorDispatchedAt = now;
+        }
+        await creditClaimableBalance(funderId, current.currency, refundAmt);
+        if (isP2P && current.terms?.offerId) {
+          await adjustP2POfferLiquidity(current.terms.offerId, current.amount);
+        }
+      } else if (parsed.data.action === 'FORCE_RELEASE_PAYOUT') {
+        const recipientId = isP2P ? current.buyerId : current.sellerId;
+        const payoutAmount = current.netRecipientAmount ?? current.amount;
+        current.status = 'COMPLETED';
+        if (current.settlementMode === 'OPERATOR_HOLDING') {
+          current.operatorHoldingStage = 'DISPATCHED_TO_RECIPIENT';
+          current.operatorDispatchedAt = now;
+        }
+        await creditClaimableBalance(recipientId, current.currency, payoutAmount);
+        if ((current.sellerServiceFeeAmount || 0) > 0) {
+          await recordFeeRevenue({
+            id: 'rev-' + crypto.randomUUID().slice(0, 8),
+            escrowId: current.id,
+            currency: current.currency,
+            grossAmount: current.amount,
+            feeRate: current.sellerServiceFeeRate ?? 0.01,
+            feeAmount: current.sellerServiceFeeAmount!,
+            netAmount: payoutAmount,
+            sellerId: current.sellerId,
+            sellerName: current.sellerName,
+            createdAt: now,
+          });
+        }
+      }
+
+      current.updatedAt = now;
+      current.auditLogs.unshift({
+        id: crypto.randomUUID(),
+        escrowId: current.id,
+        actorId: 'admin_operator',
+        actorName: req.admin?.adminLabel || 'Master Operator Admin',
+        action: `ADMIN_${parsed.data.action}`,
+        ipAddress: getRequestIp(req),
+        metadata: { notes: note },
+        createdAt: now,
+      });
+
+      await saveEscrow(current);
+      return current;
+    });
+
+    await recordSecurityEvent({
+      severity: 'HIGH',
+      type: `ADMIN_FORCE_${parsed.data.action}`,
+      ipAddress: getRequestIp(req),
+      deviceFingerprintHash: getDeviceFingerprintHash(req),
+      path: req.originalUrl,
+      details: `Operator executed ${parsed.data.action} on escrow ${updated.id}`,
+      actionTaken: 'LOGGED',
+    });
+
+    return res.json({ escrow: updated, feeRevenues: listFeeRevenues() });
+  } catch (err) {
+    const code = err instanceof Error ? err.message : 'UNKNOWN';
+    if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });
+    if (code === 'ALREADY_FINALIZED') return res.status(409).json({ error: 'Escrow is already finalized.' });
+    if (code === 'INVALID_STATE') return res.status(409).json({ error: 'Cannot approve proof from current state.' });
+    return res.status(500).json({ error: 'Failed to execute Admin force action.' });
+  }
+});
+
+const AdminOfferControlSchema = z.object({
+  action: z.enum(['PAUSE', 'RESUME', 'DELETE']),
+});
+
+apiRouter.patch('/admin/p2p-offers/:id', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const parsed = AdminOfferControlSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid P2P offer control action.' });
+  }
+  if (parsed.data.action === 'DELETE') {
+    const deleted = await deleteP2POfferByAdmin(req.params.id);
+    if (!deleted) return res.status(404).json({ error: 'P2P offer not found.' });
+  } else {
+    const updated = await toggleP2POfferByAdmin(req.params.id, parsed.data.action === 'RESUME');
+    if (!updated) return res.status(404).json({ error: 'P2P offer not found.' });
+  }
+  await recordSecurityEvent({
+    severity: 'LOW',
+    type: `ADMIN_P2P_OFFER_${parsed.data.action}`,
+    ipAddress: getRequestIp(req),
+    deviceFingerprintHash: getDeviceFingerprintHash(req),
+    path: req.originalUrl,
+    details: `Operator executed ${parsed.data.action} on P2P offer ${req.params.id}.`,
+    actionTaken: 'LOGGED',
+  });
+  return res.json({ p2pOffers: listAllP2POffersForAdmin() });
+});
+
+apiRouter.post('/admin/sessions/revoke-others', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const currentJti = req.admin?.jti || '';
+  const revokedCount = await revokeOtherAdminSessions(currentJti);
+  await recordSecurityEvent({
+    severity: 'HIGH',
+    type: 'ADMIN_SESSIONS_REVOKED',
+    ipAddress: getRequestIp(req),
+    deviceFingerprintHash: getDeviceFingerprintHash(req),
+    path: req.originalUrl,
+    details: `Operator revoked ${revokedCount} other active Admin session(s).`,
+    actionTaken: 'LOGGED',
+  });
+  return res.json({ revokedCount, adminSessions: listActiveAdminSessions() });
+});
+
+apiRouter.delete('/admin/sessions/:jti', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const targetJti = req.params.jti?.trim();
+  if (!targetJti) {
+    return res.status(400).json({ error: 'Invalid session ID.' });
+  }
+  await revokeAdminSession(targetJti);
+  await recordSecurityEvent({
+    severity: 'LOW',
+    type: 'ADMIN_SESSION_REVOKED_SINGLE',
+    ipAddress: getRequestIp(req),
+    deviceFingerprintHash: getDeviceFingerprintHash(req),
+    path: req.originalUrl,
+    details: `Admin signed out device session ${targetJti}.`,
+    actionTaken: 'LOGGED',
+  });
+  return res.json({
+    revoked: targetJti,
+    adminSessions: listActiveAdminSessions(),
+  });
+});
+
+// Load plug-in backend features added under src/server/features/
+registerCustomFeatures(apiRouter);
+
+apiRouter.use((_req: Request, res: Response) => {
+  return res.status(404).json({ error: 'API endpoint not found.' });
+});
+
+

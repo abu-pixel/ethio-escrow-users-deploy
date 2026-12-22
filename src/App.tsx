@@ -1,0 +1,620 @@
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Moon,
+  Sun,
+  WifiOff,
+} from 'lucide-react';
+import { DownloadAppGate } from './components/DownloadAppGate.tsx';
+import { P2PDeskView } from './components/P2PDeskView.tsx';
+import type { LegalSectionTab } from './components/LegalSupportModal.tsx';
+import { APP_FEATURES, type AppFeatureId } from './features/registry.ts';
+import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall.ts';
+import { escrowApi } from './lib/api.ts';
+import type {
+  CounterpartySummary,
+  CurrencyCode,
+  EscrowOrder,
+  P2POffer,
+  PaymentCapabilities,
+  UserProfile,
+  WithdrawalItem,
+} from './types/escrow.ts';
+
+const UniversalEscrowView = lazy(() =>
+  import('./components/UniversalEscrowView.tsx').then((m) => ({ default: m.UniversalEscrowView }))
+);
+const TransfersView = lazy(() =>
+  import('./components/TransfersView.tsx').then((m) => ({ default: m.TransfersView }))
+);
+const VaultsView = lazy(() =>
+  import('./components/VaultsView.tsx').then((m) => ({ default: m.VaultsView }))
+);
+const ArbitrationView = lazy(() =>
+  import('./components/ArbitrationView.tsx').then((m) => ({ default: m.ArbitrationView }))
+);
+const SecurityView = lazy(() =>
+  import('./components/SecurityView.tsx').then((m) => ({ default: m.SecurityView }))
+);
+const SelfServiceHelpView = lazy(() =>
+  import('./components/SelfServiceHelpView.tsx').then((m) => ({ default: m.SelfServiceHelpView }))
+);
+const AuthModal = lazy(() =>
+  import('./components/AuthModal.tsx').then((m) => ({ default: m.AuthModal }))
+);
+const LegalSupportModal = lazy(() =>
+  import('./components/LegalSupportModal.tsx').then((m) => ({ default: m.LegalSupportModal }))
+);
+
+type AppTab = AppFeatureId;
+type HelpSubTab = 'selfhelp' | 'disputes' | 'safety';
+const PUBLIC_CACHE_KEY = 'ethio-escrow-public-cache-v1';
+
+function readCachedPublicSnapshot(): {
+  offers?: P2POffer[];
+  paymentConfig?: PaymentCapabilities | null;
+} {
+  try {
+    const raw = localStorage.getItem(PUBLIC_CACHE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as {
+      offers?: unknown;
+      paymentConfig?: unknown;
+    };
+    if (!parsed || typeof parsed !== 'object') return {};
+    const safeOffers = Array.isArray(parsed.offers)
+      ? parsed.offers
+          .filter((o): o is P2POffer => Boolean(o && typeof o === 'object' && 'id' in o))
+          .map((o) => ({
+            ...o,
+            paymentMethods: (Array.isArray(o.paymentMethods)
+              ? o.paymentMethods
+              : ['TELEBIRR']) as P2POffer['paymentMethods'],
+          }))
+      : undefined;
+    const safePaymentConfig =
+      parsed.paymentConfig && typeof parsed.paymentConfig === 'object'
+        ? (parsed.paymentConfig as PaymentCapabilities)
+        : null;
+    return {
+      offers: safeOffers,
+      paymentConfig: safePaymentConfig,
+    };
+  } catch {
+    return {};
+  }
+}
+
+export default function App() {
+  const cached = React.useMemo(() => readCachedPublicSnapshot(), []);
+
+  const [activeTab, setActiveTab] = useState<AppTab>('p2p');
+  const [helpSubTab, setHelpSubTab] = useState<HelpSubTab>('selfhelp');
+  const [darkMode, setDarkMode] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [legalModalOpen, setLegalModalOpen] = useState(false);
+  const [legalInitialTab, setLegalInitialTab] = useState<LegalSectionTab>('privacy');
+
+  // Session Bearer token kept strictly in volatile React memory (never localStorage)
+  const [token, setToken] = useState<string | null>(null);
+  const [user, setUser] = useState<UserProfile | null>(null);
+
+  const [offers, setOffers] = useState<P2POffer[]>(
+    Array.isArray(cached.offers) ? cached.offers : []
+  );
+  const [counterparties, setCounterparties] = useState<CounterpartySummary[]>([]);
+  const [paymentConfig, setPaymentConfig] = useState<PaymentCapabilities | null>(
+    cached.paymentConfig ?? null
+  );
+  const [escrows, setEscrows] = useState<EscrowOrder[]>([]);
+  const [arbitrationCases, setArbitrationCases] = useState<EscrowOrder[]>([]);
+  const [claimableBalances, setClaimableBalances] = useState<Partial<Record<CurrencyCode, number>>>({});
+  const [withdrawals, setWithdrawals] = useState<WithdrawalItem[]>([]);
+  const [loadingPublic, setLoadingPublic] = useState(!cached.offers?.length);
+
+  const isOnline = useOnlineStatus();
+  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', darkMode);
+  }, [darkMode]);
+
+  useEffect(() => {
+    if (!isInstalled || typeof window === 'undefined') return;
+    const p = window.location.pathname.toLowerCase();
+    if (p === '/privacy') {
+      setLegalInitialTab('privacy');
+      setLegalModalOpen(true);
+    } else if (p === '/terms') {
+      setLegalInitialTab('terms');
+      setLegalModalOpen(true);
+    }
+  }, [isInstalled]);
+
+  const offersLenRef = useRef(offers.length);
+  const paymentConfigRef = useRef<PaymentCapabilities | null>(paymentConfig);
+  const publicFetchInFlightRef = useRef(false);
+  const prevOnlineRef = useRef(isOnline);
+
+  useEffect(() => {
+    offersLenRef.current = offers.length;
+  }, [offers.length]);
+
+  useEffect(() => {
+    paymentConfigRef.current = paymentConfig;
+  }, [paymentConfig]);
+
+  const loadPublicData = useCallback(async () => {
+    if (publicFetchInFlightRef.current) return;
+    publicFetchInFlightRef.current = true;
+    setLoadingPublic((prev) => prev && offersLenRef.current === 0);
+    try {
+      const [offersRes, cpRes, payCfg] = await Promise.all([
+        escrowApi.getP2POffers(),
+        escrowApi.getCounterparties(),
+        escrowApi.getPaymentConfig().catch(() => null),
+      ]);
+      const nextOffers = Array.isArray(offersRes?.offers) ? offersRes.offers : [];
+      setOffers(nextOffers);
+      setCounterparties(Array.isArray(cpRes?.counterparties) ? cpRes.counterparties : []);
+      if (payCfg && typeof payCfg === 'object') setPaymentConfig(payCfg);
+      try {
+        localStorage.setItem(
+          PUBLIC_CACHE_KEY,
+          JSON.stringify({
+            offers: nextOffers,
+            paymentConfig: payCfg || paymentConfigRef.current,
+          })
+        );
+      } catch {
+        // Ignore quota errors on low-storage devices
+      }
+    } catch {
+      // Handled gracefully with cached snapshot or empty arrays
+    } finally {
+      publicFetchInFlightRef.current = false;
+      setLoadingPublic(false);
+    }
+  }, []);
+
+  const loadAuthenticatedData = useCallback(async (authToken: string) => {
+    try {
+      const [profileRes, escrowsRes, arbRes] = await Promise.all([
+        escrowApi.getProfile(authToken),
+        escrowApi.getEscrows(authToken),
+        escrowApi.getArbitrationCases(authToken),
+      ]);
+      setUser(profileRes.user);
+      setClaimableBalances(escrowsRes?.claimableBalances || {});
+      setWithdrawals(Array.isArray(profileRes?.withdrawals) ? profileRes.withdrawals : []);
+      setEscrows(Array.isArray(escrowsRes?.escrows) ? escrowsRes.escrows : []);
+      setArbitrationCases(Array.isArray(arbRes?.cases) ? arbRes.cases : []);
+    } catch {
+      setToken(null);
+      setUser(null);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isInstalled) {
+      loadPublicData();
+    }
+  }, [isInstalled, loadPublicData]);
+
+  // Smoothly refresh once when internet reconnects after being offline
+  useEffect(() => {
+    const wasOffline = !prevOnlineRef.current;
+    prevOnlineRef.current = isOnline;
+    if (wasOffline && isOnline && isInstalled) {
+      loadPublicData();
+      if (token) loadAuthenticatedData(token);
+    }
+  }, [isOnline, isInstalled, token, loadPublicData, loadAuthenticatedData]);
+
+  const handleAuthenticated = (newToken: string, newUser: UserProfile) => {
+    setToken(newToken);
+    setUser(newUser);
+    loadAuthenticatedData(newToken);
+  };
+
+  const handleSignOut = () => {
+    setToken(null);
+    setUser(null);
+    setEscrows([]);
+    setArbitrationCases([]);
+    setClaimableBalances({});
+    setWithdrawals([]);
+  };
+
+  const handleOrderCreated = (order: EscrowOrder) => {
+    setEscrows((prev) => [order, ...(Array.isArray(prev) ? prev : [])]);
+    loadPublicData();
+    setActiveTab('vaults');
+  };
+
+  const handleEscrowUpdated = (
+    updated: EscrowOrder,
+    balances?: Partial<Record<CurrencyCode, number>>
+  ) => {
+    setEscrows((prev) => (Array.isArray(prev) ? prev.map((e) => (e.id === updated.id ? updated : e)) : [updated]));
+    if (balances) setClaimableBalances(balances);
+    loadPublicData();
+    if (token) {
+      escrowApi
+        .getArbitrationCases(token)
+        .then((res) => setArbitrationCases(Array.isArray(res?.cases) ? res.cases : []))
+        .catch(() => undefined);
+    }
+  };
+
+  const handleCaseResolved = (resolved: EscrowOrder) => {
+    setEscrows((prev) => prev.map((e) => (e.id === resolved.id ? resolved : e)));
+    setArbitrationCases((prev) =>
+      prev.map((c) => (c.id === resolved.id ? resolved : c)).filter((c) => c.status === 'DISPUTED')
+    );
+    loadPublicData();
+    if (token) loadAuthenticatedData(token);
+  };
+
+  const openLegal = (section: LegalSectionTab) => {
+    setLegalInitialTab(section);
+    setLegalModalOpen(true);
+  };
+
+  const navItems = APP_FEATURES;
+
+  const lazyFallback = (
+    <div className="space-y-4">
+      <div className="h-24 animate-pulse rounded-xl bg-slate-200/70 dark:bg-slate-800/70" />
+      <div className="h-48 animate-pulse rounded-xl bg-slate-200/70 dark:bg-slate-800/70" />
+    </div>
+  );
+
+  if (!isInstalled) {
+    return (
+      <DownloadAppGate
+        appName="Ethio-Escrow"
+        shortName="EthioEscrow"
+        subtitle="Safe P2P crypto buy & sell with Telebirr, CBE, and 32 more Ethiopian banks"
+        isInstallable={isInstallable}
+        isIOS={isIOS}
+        darkMode={darkMode}
+        onToggleDarkMode={() => setDarkMode((d) => !d)}
+        onInstall={install}
+      />
+    );
+  }
+
+  return (
+    <div className="min-h-dvh overflow-x-clip bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      {/* Three-Zone Top Bar Contract */}
+      <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 pt-safe backdrop-blur-md dark:border-slate-800 dark:bg-slate-900/95">
+        <div className="px-safe mx-auto flex h-14 max-w-7xl items-center justify-between gap-2 px-3 sm:h-16 sm:gap-4 sm:px-6 lg:gap-8">
+          <button
+            type="button"
+            onClick={() => setActiveTab('p2p')}
+            className="font-display shrink-0 whitespace-nowrap text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 sm:text-lg"
+          >
+            Ethio-Escrow
+          </button>
+
+          <nav aria-label="Primary navigation" className="hidden min-w-0 items-center gap-3 md:flex lg:gap-6">
+            {navItems.map((item) => {
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`min-h-[40px] shrink-0 whitespace-nowrap border-b-2 text-xs font-medium transition-colors lg:text-sm ${
+                    active
+                      ? 'border-emerald-700 text-emerald-800 dark:border-emerald-400 dark:text-emerald-300'
+                      : 'border-transparent text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              );
+            })}
+          </nav>
+
+          <div className="flex min-w-0 shrink-0 items-center">
+            <button
+              type="button"
+              onClick={() => setAuthModalOpen(true)}
+              className="inline-flex min-h-[40px] max-w-[130px] items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-800 sm:max-w-[190px] sm:px-4"
+            >
+              <span className="truncate">{user ? user.fullName : 'Sign In'}</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Workspace utility strip below header */}
+      <div className="border-b border-slate-200/80 bg-white/60 dark:border-slate-800/80 dark:bg-slate-900/40">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-2.5 text-xs text-slate-600 dark:text-slate-400 sm:px-6">
+          <div className="truncate">
+            {user ? (
+              <span>
+                Hi,{' '}
+                <strong className="font-semibold text-slate-900 dark:text-slate-200">
+                  {user.fullName}
+                </strong>{' '}
+                · {escrows.length} {escrows.length === 1 ? 'trade' : 'trades'}
+                {arbitrationCases.length > 0 ? ` · ${arbitrationCases.length} open problem` : ''}
+              </span>
+            ) : (
+              <span>
+                Safe P2P Crypto Buy &amp; Sell · Money is locked before you pay
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setDarkMode((d) => !d)}
+              aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
+            >
+              {darkMode ? <Sun className="h-3.5 w-3.5" /> : <Moon className="h-3.5 w-3.5" />}
+              <span>{darkMode ? 'Light' : 'Dark'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Emergency Platform Freeze / User Account Freeze Banners */}
+      {paymentConfig?.platformFrozen && (
+        <div className="border-b border-red-300 bg-red-50 px-4 py-2.5 text-center text-xs font-medium text-red-800 dark:border-red-900/60 dark:bg-red-950/60 dark:text-red-200">
+          <AlertTriangle className="mr-1.5 inline h-3.5 w-3.5" />
+          <strong>App Paused for Safety:</strong>{' '}
+          {paymentConfig.platformFreezeReason ||
+            'New trades and cash-outs are paused for a short time.'}
+        </div>
+      )}
+      {user?.isFrozen && (
+        <div className="border-b border-amber-300 bg-amber-50 px-4 py-2 text-center text-xs font-medium text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-200">
+          <strong>Your Account Is Paused:</strong>{' '}
+          {user.frozenReason || 'Please contact support to unlock your account.'}
+        </div>
+      )}
+
+      {/* Main Content */}
+      <main className="px-safe mx-auto max-w-7xl px-3 pb-[calc(5.75rem+env(safe-area-inset-bottom,0px))] pt-5 sm:px-6 sm:pt-6 md:pb-12">
+        {loadingPublic && offers.length === 0 ? (
+          lazyFallback
+        ) : (
+          <Suspense fallback={lazyFallback}>
+            {activeTab === 'p2p' && (
+              <P2PDeskView
+                offers={offers}
+                user={user}
+                token={token}
+                paymentConfig={paymentConfig}
+                onRequireAuth={() => setAuthModalOpen(true)}
+                onOrderCreated={handleOrderCreated}
+                onOfferCreated={(offer) => setOffers((prev) => [offer, ...prev])}
+                onOffersRefresh={loadPublicData}
+              />
+            )}
+            {activeTab === 'universal' && (
+              <UniversalEscrowView
+                counterparties={counterparties}
+                user={user}
+                token={token}
+                paymentConfig={paymentConfig}
+                onRequireAuth={() => setAuthModalOpen(true)}
+                onEscrowCreated={handleOrderCreated}
+              />
+            )}
+            {activeTab === 'transfers' && (
+              <TransfersView
+                user={user}
+                token={token}
+                counterparties={counterparties}
+                claimableBalances={claimableBalances}
+                paymentConfig={paymentConfig}
+                onRequireAuth={() => setAuthModalOpen(true)}
+                onBalancesUpdated={(balances, wd) => {
+                  setClaimableBalances(balances);
+                  if (wd) setWithdrawals((prev) => [wd, ...prev]);
+                }}
+              />
+            )}
+            {activeTab === 'vaults' && (
+              <VaultsView
+                user={user}
+                token={token}
+                escrows={escrows}
+                counterparties={counterparties}
+                claimableBalances={claimableBalances}
+                withdrawals={withdrawals}
+                paymentConfig={paymentConfig}
+                onRequireAuth={() => setAuthModalOpen(true)}
+                onEscrowUpdated={handleEscrowUpdated}
+                onBalanceWithdrawn={(wd, balances) => {
+                  setWithdrawals((prev) => [wd, ...prev]);
+                  setClaimableBalances(balances);
+                }}
+              />
+            )}
+            {activeTab === 'help' && (
+              <div className="space-y-5">
+                <div className="flex w-full max-w-full flex-wrap gap-1 rounded-lg bg-slate-200/70 p-1 dark:bg-slate-800 sm:inline-flex sm:w-auto">
+                  <button
+                    type="button"
+                    onClick={() => setHelpSubTab('selfhelp')}
+                    className={`min-h-[40px] flex-1 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors sm:flex-none sm:px-4 sm:whitespace-nowrap ${
+                      helpSubTab === 'selfhelp'
+                        ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    Quick Fix &amp; Help
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHelpSubTab('disputes')}
+                    className={`min-h-[40px] flex-1 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors sm:flex-none sm:px-4 sm:whitespace-nowrap ${
+                      helpSubTab === 'disputes'
+                        ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    Paused Trades ({arbitrationCases.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setHelpSubTab('safety')}
+                    className={`min-h-[40px] flex-1 rounded-md px-3 py-1.5 text-xs font-semibold transition-colors sm:flex-none sm:px-4 sm:whitespace-nowrap ${
+                      helpSubTab === 'safety'
+                        ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+                        : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                    }`}
+                  >
+                    Safety Tools
+                  </button>
+                </div>
+
+                {helpSubTab === 'selfhelp' ? (
+                  <SelfServiceHelpView
+                    user={user}
+                    paymentConfig={paymentConfig}
+                    escrows={escrows}
+                    disputeCount={arbitrationCases.length}
+                    isOnline={isOnline}
+                    onOpenAccount={() => setAuthModalOpen(true)}
+                    onGoToTab={(tab) => setActiveTab(tab)}
+                    onOpenDisputes={() => setHelpSubTab('disputes')}
+                    onOpenLegal={(section) => openLegal(section)}
+                    onRefreshData={async () => {
+                      await loadPublicData();
+                      if (token) await loadAuthenticatedData(token);
+                    }}
+                  />
+                ) : helpSubTab === 'disputes' ? (
+                  <ArbitrationView
+                    user={user}
+                    token={token}
+                    cases={arbitrationCases}
+                    onRequireAuth={() => setAuthModalOpen(true)}
+                    onCaseResolved={handleCaseResolved}
+                  />
+                ) : (
+                  <SecurityView
+                    user={user}
+                    token={token}
+                    escrows={escrows}
+                    paymentConfig={paymentConfig}
+                    onRequireAuth={() => setAuthModalOpen(true)}
+                    onEscrowUpdated={handleEscrowUpdated}
+                  />
+                )}
+              </div>
+            )}
+          </Suspense>
+        )}
+
+        {/* Play Store Legal, Anti-Scam Policy & Account Deletion Footer */}
+        <footer className="mt-12 border-t border-slate-200 pt-6 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <span>Ethio-Escrow · Safe P2P Crypto &amp; Money Protection</span>
+            <div className="flex flex-wrap items-center gap-4">
+              <button
+                type="button"
+                onClick={() => openLegal('privacy')}
+                className="hover:text-slate-900 hover:underline dark:hover:text-slate-200"
+              >
+                Privacy
+              </button>
+              <button
+                type="button"
+                onClick={() => openLegal('terms')}
+                className="hover:text-slate-900 hover:underline dark:hover:text-slate-200"
+              >
+                Safety Rules
+              </button>
+              <button
+                type="button"
+                onClick={() => openLegal('support')}
+                className="hover:text-slate-900 hover:underline dark:hover:text-slate-200"
+              >
+                Support
+              </button>
+              <button
+                type="button"
+                onClick={() => openLegal('delete')}
+                className="hover:text-red-700 hover:underline dark:hover:text-red-400"
+              >
+                Delete Account
+              </button>
+            </div>
+          </div>
+        </footer>
+      </main>
+
+      {/* Mobile Bottom Tab Bar (5 Roomy Thumb-Zone Tabs) */}
+      <nav
+        aria-label="Mobile navigation"
+        className="px-safe fixed bottom-0 left-0 right-0 z-40 grid min-h-[4rem] grid-cols-5 border-t border-slate-200 bg-white/95 pb-[calc(0.375rem+env(safe-area-inset-bottom,0px))] pt-1.5 backdrop-blur-md dark:border-slate-800 dark:bg-slate-900/95 md:hidden"
+      >
+        {navItems.map((item) => {
+          const active = activeTab === item.id;
+          const Icon = item.Icon;
+          return (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setActiveTab(item.id)}
+              className={`flex min-h-[44px] min-w-0 flex-col items-center justify-center gap-0.5 px-0.5 text-[10px] font-medium leading-tight ${
+                active
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              <Icon className="h-4 w-4 shrink-0" />
+              <span className="max-w-full truncate">{item.shortLabel}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Offline Banner */}
+      {!isOnline && (
+        <div className="fixed bottom-[calc(4.75rem+env(safe-area-inset-bottom,0px))] left-3 right-3 z-50 flex items-center gap-2 rounded-lg bg-amber-600 px-3 py-2 text-xs font-medium text-white shadow-lg sm:left-4 sm:right-auto md:bottom-4">
+          <WifiOff className="h-4 w-4 shrink-0" />
+          <span>No internet — reconnect to keep trading safely</span>
+        </div>
+      )}
+
+      <Suspense fallback={null}>
+        {authModalOpen && (
+          <AuthModal
+            isOpen={authModalOpen}
+            onClose={() => setAuthModalOpen(false)}
+            currentUser={user}
+            token={token}
+            isInstalledApp={isInstalled}
+            isInstallable={isInstallable}
+            allowSandboxDemo={Boolean(paymentConfig?.allowSandboxDemo)}
+            onAuthenticated={handleAuthenticated}
+            onSignOut={handleSignOut}
+            onOpenAccountDeletion={() => openLegal('delete')}
+          />
+        )}
+        {legalModalOpen && (
+          <LegalSupportModal
+            isOpen={legalModalOpen}
+            initialTab={legalInitialTab}
+            onClose={() => setLegalModalOpen(false)}
+            user={user}
+            token={token}
+            onRequireAuth={() => setAuthModalOpen(true)}
+            onAccountDeleted={handleSignOut}
+          />
+        )}
+      </Suspense>
+    </div>
+  );
+}

@@ -1,0 +1,1590 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowDownToLine,
+  CheckCircle2,
+  Clock,
+  CreditCard,
+  Download,
+  ExternalLink,
+  FileCheck2,
+  Lock,
+  MessageSquare,
+  Search,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  Star,
+  Wallet,
+} from 'lucide-react';
+import { computeTermsSha256, escrowApi } from '../lib/api.ts';
+import {
+  connectWalletProvider,
+  signAndDepositEscrowOnchain,
+  signEscrowBalanceLock,
+} from '../lib/web3.ts';
+import {
+  formatReceivingRailsEntries,
+  getNicheLabel,
+  PAYMENT_RAIL_LABELS,
+  type CounterpartySummary,
+  type CurrencyCode,
+  type EscrowOrder,
+  type EscrowStatus,
+  type EvmChainName,
+  type LinkedCryptoDestination,
+  type PaymentCapabilities,
+  type UserProfile,
+  type WithdrawalItem,
+} from '../types/escrow.ts';
+
+interface VaultsViewProps {
+  user: UserProfile | null;
+  token: string | null;
+  escrows: EscrowOrder[];
+  counterparties?: CounterpartySummary[];
+  claimableBalances: Partial<Record<CurrencyCode, number>>;
+  withdrawals: WithdrawalItem[];
+  paymentConfig?: PaymentCapabilities | null;
+  onRequireAuth: () => void;
+  onEscrowUpdated: (escrow: EscrowOrder, balances?: Partial<Record<CurrencyCode, number>>) => void;
+  onBalanceWithdrawn: (
+    withdrawal: WithdrawalItem,
+    balances: Partial<Record<CurrencyCode, number>>
+  ) => void;
+}
+
+function StatusDisplay({ status }: { status: EscrowStatus }) {
+  const map: Record<EscrowStatus, { label: string; colorClass: string; Icon: React.ElementType }> = {
+    CREATED: {
+      label: 'Started · Waiting to Lock',
+      colorClass: 'text-slate-600 dark:text-slate-300',
+      Icon: Clock,
+    },
+    FUNDED: {
+      label: 'Locked · Waiting for Payment',
+      colorClass: 'text-emerald-700 dark:text-emerald-400',
+      Icon: Lock,
+    },
+    PROOF_SUBMITTED: {
+      label: 'Paid · Check & Release',
+      colorClass: 'text-amber-700 dark:text-amber-400',
+      Icon: FileCheck2,
+    },
+    DISPUTED: {
+      label: 'Paused · Help Needed',
+      colorClass: 'text-red-700 dark:text-red-400',
+      Icon: AlertTriangle,
+    },
+    COMPLETED: {
+      label: 'Done · Released',
+      colorClass: 'text-emerald-700 dark:text-emerald-400',
+      Icon: CheckCircle2,
+    },
+    REFUNDED: {
+      label: 'Refunded · Money Returned',
+      colorClass: 'text-slate-600 dark:text-slate-400',
+      Icon: ArrowDownToLine,
+    },
+    CANCELLED: {
+      label: 'Cancelled',
+      colorClass: 'text-slate-500 dark:text-slate-400',
+      Icon: ShieldAlert,
+    },
+  };
+  const cfg = map[status];
+  const Icon = cfg.Icon;
+  return (
+    <span className={`inline-flex items-center gap-1.5 text-xs font-semibold ${cfg.colorClass}`}>
+      <Icon className="h-3.5 w-3.5 shrink-0" />
+      <span>{cfg.label}</span>
+    </span>
+  );
+}
+
+function formatRemaining(isoDate: string, nowMs: number): { label: string; expired: boolean } {
+  const diff = new Date(isoDate).getTime() - nowMs;
+  if (diff <= 0) return { label: 'Time is up — can cancel & refund', expired: true };
+  const totalMinutes = Math.floor(diff / 60000);
+  const hours = Math.floor(totalMinutes / 60);
+  const mins = totalMinutes % 60;
+  if (hours >= 24) {
+    const days = Math.floor(hours / 24);
+    return { label: `${days}d ${hours % 24}h left`, expired: false };
+  }
+  return { label: `${hours}h ${mins}m left`, expired: false };
+}
+
+export const VaultsView: React.FC<VaultsViewProps> = ({
+  user,
+  token,
+  escrows = [],
+  counterparties = [],
+  claimableBalances = {},
+  withdrawals = [],
+  paymentConfig,
+  onRequireAuth,
+  onEscrowUpdated,
+  onBalanceWithdrawn,
+}) => {
+  const safeEscrows = useMemo(() => (Array.isArray(escrows) ? escrows : []), [escrows]);
+  const safeCounterparties = useMemo(
+    () => (Array.isArray(counterparties) ? counterparties : []),
+    [counterparties]
+  );
+  const safeWithdrawals = useMemo(() => (Array.isArray(withdrawals) ? withdrawals : []), [withdrawals]);
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | EscrowStatus>('ALL');
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const [proofRef, setProofRef] = useState('');
+  const [proofNotes, setProofNotes] = useState('');
+  const [disputeReason, setDisputeReason] = useState('');
+  const [evidenceNote, setEvidenceNote] = useState('');
+  const [securityPin, setSecurityPin] = useState('');
+  const [showDisputeBox, setShowDisputeBox] = useState(false);
+  const [showScamBox, setShowScamBox] = useState(false);
+  const [scamReason, setScamReason] = useState('');
+
+  const [chatInput, setChatInput] = useState('');
+  const [counterEvidenceRef, setCounterEvidenceRef] = useState('');
+  const [counterEvidenceStmt, setCounterEvidenceStmt] = useState('');
+  const [ratingScore, setRatingScore] = useState(5);
+  const [ratingComment, setRatingComment] = useState('');
+
+  const [smsOrRefInput, setSmsOrRefInput] = useState('');
+  const [selectedChain, setSelectedChain] = useState<EvmChainName>('Polygon');
+  const [manualTxHash, setManualTxHash] = useState('');
+  const [customVaultAddr, setCustomVaultAddr] = useState('');
+
+  const [withdrawCurrency, setWithdrawCurrency] = useState<CurrencyCode>('ETB');
+  const [withdrawDest, setWithdrawDest] = useState('');
+  const [linkedDestinations, setLinkedDestinations] = useState<LinkedCryptoDestination[]>([]);
+  const [selectedLinkedDestId, setSelectedLinkedDestId] = useState('');
+  const [withdrawPin, setWithdrawPin] = useState('');
+  const [busyAction, setBusyAction] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionSuccess, setActionSuccess] = useState<string | null>(null);
+  const [hashCheckResult, setHashCheckResult] = useState<string | null>(null);
+
+  const [p2pReleaseChecked, setP2pReleaseChecked] = useState(false);
+
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 30000);
+    return () => clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    setP2pReleaseChecked(false);
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (!token) {
+      setLinkedDestinations([]);
+      return;
+    }
+    escrowApi
+      .getTransfersOverview(token)
+      .then((res) => setLinkedDestinations(Array.isArray(res.linkedDestinations) ? res.linkedDestinations : []))
+      .catch(() => undefined);
+  }, [token]);
+
+  const filteredEscrows = useMemo(() => {
+    return safeEscrows.filter((e) => {
+      if (statusFilter !== 'ALL' && e.status !== statusFilter) return false;
+      if (search.trim()) {
+        const q = search.toLowerCase();
+        return (
+          e.id.toLowerCase().includes(q) ||
+          e.title.toLowerCase().includes(q) ||
+          e.buyerName.toLowerCase().includes(q) ||
+          e.sellerName.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [safeEscrows, statusFilter, search]);
+
+  const activeEscrow = useMemo(() => {
+    if (selectedId) {
+      const found = safeEscrows.find((e) => e.id === selectedId);
+      if (found) return found;
+    }
+    return filteredEscrows[0] || null;
+  }, [safeEscrows, filteredEscrows, selectedId]);
+
+  const nonZeroBalances = useMemo(() => {
+    return (Object.entries(claimableBalances || {}) as [CurrencyCode, number][]).filter(
+      ([, val]) => val > 0
+    );
+  }, [claimableBalances]);
+
+  const matchingCryptoDestinations = useMemo(() => {
+    if (withdrawCurrency === 'ETB') return [];
+    return linkedDestinations.filter((d) => d.asset === withdrawCurrency);
+  }, [linkedDestinations, withdrawCurrency]);
+
+  useEffect(() => {
+    if (nonZeroBalances.length > 0 && !nonZeroBalances.some(([c]) => c === withdrawCurrency)) {
+      setWithdrawCurrency(nonZeroBalances[0][0]);
+    }
+  }, [nonZeroBalances, withdrawCurrency]);
+
+  useEffect(() => {
+    if (withdrawCurrency === 'ETB') {
+      setSelectedLinkedDestId('');
+    } else if (!matchingCryptoDestinations.some((d) => d.id === selectedLinkedDestId)) {
+      setSelectedLinkedDestId(matchingCryptoDestinations[0]?.id || '');
+    }
+  }, [withdrawCurrency, matchingCryptoDestinations, selectedLinkedDestId]);
+
+  if (!user || !token) {
+    return (
+      <div className="rounded-xl border border-slate-200 bg-white p-10 text-center dark:border-slate-800 dark:bg-slate-900">
+        <Lock className="mx-auto h-7 w-7 text-emerald-700 dark:text-emerald-400" />
+        <h2 className="mt-3 font-display text-xl font-semibold text-slate-900 dark:text-slate-100">
+          Sign in to see your trades and balance
+        </h2>
+        <p className="mx-auto mt-2 max-w-md text-sm text-slate-600 dark:text-slate-400">
+          See all your active Buy &amp; Sell orders, other deals, and money ready to withdraw in one safe place.
+        </p>
+        <button
+          type="button"
+          onClick={onRequireAuth}
+          className="mt-5 inline-flex min-h-[44px] items-center justify-center rounded-lg bg-emerald-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800"
+        >
+          Sign In or Switch Workspace Role
+        </button>
+      </div>
+    );
+  }
+
+  const runTransition = async (
+    action: 'MARK_FUNDED' | 'SUBMIT_PROOF' | 'RELEASE' | 'CANCEL_OR_TIMEOUT' | 'DISPUTE'
+  ) => {
+    if (!activeEscrow) return;
+    setBusyAction(true);
+    setActionError(null);
+    setActionSuccess(null);
+    try {
+      const res = await escrowApi.transitionEscrow(token, activeEscrow.id, {
+        action,
+        proofReference: proofRef || undefined,
+        proofNotes: proofNotes || undefined,
+        disputeReason: disputeReason || undefined,
+        evidenceNote: evidenceNote || undefined,
+        securityPin: securityPin || undefined,
+        sellerConfirmedBankApp:
+          action === 'RELEASE' && isP2P && isSeller ? p2pReleaseChecked : undefined,
+      });
+      onEscrowUpdated(res.escrow, res.claimableBalances);
+      setProofRef('');
+      setProofNotes('');
+      setDisputeReason('');
+      setEvidenceNote('');
+      setSecurityPin('');
+      setP2pReleaseChecked(false);
+      setShowDisputeBox(false);
+      setActionSuccess(`Trade ${res.escrow.id} updated: ${res.escrow.status}.`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Transition failed');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleReportScamFreeze = async () => {
+    if (!activeEscrow || !token || scamReason.trim().length < 8) return;
+    setBusyAction(true);
+    setActionError(null);
+    setActionSuccess(null);
+    try {
+      const res = await escrowApi.reportEscrowFraud(token, activeEscrow.id, scamReason.trim());
+      onEscrowUpdated(res.escrow);
+      setScamReason('');
+      setShowScamBox(false);
+      setActionSuccess(`Anti-Scam Freeze applied: escrow ${res.escrow.id} is now locked in DISPUTED.`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to trigger anti-scam freeze');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleSendChat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeEscrow || !chatInput.trim()) return;
+    setBusyAction(true);
+    setActionError(null);
+    try {
+      const res = await escrowApi.sendEscrowMessage(token, activeEscrow.id, chatInput.trim());
+      onEscrowUpdated(res.escrow);
+      setChatInput('');
+      if (res.scamWarning) {
+        setActionError(res.scamWarning);
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to send message');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleAttachEvidence = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeEscrow) return;
+    setBusyAction(true);
+    setActionError(null);
+    try {
+      const res = await escrowApi.submitDisputeEvidence(token, activeEscrow.id, {
+        reference: counterEvidenceRef,
+        statement: counterEvidenceStmt,
+      });
+      onEscrowUpdated(res.escrow);
+      setCounterEvidenceRef('');
+      setCounterEvidenceStmt('');
+      setActionSuccess('Counter-evidence appended to dispute record.');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to attach evidence');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleRate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeEscrow) return;
+    setBusyAction(true);
+    setActionError(null);
+    try {
+      const res = await escrowApi.rateEscrow(token, activeEscrow.id, {
+        score: ratingScore,
+        comment: ratingComment || undefined,
+      });
+      onEscrowUpdated(res.escrow);
+      setRatingComment('');
+      setActionSuccess('Counterparty rating recorded.');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to submit rating');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleSubmitSmsReceipt = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeEscrow || !token || !smsOrRefInput.trim()) return;
+    setBusyAction(true);
+    setActionError(null);
+    setActionSuccess(null);
+    try {
+      const res = await escrowApi.submitSmsReceipt(token, activeEscrow.id, {
+        smsOrReference: smsOrRefInput.trim(),
+      });
+      onEscrowUpdated(res.escrow);
+      setSmsOrRefInput('');
+      setActionSuccess(
+        `Extracted reference ${res.escrow.proofReference || ''} and updated escrow ${res.escrow.id}.`
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to parse Ethiopian bank receipt');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleWalletOnchainLockup = async (purpose: 'FUND' | 'SETTLE_PAYOUT' = 'FUND') => {
+    if (!activeEscrow || !token) return;
+    const chainCap = paymentConfig?.chains.find((c) => c.name === selectedChain);
+    if (!chainCap) {
+      setActionError('Selected EVM chain configuration unavailable.');
+      return;
+    }
+    const cleanCustomVault = /^0x[a-fA-F0-9]{40}$/.test(customVaultAddr.trim())
+      ? (customVaultAddr.trim() as `0x${string}`)
+      : undefined;
+    const activeVaultAddr = cleanCustomVault || chainCap.vaultAddress;
+
+    setBusyAction(true);
+    setActionError(null);
+    setActionSuccess(null);
+    try {
+      const conn = await connectWalletProvider();
+      const buyerProfile = safeCounterparties.find((c) => c.id === activeEscrow.buyerId);
+      const sellerProfile = safeCounterparties.find((c) => c.id === activeEscrow.sellerId);
+      const buyerAddress = (
+        activeEscrow.buyerId === user.id ? conn.address : buyerProfile?.walletAddress
+      ) as `0x${string}` | undefined;
+      const sellerAddress = (
+        activeEscrow.sellerId === user.id ? conn.address : sellerProfile?.walletAddress
+      ) as `0x${string}` | undefined;
+
+      if (!buyerAddress || !sellerAddress) {
+        throw new Error('Counterparty wallet address unavailable for on-chain transaction.');
+      }
+
+      const isP2POrder = activeEscrow.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+
+      // For P2P funding when no Vault Contract is deployed: verify live on-chain balance + sign terms commitment
+      if (purpose === 'FUND' && isP2POrder && !activeVaultAddr) {
+        const signedLock = await signEscrowBalanceLock({
+          provider: conn.provider,
+          account: conn.address,
+          chainCap,
+          escrow: activeEscrow,
+        });
+        const lockRes = await escrowApi.verifyOnchainBalanceLock(token, activeEscrow.id, {
+          chain: selectedChain,
+          walletAddress: conn.address,
+          message: signedLock.message,
+          signature: signedLock.signature,
+        });
+        onEscrowUpdated(lockRes.escrow);
+        setActionSuccess(
+          `Verified ${lockRes.balanceVerified} ${activeEscrow.currency} live on ${selectedChain} & locked ${activeEscrow.id}.`
+        );
+        return;
+      }
+
+      const depositRes = await signAndDepositEscrowOnchain({
+        provider: conn.provider,
+        account: conn.address,
+        chainCap,
+        escrow: activeEscrow,
+        buyerAddress,
+        sellerAddress,
+        vaultAddressOverride: cleanCustomVault,
+        directRecipientAddress: purpose === 'SETTLE_PAYOUT' ? buyerAddress : sellerAddress,
+      });
+
+      const verified = await escrowApi.verifyOnchainEscrowReceipt(token, activeEscrow.id, {
+        chain: selectedChain,
+        txHash: depositRes.txHash,
+        customVaultAddress: cleanCustomVault,
+        purpose,
+      });
+      onEscrowUpdated(verified.escrow);
+      setActionSuccess(
+        purpose === 'SETTLE_PAYOUT'
+          ? `On-chain payout verified on ${selectedChain} (Block #${verified.receipt.blockNumber}) and trade completed.`
+          : `On-chain ${depositRes.mode === 'VAULT_CONTRACT' ? 'vault deposit' : 'direct transfer'} verified on ${selectedChain} (Block #${verified.receipt.blockNumber}).`
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Wallet signing or on-chain transaction failed');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleVerifyTxHash = async (
+    e: React.FormEvent,
+    purpose: 'FUND' | 'SETTLE_PAYOUT' = 'FUND'
+  ) => {
+    e.preventDefault();
+    if (!activeEscrow || !token || !manualTxHash.trim()) return;
+    const cleanCustomVault = /^0x[a-fA-F0-9]{40}$/.test(customVaultAddr.trim())
+      ? customVaultAddr.trim()
+      : undefined;
+    setBusyAction(true);
+    setActionError(null);
+    setActionSuccess(null);
+    try {
+      const res = await escrowApi.verifyOnchainEscrowReceipt(token, activeEscrow.id, {
+        chain: selectedChain,
+        txHash: manualTxHash.trim(),
+        customVaultAddress: cleanCustomVault,
+        purpose,
+      });
+      onEscrowUpdated(res.escrow);
+      setManualTxHash('');
+      setActionSuccess(`Verified ${selectedChain} receipt on Block #${res.receipt.blockNumber}.`);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to verify on-chain transaction hash');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const handleWithdraw = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (withdrawCurrency !== 'ETB' && !selectedLinkedDestId) {
+      setActionError(
+        `Zero-typing protection: link or scan your ${withdrawCurrency} receiver address in the Crypto Apps tab before withdrawing.`
+      );
+      return;
+    }
+    setBusyAction(true);
+    setActionError(null);
+    setActionSuccess(null);
+    try {
+      const res = await escrowApi.withdrawBalance(
+        token,
+        withdrawCurrency === 'ETB'
+          ? {
+              currency: withdrawCurrency,
+              destination: withdrawDest,
+              securityPin: withdrawPin || undefined,
+            }
+          : {
+              currency: withdrawCurrency,
+              linkedDestinationId: selectedLinkedDestId,
+              securityPin: withdrawPin || undefined,
+            }
+      );
+      onBalanceWithdrawn(res.withdrawal, res.claimableBalances);
+      setWithdrawDest('');
+      setWithdrawPin('');
+      const netText =
+        res.withdrawal.netAmount !== undefined && res.withdrawal.feeAmount
+          ? ` (Delivered: ${res.withdrawal.netAmount.toLocaleString()} ${res.withdrawal.currency} after ${Number(((res.withdrawal.feeRate ?? 0.015) * 100).toFixed(2))}% external fee)`
+          : '';
+      setActionSuccess(
+        `Withdrew ${res.withdrawal.amount.toLocaleString()} ${res.withdrawal.currency} safely${netText}.`
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Withdrawal failed');
+    } finally {
+      setBusyAction(false);
+    }
+  };
+
+  const verifySelectedTermsHash = async () => {
+    if (!activeEscrow) return;
+    const recomputed = await computeTermsSha256({
+      title: activeEscrow.title,
+      nicheCategory: activeEscrow.nicheCategory,
+      terms: activeEscrow.terms,
+      currency: activeEscrow.currency,
+      amount: activeEscrow.amount,
+      buyerId: activeEscrow.buyerId,
+      sellerId: activeEscrow.sellerId,
+    });
+    if (recomputed === activeEscrow.termsHash) {
+      setHashCheckResult('Verified: These trade terms are locked and have not been changed.');
+    } else {
+      setHashCheckResult('Warning: These details do not match the original safety lock.');
+    }
+  };
+
+  const downloadEscrowReceipt = () => {
+    if (!activeEscrow) return;
+    const payload = JSON.stringify(
+      {
+        platform: 'Ethio-Escrow',
+        exportedAt: new Date().toISOString(),
+        escrowId: activeEscrow.id,
+        onchainEscrowId: activeEscrow.onchainEscrowId,
+        nicheCategory: activeEscrow.nicheCategory,
+        status: activeEscrow.status,
+        buyer: activeEscrow.buyerName,
+        seller: activeEscrow.sellerName,
+        amount: activeEscrow.amount,
+        currency: activeEscrow.currency,
+        fiatEquivalentEtb: activeEscrow.fiatEquivalentEtb,
+        paymentRail: activeEscrow.paymentRail,
+        terms: activeEscrow.terms,
+        termsHash: activeEscrow.termsHash,
+        proofReference: activeEscrow.proofReference,
+        auditLogs: activeEscrow.auditLogs,
+      },
+      null,
+      2
+    );
+    const blob = new Blob([payload], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeEscrow.id}-verified-receipt.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const isP2P = activeEscrow?.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+  const isBuyer = activeEscrow?.buyerId === user.id;
+  const isSeller = activeEscrow?.sellerId === user.id;
+
+  const fundingTimer = activeEscrow ? formatRemaining(activeEscrow.fundingDeadline, nowMs) : null;
+  const inspectionTimer =
+    activeEscrow?.inspectionDeadline ? formatRemaining(activeEscrow.inspectionDeadline, nowMs) : null;
+
+  const canFund =
+    activeEscrow?.status === 'CREATED' && ((isP2P && isSeller) || (!isP2P && isBuyer));
+  const canSubmitProof =
+    activeEscrow?.status === 'FUNDED' && ((isP2P && isBuyer) || (!isP2P && isSeller));
+  const canRelease =
+    (activeEscrow?.status === 'FUNDED' || activeEscrow?.status === 'PROOF_SUBMITTED') &&
+    ((isP2P && isSeller) || (!isP2P && isBuyer));
+  const canDispute =
+    (activeEscrow?.status === 'FUNDED' || activeEscrow?.status === 'PROOF_SUBMITTED') &&
+    (isBuyer || isSeller);
+  const canVoluntaryCancel =
+    activeEscrow?.status === 'FUNDED' && ((isP2P && isBuyer) || (!isP2P && isSeller));
+  const canFunderReclaimTimeout =
+    activeEscrow?.status === 'FUNDED' &&
+    fundingTimer?.expired &&
+    ((isP2P && isSeller) || (!isP2P && isBuyer));
+  const alreadyRated = Boolean(
+    activeEscrow?.ratings?.some((r) => r.fromUserId === user.id)
+  );
+
+  return (
+    <div className="space-y-6">
+      {/* Pull-Payment Claimable Balances Strip */}
+      <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+        <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
+          <div>
+            <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+              Your Available Balance
+            </h2>
+            <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+              Money from finished or refunded trades stays safely here until you withdraw it.
+            </p>
+            <div className="mt-3 flex flex-wrap gap-5">
+              {nonZeroBalances.length === 0 ? (
+                <span className="text-xs text-slate-500 dark:text-slate-400">
+                  No unclaimed balance available yet.
+                </span>
+              ) : (
+                nonZeroBalances.map(([curr, amt]) => (
+                  <div key={curr}>
+                    <div className="text-xs text-slate-500 dark:text-slate-400">{curr}</div>
+                    <div className="font-mono text-lg font-bold text-emerald-700 tabular-nums dark:text-emerald-400">
+                      {amt.toLocaleString()} {curr}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+
+          {nonZeroBalances.length > 0 && (
+            <form onSubmit={handleWithdraw} className="flex flex-wrap items-end gap-2">
+              <div>
+                <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                  Asset
+                </label>
+                <select
+                  value={withdrawCurrency}
+                  onChange={(e) => setWithdrawCurrency(e.target.value as CurrencyCode)}
+                  className="mt-1 min-h-[42px] rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                >
+                  {nonZeroBalances.map(([curr]) => (
+                    <option key={curr} value={curr}>
+                      {curr}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              {withdrawCurrency === 'ETB' ? (
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                    ETB Destination (Telebirr / Bank Account)
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={withdrawDest}
+                    onChange={(e) => setWithdrawDest(e.target.value)}
+                    placeholder="Telebirr +2519... or CBE 1000..."
+                    className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 sm:w-60"
+                  />
+                </div>
+              ) : (
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                    Verified {withdrawCurrency} App Destination (Zero-Typing ·{' '}
+                    {Number(((paymentConfig?.externalTransferFeeRate ?? 0.015) * 100).toFixed(2))}% external fee)
+                  </label>
+                  {matchingCryptoDestinations.length > 0 ? (
+                    <select
+                      value={selectedLinkedDestId}
+                      onChange={(e) => setSelectedLinkedDestId(e.target.value)}
+                      className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100 sm:w-72"
+                    >
+                      {matchingCryptoDestinations.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.appName} ({d.network}) · {d.maskedAddress}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <div className="mt-1 flex min-h-[42px] items-center rounded-lg border border-amber-300 bg-amber-50 px-3 text-[11px] font-medium text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
+                      Link/scan your {withdrawCurrency} address in the Crypto Apps tab first
+                    </div>
+                  )}
+                </div>
+              )}
+              {user.totpEnabled && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                    6-Digit PIN
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    maxLength={6}
+                    value={withdrawPin}
+                    onChange={(e) => setWithdrawPin(e.target.value)}
+                    placeholder="••••••"
+                    className="mt-1 min-h-[42px] w-24 rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                </div>
+              )}
+              <button
+                type="submit"
+                disabled={
+                  busyAction || (withdrawCurrency !== 'ETB' && matchingCryptoDestinations.length === 0)
+                }
+                className="min-h-[42px] rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
+              >
+                Withdraw Now
+              </button>
+            </form>
+          )}
+        </div>
+
+        {safeWithdrawals.length > 0 && (
+          <div className="mt-4 border-t border-slate-200 pt-3 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
+            Latest withdrawal: <span className="font-mono">{safeWithdrawals[0].amount} {safeWithdrawals[0].currency}</span> to{' '}
+            <span className="font-mono">{safeWithdrawals[0].destination}</span> · Ref{' '}
+            <span className="font-mono">{safeWithdrawals[0].id}</span>
+          </div>
+        )}
+      </section>
+
+      {actionError && (
+        <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300">
+          {actionError}
+        </div>
+      )}
+      {actionSuccess && (
+        <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/50 dark:text-emerald-300">
+          {actionSuccess}
+        </div>
+      )}
+
+      {/* Search & Status Filters */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="relative w-full min-w-0 flex-1 sm:max-w-xs">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search escrow ID, title, or party..."
+            className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white pl-9 pr-3 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+          />
+        </div>
+
+        <div className="flex flex-wrap gap-1 rounded-lg bg-slate-200/70 p-1 dark:bg-slate-800">
+          {(['ALL', 'FUNDED', 'PROOF_SUBMITTED', 'DISPUTED', 'COMPLETED', 'REFUNDED'] as const).map(
+            (st) => (
+              <button
+                key={st}
+                type="button"
+                onClick={() => setStatusFilter(st)}
+                className={`min-h-[36px] rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
+                  statusFilter === st
+                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                }`}
+              >
+                {st === 'ALL' ? 'All' : st.replace('_', ' ')}
+              </button>
+            )
+          )}
+        </div>
+      </div>
+
+      {/* Master-Detail Split */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        {/* Left List */}
+        <div className="space-y-2.5 lg:col-span-5">
+          {filteredEscrows.length === 0 ? (
+            <div className="rounded-xl border border-slate-200 bg-white p-6 text-center text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+              No escrow vaults match your current filter.
+            </div>
+          ) : (
+            filteredEscrows.map((esc) => {
+              const selected = activeEscrow?.id === esc.id;
+              return (
+                <button
+                  key={esc.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedId(esc.id);
+                    setHashCheckResult(null);
+                    setActionError(null);
+                    setActionSuccess(null);
+                  }}
+                  className={`w-full rounded-xl border p-4 text-left transition-colors ${
+                    selected
+                      ? 'border-emerald-700 bg-emerald-50/50 dark:border-emerald-500 dark:bg-emerald-950/20'
+                      : 'border-slate-200 bg-white hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:hover:bg-slate-800/60'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <span className="font-mono text-xs text-slate-500 dark:text-slate-400">{esc.id}</span>
+                    <span className="font-mono text-sm font-bold text-slate-900 tabular-nums dark:text-slate-100">
+                      {esc.amount.toLocaleString()} {esc.currency}
+                    </span>
+                  </div>
+                  <div className="mt-1 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    {esc.title}
+                  </div>
+                  <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    {getNicheLabel(esc.nicheCategory)} · {PAYMENT_RAIL_LABELS[esc.paymentRail]}
+                  </div>
+                  <div className="mt-2.5">
+                    <StatusDisplay status={esc.status} />
+                  </div>
+                </button>
+              );
+            })
+          )}
+        </div>
+
+        {/* Right Detail Inspector */}
+        <div className="lg:col-span-7">
+          {activeEscrow ? (
+            <div className="space-y-5 rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 pb-4 dark:border-slate-800">
+                <div>
+                  <div className="font-mono text-xs text-slate-500 dark:text-slate-400">
+                    {activeEscrow.id} · On-Chain Vault #{activeEscrow.onchainEscrowId}
+                  </div>
+                  <h3 className="mt-1 font-display text-lg font-bold text-slate-900 dark:text-slate-100">
+                    {activeEscrow.title}
+                  </h3>
+                  <div className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    Buyer: {activeEscrow.buyerName} · Seller: {activeEscrow.sellerName}
+                  </div>
+                  {(activeEscrow.status === 'FUNDED' || activeEscrow.status === 'PROOF_SUBMITTED') && (
+                    <div className="mt-1 font-mono text-xs text-slate-600 tabular-nums dark:text-slate-300">
+                      {activeEscrow.status === 'PROOF_SUBMITTED' && inspectionTimer
+                        ? `Inspection window: ${inspectionTimer.label}`
+                        : fundingTimer
+                        ? `Action deadline: ${fundingTimer.label}`
+                        : null}
+                    </div>
+                  )}
+                </div>
+                <div className="text-right">
+                  <div className="font-mono text-xl font-bold text-slate-900 tabular-nums dark:text-slate-100">
+                    {activeEscrow.amount.toLocaleString()} {activeEscrow.currency}
+                  </div>
+                  {activeEscrow.fiatEquivalentEtb && (
+                    <div className="font-mono text-xs text-slate-500 tabular-nums dark:text-slate-400">
+                      ≈ {activeEscrow.fiatEquivalentEtb.toLocaleString()} ETB
+                    </div>
+                  )}
+                  {(activeEscrow.sellerServiceFeeAmount || 0) > 0 && (
+                    <div className="mt-0.5 font-mono text-[11px] text-slate-600 tabular-nums dark:text-slate-400">
+                      Fee ({Number(((activeEscrow.sellerServiceFeeRate ?? 0.01) * 100).toFixed(2))}%): -
+                      {activeEscrow.sellerServiceFeeAmount} {activeEscrow.currency} · Net:{' '}
+                      <strong className="text-emerald-700 dark:text-emerald-400">
+                        {activeEscrow.netRecipientAmount} {activeEscrow.currency}
+                      </strong>
+                    </div>
+                  )}
+                  <div className="mt-1 flex flex-col items-end gap-1">
+                    <StatusDisplay status={activeEscrow.status} />
+                    {activeEscrow.custodyVerification && activeEscrow.custodyVerification !== 'NONE' && (
+                      <span className="font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-400">
+                        Custody: {activeEscrow.custodyVerification.replace(/_/g, ' ')}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Operator Holding Payment & Payout Route (OPERATOR_HOLDING mode) */}
+              {activeEscrow.settlementMode === 'OPERATOR_HOLDING' && (
+                <div className="rounded-lg border border-amber-300 bg-amber-50/70 p-4 text-xs dark:border-amber-800/70 dark:bg-amber-950/30">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-slate-900 dark:text-slate-100">
+                      Operator Holding Account Mode ·{' '}
+                      {activeEscrow.operatorHoldingStage === 'DISPATCHED_TO_RECIPIENT'
+                        ? 'Dispatched to Recipient'
+                        : activeEscrow.operatorHoldingStage === 'HELD_BY_OPERATOR'
+                        ? 'Held in Operator Bank Account'
+                        : 'Awaiting Payment to Operator Bank'}
+                    </div>
+                    {activeEscrow.etbPaymentMemo && (
+                      <span className="font-mono text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
+                        Memo: {activeEscrow.etbPaymentMemo}
+                      </span>
+                    )}
+                  </div>
+
+                  {activeEscrow.operatorHoldingAccountSnapshot && (
+                    <div className="mt-2 grid grid-cols-1 gap-2 rounded-md border border-amber-200 bg-white/80 p-2.5 dark:border-amber-900/50 dark:bg-slate-900/70 sm:grid-cols-2">
+                      <div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Pay Into Operator Holding Account
+                        </div>
+                        <div className="mt-0.5 font-semibold text-slate-900 dark:text-slate-100">
+                          {activeEscrow.operatorHoldingAccountSnapshot.label} (
+                          {PAYMENT_RAIL_LABELS[activeEscrow.operatorHoldingAccountSnapshot.rail]})
+                        </div>
+                        <div className="font-mono text-slate-800 dark:text-slate-200">
+                          {activeEscrow.operatorHoldingAccountSnapshot.accountName} ·{' '}
+                          {activeEscrow.operatorHoldingAccountSnapshot.accountNumber}
+                        </div>
+                        {activeEscrow.operatorHoldingAccountSnapshot.notes && (
+                          <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                            {activeEscrow.operatorHoldingAccountSnapshot.notes}
+                          </div>
+                        )}
+                      </div>
+                      <div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Final Recipient (&ldquo;Going To&rdquo;)
+                        </div>
+                        <div className="mt-0.5 font-semibold text-slate-900 dark:text-slate-100">
+                          {activeEscrow.sellerName} (Seller / Beneficiary)
+                        </div>
+                        {activeEscrow.sellerReceivingRails && (
+                          <div className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                            {formatReceivingRailsEntries(activeEscrow.sellerReceivingRails)
+                              .map((item) => `${item.label}: ${item.value}`)
+                              .join(' · ') || 'Wallet / Account on file'}
+                          </div>
+                        )}
+                        {activeEscrow.operatorPayoutReference && (
+                          <div className="mt-1 font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                            Dispatched Ref: {activeEscrow.operatorPayoutReference}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Direct P2P Seller Fiat Payment Coordinates (Preserved for DIRECT_P2P mode) */}
+              {isP2P &&
+                activeEscrow.settlementMode !== 'OPERATOR_HOLDING' &&
+                (activeEscrow.status === 'FUNDED' || activeEscrow.status === 'PROOF_SUBMITTED') &&
+                activeEscrow.sellerReceivingRails && (
+                  <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs dark:border-slate-700 dark:bg-slate-800/50">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="font-semibold text-slate-900 dark:text-slate-100">
+                        Verified Seller Payment Instructions ({PAYMENT_RAIL_LABELS[activeEscrow.paymentRail]})
+                      </div>
+                      {activeEscrow.etbPaymentMemo && (
+                        <span className="font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                          Memo / Remark: {activeEscrow.etbPaymentMemo}
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-1.5 grid grid-cols-1 gap-1.5 font-mono text-slate-700 dark:text-slate-300 sm:grid-cols-2">
+                      {formatReceivingRailsEntries(activeEscrow.sellerReceivingRails).map((item) => (
+                        <div key={item.railKey}>
+                          {item.label}: {item.value}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+              {/* Terms & Cryptographic Hash Verification */}
+              <div className="space-y-2 text-xs">
+                <div className="font-semibold text-slate-800 dark:text-slate-200">
+                  Deal Details &amp; Safety Lock
+                </div>
+                <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  {Object.entries(activeEscrow.terms).map(([k, v]) => (
+                    <div key={k}>
+                      <dt className="text-slate-500 dark:text-slate-400">{k}</dt>
+                      <dd className="font-medium text-slate-800 dark:text-slate-200">{v}</dd>
+                    </div>
+                  ))}
+                </dl>
+                <div className="pt-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 break-all">
+                      Safety Code: {activeEscrow.termsHash}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={verifySelectedTermsHash}
+                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap"
+                      >
+                        <ShieldCheck className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
+                        Check Safety Code
+                      </button>
+                      <button
+                        type="button"
+                        onClick={downloadEscrowReceipt}
+                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-200 px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800 whitespace-nowrap"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        Save Receipt
+                      </button>
+                    </div>
+                  </div>
+                  {hashCheckResult && (
+                    <div className="mt-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                      {hashCheckResult}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {activeEscrow.proofReference && (
+                <div className="border-t border-slate-200 pt-4 text-xs dark:border-slate-800">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-semibold text-slate-800 dark:text-slate-200">
+                      Payment Reference Number
+                      {activeEscrow.smsVerified && (
+                        <span className="ml-2 font-medium text-emerald-700 dark:text-emerald-400">
+                          · Auto-checked by SMS
+                        </span>
+                      )}
+                    </div>
+                    {activeEscrow.receiptVerificationUrl && (
+                      <a
+                        href={activeEscrow.receiptVerificationUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 font-medium text-emerald-700 hover:underline dark:text-emerald-400"
+                      >
+                        Verify Official Telebirr / CBE Receipt
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    )}
+                  </div>
+                  <div className="mt-1 font-mono text-slate-900 dark:text-slate-100">
+                    {activeEscrow.proofReference}
+                  </div>
+                  {activeEscrow.proofNotes && (
+                    <p className="mt-1 text-slate-600 dark:text-slate-400">{activeEscrow.proofNotes}</p>
+                  )}
+                </div>
+              )}
+
+              {activeEscrow.onchainTxHash && (
+                <div className="border-t border-slate-200 pt-3 text-xs dark:border-slate-800">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-slate-800 dark:text-slate-200">
+                      On-Chain Vault Transaction {activeEscrow.onchainChain ? `(${activeEscrow.onchainChain})` : ''}
+                    </span>
+                    {activeEscrow.onchainChain && (
+                      <a
+                        href={`${
+                          paymentConfig?.chains.find((c) => c.name === activeEscrow.onchainChain)?.explorerUrl ||
+                          'https://polygonscan.com'
+                        }/tx/${activeEscrow.onchainTxHash}`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 font-medium text-emerald-700 hover:underline dark:text-emerald-400"
+                      >
+                        View Explorer
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    )}
+                  </div>
+                  <div className="mt-1 break-all font-mono text-[11px] text-slate-600 dark:text-slate-400">
+                    {activeEscrow.onchainTxHash}
+                  </div>
+                </div>
+              )}
+
+              {/* Direct Ethiopian P2P / Bank Receipt Verifier (Zero Business License Required) */}
+              {((!isP2P && activeEscrow.currency === 'ETB' && activeEscrow.status === 'CREATED' && isBuyer) ||
+                (isP2P && activeEscrow.status === 'FUNDED' && isBuyer)) && (
+                <form
+                  onSubmit={handleSubmitSmsReceipt}
+                  className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs dark:border-slate-700 dark:bg-slate-800/50"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                      <CreditCard className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
+                      Direct Ethiopian Transfer &amp; Receipt Verifier
+                    </div>
+                    {activeEscrow.etbPaymentMemo && (
+                      <span className="font-mono text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
+                        Memo Code: {activeEscrow.etbPaymentMemo}
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
+                    Transfer directly via {PAYMENT_RAIL_LABELS[activeEscrow.paymentRail]} with memo{' '}
+                    <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
+                      {activeEscrow.etbPaymentMemo || activeEscrow.id}
+                    </span>
+                    , then paste the Telebirr / CBE confirmation SMS or transaction ID below to generate a verifiable
+                    receipt link.
+                  </p>
+                  <textarea
+                    rows={2}
+                    required
+                    value={smsOrRefInput}
+                    onChange={(e) => setSmsOrRefInput(e.target.value)}
+                    placeholder="Paste Telebirr/CBE SMS or TX reference (e.g., https://transactioninfo.ethiotelecom.et/receipt/BCH4920X1A or FT26340ABC12)..."
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <button
+                      type="submit"
+                      disabled={busyAction || smsOrRefInput.trim().length < 6}
+                      className="min-h-[40px] rounded-lg bg-emerald-700 px-4 py-1.5 font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                    >
+                      Verify &amp; Attach ETB Receipt
+                    </button>
+                    {paymentConfig?.smsWebhookConfigured && (
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Signed SMS Auto-Verify Bridge Active
+                      </span>
+                    )}
+                  </div>
+                </form>
+              )}
+
+              {/* Web3 Wallet Settlement, Live Balance Lock & Built-In Multi-RPC Verification */}
+              {activeEscrow.currency !== 'ETB' &&
+                (canFund ||
+                  (isP2P &&
+                    isSeller &&
+                    (activeEscrow.status === 'FUNDED' || activeEscrow.status === 'PROOF_SUBMITTED'))) && (
+                <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs dark:border-slate-700 dark:bg-slate-800/50">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                      <Wallet className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
+                      {canFund
+                        ? 'On-Chain Crypto Lock & Direct Wallet Settlement'
+                        : 'On-Chain Crypto Payout to Buyer (Direct Wallet Transfer)'}
+                    </div>
+                    <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                      Built-In Multi-RPC Active
+                    </span>
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-slate-600 dark:text-slate-400">
+                    {canFund
+                      ? isP2P
+                        ? 'Zero contract setup required: connect your Polygon, Arbitrum, or Base wallet to verify live token balance and sign the cryptographic escrow lock (or deposit into an optional Vault contract).'
+                        : 'Zero contract setup required: send USDT/USDC/ETH directly from your connected wallet on Polygon, Arbitrum, or Base and verify the transfer receipt live on-chain.'
+                      : 'Once you verify the ETB transfer, click below to send crypto directly from your wallet to the buyer on-chain and auto-complete the escrow.'}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={selectedChain}
+                      onChange={(e) => setSelectedChain(e.target.value as EvmChainName)}
+                      className="min-h-[40px] rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-medium dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    >
+                      {(paymentConfig?.chains || []).map((c) => (
+                        <option key={c.name} value={c.name}>
+                          {c.name} (Chain {c.chainId}){' '}
+                          {c.vaultAddress ? '· Vault Contract' : '· Direct Wallet Mode'}
+                        </option>
+                      ))}
+                      {!paymentConfig?.chains?.length && (
+                        <>
+                          <option value="Polygon">Polygon (137) · Direct Wallet Mode</option>
+                          <option value="Arbitrum">Arbitrum (42161) · Direct Wallet Mode</option>
+                          <option value="Base">Base (8453) · Direct Wallet Mode</option>
+                          <option value="Polygon Amoy">Polygon Amoy (80002) · Direct Wallet Mode</option>
+                        </>
+                      )}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() => handleWalletOnchainLockup(canFund ? 'FUND' : 'SETTLE_PAYOUT')}
+                      className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-1.5 font-semibold text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
+                    >
+                      <Wallet className="h-3.5 w-3.5" />
+                      {canFund
+                        ? isP2P
+                          ? 'Connect Wallet & Verify Balance Lock'
+                          : 'Connect Wallet & Send On-Chain'
+                        : 'Send Crypto On-Chain to Buyer & Complete'}
+                    </button>
+                  </div>
+                  <form
+                    onSubmit={(e) => handleVerifyTxHash(e, canFund ? 'FUND' : 'SETTLE_PAYOUT')}
+                    className="grid grid-cols-1 gap-2 sm:grid-cols-12"
+                  >
+                    <input
+                      type="text"
+                      value={manualTxHash}
+                      onChange={(e) => setManualTxHash(e.target.value)}
+                      placeholder="Paste 0x... transaction hash to verify via RPC"
+                      className="sm:col-span-6 rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <input
+                      type="text"
+                      value={customVaultAddr}
+                      onChange={(e) => setCustomVaultAddr(e.target.value)}
+                      placeholder="Optional Vault Contract 0x..."
+                      className="sm:col-span-4 rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <button
+                      type="submit"
+                      disabled={busyAction || !/^0x[a-fA-F0-9]{64}$/.test(manualTxHash.trim())}
+                      className="sm:col-span-2 min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200"
+                    >
+                      Verify RPC
+                    </button>
+                  </form>
+                </div>
+              )}
+
+              {/* State-Machine Action Controls */}
+              <div className="space-y-3 border-t border-slate-200 pt-4 dark:border-slate-800">
+                <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  Next Steps ({isBuyer ? 'You are Buying' : isSeller ? 'You are Selling' : 'Viewing'})
+                </div>
+
+                {canFund && (
+                  <button
+                    type="button"
+                    disabled={busyAction}
+                    onClick={() => runTransition('MARK_FUNDED')}
+                    className="min-h-[44px] rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                  >
+                    Lock Deal Now
+                  </button>
+                )}
+
+                {canSubmitProof && (
+                  <div className="space-y-2 rounded-lg bg-slate-50 p-3.5 dark:bg-slate-800/60">
+                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                      {isP2P
+                        ? 'Submit Telebirr / CBE Payment Reference'
+                        : 'Submit Deliverable / Completion Proof'}
+                    </div>
+                    <input
+                      type="text"
+                      value={proofRef}
+                      onChange={(e) => setProofRef(e.target.value)}
+                      placeholder={
+                        isP2P
+                          ? 'e.g., TELEBIRR-TXN-894210 or CBE FT26340...'
+                          : 'e.g., Release tag URL, waybill #, or signed receipt ID'
+                      }
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <input
+                      type="text"
+                      value={proofNotes}
+                      onChange={(e) => setProofNotes(e.target.value)}
+                      placeholder="Optional verification notes for counterparty..."
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      disabled={busyAction || proofRef.trim().length < 3}
+                      onClick={() => runTransition('SUBMIT_PROOF')}
+                      className="min-h-[42px] rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                    >
+                      {isP2P ? 'Mark ETB Paid & Notify Seller' : 'Submit Delivery Proof'}
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {canRelease && (
+                    <div className="w-full space-y-2.5">
+                      {isP2P && isSeller && (
+                        <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs font-medium text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+                          <input
+                            type="checkbox"
+                            checked={p2pReleaseChecked}
+                            onChange={(e) => setP2pReleaseChecked(e.target.checked)}
+                            className="mt-0.5 h-4 w-4 shrink-0 rounded border-amber-500 text-emerald-700 focus:ring-emerald-600"
+                          />
+                          <span>
+                            I opened my own Telebirr or bank app and confirm the full Birr payment has arrived.
+                            (Never trust screenshots or SMS messages alone.)
+                          </span>
+                        </label>
+                      )}
+                      <div className="flex flex-wrap items-center gap-2">
+                        {user.totpEnabled && (
+                          <input
+                            type="password"
+                            inputMode="numeric"
+                            maxLength={6}
+                            value={securityPin}
+                            onChange={(e) => setSecurityPin(e.target.value.replace(/\D/g, ''))}
+                            placeholder="6-digit code"
+                            className="min-h-[42px] w-36 rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                          />
+                        )}
+                        <button
+                          type="button"
+                          disabled={busyAction || (isP2P && isSeller && !p2pReleaseChecked)}
+                          onClick={() => runTransition('RELEASE')}
+                          className="min-h-[44px] rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {isP2P ? 'Confirm Birr Received & Release Crypto' : 'Approve & Release Money'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {(canVoluntaryCancel || canFunderReclaimTimeout) && (
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() => runTransition('CANCEL_OR_TIMEOUT')}
+                      className="min-h-[44px] rounded-lg border border-slate-300 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                    >
+                      {canFunderReclaimTimeout ? 'Time Up — Get Refund' : 'Cancel & Refund'}
+                    </button>
+                  )}
+
+                  {canDispute && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowDisputeBox((v) => !v);
+                        setShowScamBox(false);
+                      }}
+                      className="min-h-[44px] rounded-lg border border-red-200 px-4 py-2 text-xs font-semibold text-red-700 hover:bg-red-50 dark:border-red-900/60 dark:text-red-300 dark:hover:bg-red-950/40"
+                    >
+                      Ask for Help
+                    </button>
+                  )}
+
+                  {(isBuyer || isSeller) &&
+                    activeEscrow.status !== 'COMPLETED' &&
+                    activeEscrow.status !== 'REFUNDED' &&
+                    activeEscrow.status !== 'CANCELLED' &&
+                    activeEscrow.status !== 'DISPUTED' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowScamBox((v) => !v);
+                          setShowDisputeBox(false);
+                        }}
+                        className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg bg-red-600 px-4 py-2 text-xs font-semibold text-white hover:bg-red-700"
+                      >
+                        <AlertTriangle className="h-3.5 w-3.5" />
+                        Report Scam &amp; Stop Trade
+                      </button>
+                    )}
+                </div>
+
+                {showScamBox && (
+                  <div className="space-y-2 rounded-lg border border-red-300 bg-red-50/80 p-3.5 dark:border-red-900/70 dark:bg-red-950/30">
+                    <div className="text-xs font-semibold text-red-800 dark:text-red-300">
+                      Emergency Scam Lock (Stops the Trade &amp; Alerts Admin Right Away)
+                    </div>
+                    <input
+                      type="text"
+                      value={scamReason}
+                      onChange={(e) => setScamReason(e.target.value)}
+                      placeholder="Tell us what happened (fake receipt, pressure, wrong amount)..."
+                      className="w-full rounded-lg border border-red-200 bg-white px-3 py-2 text-xs dark:border-red-900/60 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      disabled={busyAction || scamReason.trim().length < 8}
+                      onClick={handleReportScamFreeze}
+                      className="min-h-[40px] rounded-lg bg-red-700 px-4 py-2 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-50"
+                    >
+                      Stop Trade &amp; Alert Admin
+                    </button>
+                  </div>
+                )}
+
+                {showDisputeBox && canDispute && (
+                  <div className="space-y-2 rounded-lg border border-red-200 bg-red-50/60 p-3.5 dark:border-red-900/50 dark:bg-red-950/20">
+                    <div className="text-xs font-semibold text-red-800 dark:text-red-300">
+                      Pause This Trade &amp; Ask Admin for Help
+                    </div>
+                    <input
+                      type="text"
+                      value={disputeReason}
+                      onChange={(e) => setDisputeReason(e.target.value)}
+                      placeholder="Clear reason for dispute (min 8 chars)..."
+                      className="w-full rounded-lg border border-red-200 bg-white px-3 py-2 text-xs dark:border-red-900/60 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <input
+                      type="text"
+                      value={evidenceNote}
+                      onChange={(e) => setEvidenceNote(e.target.value)}
+                      placeholder="Supporting evidence links, bank reference, or inspection notes..."
+                      className="w-full rounded-lg border border-red-200 bg-white px-3 py-2 text-xs dark:border-red-900/60 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      disabled={busyAction || disputeReason.trim().length < 8}
+                      onClick={() => runTransition('DISPUTE')}
+                      className="min-h-[40px] rounded-lg bg-red-700 px-4 py-2 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-50"
+                    >
+                      Freeze Funds &amp; Escalate
+                    </button>
+                  </div>
+                )}
+              </div>
+
+              {/* Two-sided Counter-Evidence when DISPUTED */}
+              {activeEscrow.status === 'DISPUTED' && (isBuyer || isSeller) && (
+                <form
+                  onSubmit={handleAttachEvidence}
+                  className="space-y-2 border-t border-slate-200 pt-4 text-xs dark:border-slate-800"
+                >
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                    Submit Counter-Evidence for Arbitrator Review
+                  </div>
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                    <input
+                      type="text"
+                      required
+                      minLength={3}
+                      value={counterEvidenceRef}
+                      onChange={(e) => setCounterEvidenceRef(e.target.value)}
+                      placeholder="Receipt / Lab ID"
+                      className="rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <input
+                      type="text"
+                      required
+                      minLength={8}
+                      value={counterEvidenceStmt}
+                      onChange={(e) => setCounterEvidenceStmt(e.target.value)}
+                      placeholder="Detailed statement or bank/delivery proof..."
+                      className="sm:col-span-2 rounded-lg border border-slate-200 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={busyAction}
+                    className="min-h-[38px] rounded-lg bg-slate-900 px-4 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 dark:bg-slate-100 dark:text-slate-900"
+                  >
+                    Attach Evidence
+                  </button>
+                </form>
+              )}
+
+              {/* Counterparty Rating after COMPLETED */}
+              {activeEscrow.status === 'COMPLETED' && (isBuyer || isSeller) && !alreadyRated && (
+                <form
+                  onSubmit={handleRate}
+                  className="space-y-2 border-t border-slate-200 pt-4 text-xs dark:border-slate-800"
+                >
+                  <div className="font-semibold text-slate-900 dark:text-slate-100">
+                    Rate Counterparty ({isBuyer ? activeEscrow.sellerName : activeEscrow.buyerName})
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-1">
+                      {[1, 2, 3, 4, 5].map((star) => (
+                        <button
+                          key={star}
+                          type="button"
+                          onClick={() => setRatingScore(star)}
+                          className={`min-h-[36px] min-w-[36px] rounded-md border px-2 flex items-center justify-center ${
+                            ratingScore >= star
+                              ? 'border-amber-500 bg-amber-50 text-amber-600 dark:bg-amber-950/30 dark:text-amber-400'
+                              : 'border-slate-200 text-slate-400 dark:border-slate-700'
+                          }`}
+                        >
+                          <Star className="h-3.5 w-3.5 fill-current" />
+                        </button>
+                      ))}
+                    </div>
+                    <input
+                      type="text"
+                      value={ratingComment}
+                      onChange={(e) => setRatingComment(e.target.value)}
+                      placeholder="Optional feedback..."
+                      className="flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <button
+                      type="submit"
+                      disabled={busyAction}
+                      className="min-h-[38px] rounded-lg bg-emerald-700 px-4 py-1.5 font-semibold text-white hover:bg-emerald-800"
+                    >
+                      Submit Rating
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              {/* In-Escrow Counterparty Chat */}
+              <div className="border-t border-slate-200 pt-4 dark:border-slate-800">
+                <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  <MessageSquare className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
+                  <span>Escrow Parties Chat Thread</span>
+                </div>
+                <div className="mt-2 max-h-48 space-y-2 overflow-y-auto rounded-lg bg-slate-50 p-3 text-xs dark:bg-slate-950/60">
+                  {(activeEscrow.messages || []).length === 0 ? (
+                    <div className="text-slate-500 dark:text-slate-400">
+                      No messages yet. Coordinate Telebirr/CBE details or delivery handoff here.
+                    </div>
+                  ) : (
+                    activeEscrow.messages!.map((msg) => (
+                      <div key={msg.id} className="border-b border-slate-200/70 pb-2 last:border-b-0 dark:border-slate-800">
+                        <div className="flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                          <span className="font-semibold text-slate-800 dark:text-slate-200">
+                            {msg.senderName} · {msg.senderRole}
+                          </span>
+                          <span className="font-mono tabular-nums">
+                            {new Date(msg.createdAt).toLocaleTimeString()}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-slate-700 dark:text-slate-300">{msg.body}</p>
+                      </div>
+                    ))
+                  )}
+                </div>
+                <form onSubmit={handleSendChat} className="mt-2 flex gap-2">
+                  <input
+                    type="text"
+                    value={chatInput}
+                    onChange={(e) => setChatInput(e.target.value)}
+                    placeholder="Send message to counterparty or arbitrator..."
+                    className="flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                  <button
+                    type="submit"
+                    disabled={busyAction || !chatInput.trim()}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    Send
+                  </button>
+                </form>
+              </div>
+
+              {/* Audit Trail */}
+              <div className="border-t border-slate-200 pt-4 dark:border-slate-800">
+                <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  Immutable Escrow Audit Trail
+                </div>
+                <div className="mt-2 space-y-2">
+                  {activeEscrow.auditLogs.map((log) => (
+                    <div
+                      key={log.id}
+                      className="flex items-start justify-between gap-4 border-b border-slate-100 pb-2 text-xs last:border-b-0 dark:border-slate-800/70"
+                    >
+                      <div>
+                        <span className="font-mono font-medium text-slate-800 dark:text-slate-200">
+                          {log.action}
+                        </span>
+                        <span className="text-slate-500 dark:text-slate-400"> · by {log.actorName}</span>
+                      </div>
+                      <span className="shrink-0 font-mono text-[11px] text-slate-400 tabular-nums">
+                        {new Date(log.createdAt).toLocaleString()}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="rounded-xl border border-slate-200 bg-white p-8 text-center text-sm text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
+              Select an escrow from the left to inspect its terms hash, actions, and audit history.
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+};

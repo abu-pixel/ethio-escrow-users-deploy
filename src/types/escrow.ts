@@ -1,0 +1,821 @@
+export type NicheCategory =
+  | 'P2P_CRYPTO_EXCHANGE'
+  | 'FREELANCE_SOFTWARE'
+  | 'DESIGN_MEDIA'
+  | 'ECOMMERCE_GOODS'
+  | 'REAL_ESTATE_RENTAL'
+  | 'AUTOMOTIVE_MACHINERY'
+  | 'AGRICULTURE_COMMODITIES'
+  | 'DIGITAL_ASSETS_DOMAINS'
+  | 'LOCAL_SERVICES'
+  | 'LOGISTICS_FREIGHT'
+  | 'CUSTOM';
+
+export type EscrowStatus =
+  | 'CREATED'
+  | 'FUNDED'
+  | 'PROOF_SUBMITTED'
+  | 'DISPUTED'
+  | 'COMPLETED'
+  | 'REFUNDED'
+  | 'CANCELLED';
+
+export type CurrencyCode = 'ETB' | 'USDT' | 'USDC' | 'ETH' | 'BTC';
+
+export type PaymentRail =
+  | 'ONCHAIN_VAULT'
+  | 'TELEBIRR'
+  | 'CBE_BIRR'
+  | 'CBE_TRANSFER'
+  | 'ABYSSINIA'
+  | 'DASHEN_AMOLE'
+  | 'AWASH_BIRR'
+  | 'COOP_BANK'
+  | 'OROMIA_BANK'
+  | 'TSEHAY_BANK'
+  | 'MPESA_ETHIOPIA'
+  | 'WEGAGEN_BANK'
+  | 'HIBRET_BANK'
+  | 'NIB_BANK'
+  | 'ZEMEN_BANK'
+  | 'BUNNA_BANK'
+  | 'BERHAN_BANK'
+  | 'ABAY_BANK'
+  | 'ENAT_BANK'
+  | 'LION_BANK'
+  | 'ADDIS_BANK'
+  | 'GLOBAL_BANK'
+  | 'ZAMZAM_BANK'
+  | 'HIJRA_BANK'
+  | 'SHABELLE_BANK'
+  | 'SINQEE_BANK'
+  | 'AHADU_BANK'
+  | 'AMHARA_BANK'
+  | 'TSIDEY_BANK'
+  | 'GOH_BETOCH'
+  | 'GADAA_BANK'
+  | 'RAMMIS_BANK'
+  | 'HELLO_CASH'
+  | 'KACHA'
+  | 'CHAPA';
+
+export type EvmChainName = 'Polygon' | 'Arbitrum' | 'Base' | 'Polygon Amoy';
+
+export interface ChainCapability {
+  name: EvmChainName;
+  chainId: number;
+  nativeSymbol: string;
+  explorerUrl: string;
+  vaultAddress: string | null;
+  tokens: {
+    USDT?: string;
+    USDC?: string;
+  };
+}
+
+export type SettlementMode = 'DIRECT_P2P' | 'OPERATOR_HOLDING';
+
+export type AdminSecurityLevel = 'OPEN' | 'PASSCODE' | 'BIOMETRIC' | 'FORTRESS';
+
+export type HoldingEscrowStage =
+  | 'NONE'
+  | 'AWAITING_PAYMENT_TO_OPERATOR'
+  | 'HELD_BY_OPERATOR'
+  | 'DISPATCHED_TO_RECIPIENT';
+
+export interface OperatorHoldingAccount {
+  id: string;
+  label: string;
+  rail: PaymentRail;
+  accountName: string;
+  accountNumber: string;
+  notes?: string;
+  isActive: boolean;
+  createdAt: string;
+}
+
+export interface PaymentCapabilities {
+  smsWebhookConfigured: boolean;
+  defaultChain: EvmChainName;
+  chains: ChainCapability[];
+  defaultSettlementMode: SettlementMode;
+  allowUserModeSelection: boolean;
+  cryptoSellerFeeRate: number;
+  externalTransferFeeRate?: number;
+  platformFrozen?: boolean;
+  platformFreezeReason?: string;
+  allowSandboxDemo?: boolean;
+  activeHoldingAccount: OperatorHoldingAccount | null;
+}
+
+export type UserRole = 'TRADER' | 'MERCHANT' | 'ARBITRATOR';
+
+export interface ReceivingRails {
+  telebirr?: string;
+  cbeBirr?: string;
+  cbeAccount?: string;
+  abyssinia?: string;
+  dashen?: string;
+  awash?: string;
+  coopBank?: string;
+  oromiaBank?: string;
+  tsehayBank?: string;
+  mpesa?: string;
+  otherBanks?: Partial<Record<PaymentRail, string>>;
+}
+
+export interface UserSupportProfile {
+  phoneNumber?: string;
+  cityRegion?: string;
+  telegramHandle?: string;
+  idDocumentType?: 'FAYDA' | 'PASSPORT' | 'DRIVING_LICENSE' | 'KEBELE_ID' | 'OTHER';
+  idNumberRef?: string;
+  supportNotes?: string;
+  supportConsent?: boolean;
+  updatedAt?: string;
+}
+
+export interface UserProfile {
+  id: string;
+  identifier: string;
+  fullName: string;
+  role: UserRole;
+  walletAddress: string;
+  walletVerified?: boolean;
+  receivingRails?: ReceivingRails;
+  supportProfile?: UserSupportProfile;
+  kycTier: 0 | 1 | 2;
+  totpEnabled: boolean;
+  ratingAvg: number;
+  completedCount: number;
+  isFrozen?: boolean;
+  frozenReason?: string;
+  isBanned?: boolean;
+  bannedReason?: string;
+  bannedAt?: string;
+  createdAt: string;
+}
+
+export interface CounterpartySummary {
+  id: string;
+  fullName: string;
+  identifier: string;
+  role: UserRole;
+  walletAddress: string;
+  kycTier: 0 | 1 | 2;
+  ratingAvg: number;
+  completedCount: number;
+}
+
+export interface P2POffer {
+  id: string;
+  merchantId: string;
+  merchantName: string;
+  completionRate: number;
+  completedTrades: number;
+  avgReleaseMinutes: number;
+  side: 'BUY_CRYPTO' | 'SELL_CRYPTO';
+  cryptoAsset: 'USDT' | 'USDC' | 'ETH' | 'BTC';
+  chain: 'Polygon' | 'Arbitrum' | 'Tron TRC-20' | 'Ethereum' | 'BSC';
+  priceEtbPerUnit: number;
+  minEtb: number;
+  maxEtb: number;
+  availableCrypto: number;
+  paymentMethods: PaymentRail[];
+  isActive: boolean;
+  createdAt: string;
+}
+
+export interface AuditLogItem {
+  id: string;
+  escrowId: string;
+  actorId: string;
+  actorName: string;
+  action: string;
+  ipAddress: string;
+  metadata: Record<string, unknown>;
+  createdAt: string;
+}
+
+export interface EscrowMessage {
+  id: string;
+  escrowId: string;
+  senderId: string;
+  senderName: string;
+  senderRole: UserRole;
+  body: string;
+  createdAt: string;
+}
+
+export interface DisputeEvidenceItem {
+  id: string;
+  submittedById: string;
+  submittedByName: string;
+  reference: string;
+  statement: string;
+  createdAt: string;
+}
+
+export interface DisputeDetails {
+  id: string;
+  escrowId: string;
+  openedById: string;
+  openedByName: string;
+  reason: string;
+  evidenceNote: string;
+  evidenceItems?: DisputeEvidenceItem[];
+  resolution?: string;
+  buyerBps?: number;
+  resolvedById?: string;
+  resolvedAt?: string;
+  createdAt: string;
+}
+
+export interface EscrowRating {
+  fromUserId: string;
+  toUserId: string;
+  score: number;
+  comment?: string;
+  createdAt: string;
+}
+
+export type CustodyVerificationType =
+  | 'NONE'
+  | 'LEDGER_RESERVED'
+  | 'ONCHAIN_TX'
+  | 'ONCHAIN_BALANCE_LOCK'
+  | 'ETB_SMS_VERIFIED'
+  | 'OPERATOR_BANK_HELD';
+
+export interface EscrowOrder {
+  id: string;
+  onchainEscrowId: number;
+  buyerId: string;
+  buyerName: string;
+  sellerId: string;
+  sellerName: string;
+  sellerReceivingRails?: ReceivingRails;
+  nicheCategory: NicheCategory;
+  title: string;
+  terms: Record<string, string>;
+  termsHash: string;
+  currency: CurrencyCode;
+  amount: number;
+  feeAmount: number;
+  sellerServiceFeeRate?: number;
+  sellerServiceFeeAmount?: number;
+  netRecipientAmount?: number;
+  fiatEquivalentEtb?: number;
+  paymentRail: PaymentRail;
+  settlementMode?: SettlementMode;
+  operatorHoldingAccountId?: string;
+  operatorHoldingAccountSnapshot?: {
+    label: string;
+    rail: PaymentRail;
+    accountName: string;
+    accountNumber: string;
+    notes?: string;
+  };
+  operatorHoldingStage?: HoldingEscrowStage;
+  operatorPayoutReference?: string;
+  operatorDispatchedAt?: string;
+  proofReference?: string;
+  proofNotes?: string;
+  etbPaymentMemo?: string;
+  receiptVerificationUrl?: string;
+  smsVerified?: boolean;
+  custodyVerification?: CustodyVerificationType;
+  onchainTxHash?: string;
+  onchainChain?: EvmChainName;
+  onchainContractAddress?: string;
+  status: EscrowStatus;
+  fundingDeadline: string;
+  inspectionDeadline?: string;
+  createdAt: string;
+  updatedAt: string;
+  dispute?: DisputeDetails;
+  messages?: EscrowMessage[];
+  ratings?: EscrowRating[];
+  auditLogs: AuditLogItem[];
+}
+
+export interface FeeCollectionWalletItem {
+  id: string;
+  label: string;
+  currency: Exclude<CurrencyCode, 'ETB'>;
+  network: CryptoTransferNetwork;
+  address: string;
+  notes?: string;
+  isActive: boolean;
+  createdAt: string;
+}
+
+export interface FeeRevenueItem {
+  id: string;
+  escrowId: string;
+  currency: CurrencyCode;
+  grossAmount: number;
+  feeRate: number;
+  feeAmount: number;
+  netAmount: number;
+  sellerId: string;
+  sellerName: string;
+  sourceType?: 'ESCROW_P2P' | 'INTERNAL_SEND' | 'EXTERNAL_SEND' | 'WITHDRAWAL';
+  feeWalletId?: string;
+  feeWalletLabel?: string;
+  feeWalletAddress?: string;
+  feeWalletNetwork?: CryptoTransferNetwork;
+  createdAt: string;
+}
+
+export interface UserActivityItem {
+  id: string;
+  action: string;
+  details: string;
+  ipAddress?: string;
+  createdAt: string;
+}
+
+export interface AdminUserDirectoryEntry extends UserProfile {
+  canonicalIdentifier?: string;
+  escrowCount: number;
+  disputedCount: number;
+  offersCount?: number;
+  withdrawalsCount?: number;
+  transfersCount?: number;
+  linkedDestinationsCount?: number;
+  securityAlertsCount?: number;
+  lastLoginAt?: string;
+  lastLoginIp?: string;
+  loginCount?: number;
+  deviceResetCount?: number;
+  deviceLocked?: boolean;
+  deviceDnaLocked?: boolean;
+  identityLockCounts?: {
+    phone: boolean;
+    idDocument: boolean;
+    paymentRails: number;
+  };
+  claimableBalances?: Partial<Record<CurrencyCode, number>>;
+  activityLog?: UserActivityItem[];
+}
+
+export interface AdminUserDossier {
+  user: AdminUserDirectoryEntry;
+  balances: Partial<Record<CurrencyCode, number>>;
+  escrows: EscrowOrder[];
+  p2pOffers: P2POffer[];
+  withdrawals: WithdrawalItem[];
+  linkedDestinations: LinkedCryptoDestination[];
+  cryptoTransfers: CryptoTransferRecord[];
+  depositIntents: DepositIntentRecord[];
+  securityEvents: SecurityThreatItem[];
+}
+
+export interface OperatorPasskeyInfo {
+  id: string;
+  deviceLabel: string;
+  credentialDeviceType: 'singleDevice' | 'multiDevice';
+  credentialBackedUp: boolean;
+  userVerified: boolean;
+  counter: number;
+  createdAt: string;
+  lastUsedAt: string;
+}
+
+export interface BannedEntityItem {
+  id: string;
+  type: 'IP' | 'DEVICE' | 'USER';
+  value: string;
+  label?: string;
+  reason: string;
+  permanent: boolean;
+  createdAt: string;
+}
+
+export interface SecurityThreatItem {
+  id: string;
+  severity: 'LOW' | 'HIGH' | 'CRITICAL';
+  type: string;
+  ipAddress: string;
+  userId?: string;
+  deviceFingerprintHash?: string;
+  path: string;
+  details: string;
+  actionTaken: 'LOGGED' | 'BLOCKED' | 'PERMANENT_BAN';
+  createdAt: string;
+}
+
+export interface WithdrawalItem {
+  id: string;
+  userId: string;
+  currency: CurrencyCode;
+  amount: number;
+  grossAmount?: number;
+  feeRate?: number;
+  feeAmount?: number;
+  netAmount?: number;
+  linkedDestinationId?: string;
+  appName?: string;
+  network?: string;
+  destination: string;
+  txReference: string;
+  createdAt: string;
+}
+
+export type CryptoAppId =
+  | 'BYBIT'
+  | 'MEXC'
+  | 'BINANCE'
+  | 'OKX'
+  | 'KUCOIN'
+  | 'GATEIO'
+  | 'BITGET'
+  | 'KRAKEN'
+  | 'COINBASE'
+  | 'HTX'
+  | 'BINGX'
+  | 'COINEX'
+  | 'CRYPTO_COM'
+  | 'BITFINEX'
+  | 'TELEGRAM_WALLET'
+  | 'METAMASK'
+  | 'TRUST_WALLET'
+  | 'COINBASE_WALLET'
+  | 'PHANTOM'
+  | 'RABBY'
+  | 'LEDGER'
+  | 'TREZOR'
+  | 'SAFEPAL'
+  | 'EXODUS'
+  | 'OTHER_CRYPTO_APP';
+
+export type CryptoTransferNetwork =
+  | 'POLYGON'
+  | 'ARBITRUM'
+  | 'BASE'
+  | 'ETHEREUM'
+  | 'BSC'
+  | 'TRON_TRC20'
+  | 'BITCOIN'
+  | 'TON'
+  | 'SOLANA';
+
+export interface LinkedCryptoDestination {
+  id: string;
+  userId: string;
+  appId: CryptoAppId;
+  appName: string;
+  label: string;
+  network: CryptoTransferNetwork;
+  asset: Exclude<CurrencyCode, 'ETB'>;
+  address: string;
+  maskedAddress: string;
+  memoTag?: string;
+  verificationMethod: 'WEB3_SIGNATURE' | 'QR_SCAN' | 'CLIPBOARD_VERIFIED';
+  createdAt: string;
+}
+
+export interface CryptoTransferRecord {
+  id: string;
+  userId: string;
+  userName: string;
+  direction: 'RECEIVE_EXTERNAL' | 'SEND_EXTERNAL' | 'INTERNAL';
+  appId?: CryptoAppId;
+  appName?: string;
+  network?: CryptoTransferNetwork;
+  currency: CurrencyCode;
+  grossAmount: number;
+  feeRate: number;
+  feeAmount: number;
+  netAmount: number;
+  destinationAddress?: string;
+  maskedDestination?: string;
+  memoTag?: string;
+  recipientUserId?: string;
+  recipientUserName?: string;
+  txReference: string;
+  status: 'COMPLETED';
+  createdAt: string;
+}
+
+export interface DepositIntentRecord {
+  id: string;
+  userId: string;
+  sourceAppId: CryptoAppId;
+  sourceAppName: string;
+  network: CryptoTransferNetwork;
+  currency: Exclude<CurrencyCode, 'ETB'>;
+  depositAddress: string;
+  depositMemo: string;
+  qrPayload: string;
+  expectedAmount?: number;
+  txHash?: string;
+  creditedAmount?: number;
+  status: 'AWAITING_TX' | 'CREDITED';
+  createdAt: string;
+  creditedAt?: string;
+}
+
+export interface SmsBridgeEvent {
+  id: string;
+  escrowId: string;
+  etbPaymentMemo?: string;
+  sender?: string;
+  detectedRail?: PaymentRail;
+  reference?: string;
+  amountEtb?: number | null;
+  verificationUrl?: string;
+  status: 'VERIFIED' | 'REJECTED';
+  reason: string;
+  source: 'ANDROID_WEBHOOK' | 'SIMULATOR';
+  createdAt: string;
+}
+
+export interface AdminWithdrawalItem extends WithdrawalItem {
+  userName: string;
+  userIdentifier: string;
+}
+
+export interface AdminSessionItem {
+  jti: string;
+  credentialId?: string;
+  deviceFingerprintHash?: string;
+  ipAddress: string;
+  adminLabel: string;
+  createdAt: string;
+  expiresAt: string;
+  revoked: boolean;
+}
+
+export interface NicheCatalogEntry {
+  id: NicheCategory;
+  label: string;
+  shortDesc: string;
+  defaultTerms: {
+    deliverable: string;
+    inspectionWindow: string;
+    acceptanceCriteria: string;
+  };
+}
+
+export const NICHE_CATALOG: NicheCatalogEntry[] = [
+  {
+    id: 'FREELANCE_SOFTWARE',
+    label: 'Software & IT Engineering',
+    shortDesc: 'Milestone code delivery, SaaS builds, audits, and deployments.',
+    defaultTerms: {
+      deliverable: 'Source repository commit & staging deployment for agreed milestone',
+      inspectionWindow: '72 hours post-delivery',
+      acceptanceCriteria: 'All automated tests passing and feature checklist verified',
+    },
+  },
+  {
+    id: 'DESIGN_MEDIA',
+    label: 'Design, Branding & Media',
+    shortDesc: 'UI/UX systems, commercial video production, and creative rights.',
+    defaultTerms: {
+      deliverable: 'Final layered design files, vector exports, and commercial license',
+      inspectionWindow: '48 hours post-delivery',
+      acceptanceCriteria: 'Matches approved storyboard and resolution specifications',
+    },
+  },
+  {
+    id: 'ECOMMERCE_GOODS',
+    label: 'E-Commerce & Physical Goods',
+    shortDesc: 'Electronics, retail inventory, and verified courier handoff.',
+    defaultTerms: {
+      deliverable: 'Factory-sealed goods delivered with courier waybill signature',
+      inspectionWindow: '24 hours after physical handoff',
+      acceptanceCriteria: 'Serial numbers, seal integrity, and quantity match invoice',
+    },
+  },
+  {
+    id: 'REAL_ESTATE_RENTAL',
+    label: 'Real Estate & Lease Deposits',
+    shortDesc: 'Security deposits, title transfer milestones, and brokerage.',
+    defaultTerms: {
+      deliverable: 'Notarized lease or title verification document & key handoff',
+      inspectionWindow: '72 hours post-document verification',
+      acceptanceCriteria: 'Property condition checklist signed by both parties',
+    },
+  },
+  {
+    id: 'AUTOMOTIVE_MACHINERY',
+    label: 'Vehicles & Heavy Machinery',
+    shortDesc: 'Cars, excavators, generators, and mechanical inspection holds.',
+    defaultTerms: {
+      deliverable: 'Vehicle/equipment with verified VIN/chassis and ownership book',
+      inspectionWindow: '48 hours for independent mechanic inspection',
+      acceptanceCriteria: 'Compression, diagnostics, and customs clearance verified',
+    },
+  },
+  {
+    id: 'AGRICULTURE_COMMODITIES',
+    label: 'Agriculture & Commodities',
+    shortDesc: 'Coffee, sesame, pulses, and dry-port weight/moisture checks.',
+    defaultTerms: {
+      deliverable: 'Lot delivered at designated warehouse with weighbridge ticket',
+      inspectionWindow: '48 hours for lab moisture and grade test',
+      acceptanceCriteria: 'Moisture <= 11.5% and ECX grade certificate confirmed',
+    },
+  },
+  {
+    id: 'DIGITAL_ASSETS_DOMAINS',
+    label: 'Digital Assets & Domains',
+    shortDesc: 'Domains, SaaS properties, accounts, and IP assignment.',
+    defaultTerms: {
+      deliverable: 'EPP transfer code, registrar push, and IP assignment PDF',
+      inspectionWindow: '24 hours post-registrar confirmation',
+      acceptanceCriteria: 'Full DNS & admin ownership transferred to buyer account',
+    },
+  },
+  {
+    id: 'LOCAL_SERVICES',
+    label: 'Local Trades & Construction',
+    shortDesc: 'Solar installations, interior finishing, and contracting.',
+    defaultTerms: {
+      deliverable: 'On-site installation completed per bill of quantities',
+      inspectionWindow: '48 hours post-commissioning',
+      acceptanceCriteria: 'Site inspection passed with operational load test',
+    },
+  },
+  {
+    id: 'LOGISTICS_FREIGHT',
+    label: 'Logistics, Import & Freight',
+    shortDesc: 'Djibouti corridor freight, customs clearing, and bond holds.',
+    defaultTerms: {
+      deliverable: 'Cleared cargo released at Modjo/Kality with customs receipt',
+      inspectionWindow: '24 hours at destination gate',
+      acceptanceCriteria: 'Bill of lading and container seal verified intact',
+    },
+  },
+  {
+    id: 'CUSTOM',
+    label: 'Custom Bilateral Agreement',
+    shortDesc: 'Any bespoke commercial or cross-border service contract.',
+    defaultTerms: {
+      deliverable: 'Custom milestone deliverables defined by both parties',
+      inspectionWindow: '48 hours post-submission',
+      acceptanceCriteria: 'Written acceptance or signed proof of completion',
+    },
+  },
+];
+
+export const ETHIOPIAN_PAYMENT_RAILS: PaymentRail[] = [
+  'TELEBIRR',
+  'CBE_BIRR',
+  'CBE_TRANSFER',
+  'ABYSSINIA',
+  'DASHEN_AMOLE',
+  'AWASH_BIRR',
+  'COOP_BANK',
+  'OROMIA_BANK',
+  'TSEHAY_BANK',
+  'MPESA_ETHIOPIA',
+  'WEGAGEN_BANK',
+  'HIBRET_BANK',
+  'NIB_BANK',
+  'ZEMEN_BANK',
+  'BUNNA_BANK',
+  'BERHAN_BANK',
+  'ABAY_BANK',
+  'ENAT_BANK',
+  'LION_BANK',
+  'ADDIS_BANK',
+  'GLOBAL_BANK',
+  'ZAMZAM_BANK',
+  'HIJRA_BANK',
+  'SHABELLE_BANK',
+  'SINQEE_BANK',
+  'AHADU_BANK',
+  'AMHARA_BANK',
+  'TSIDEY_BANK',
+  'GOH_BETOCH',
+  'GADAA_BANK',
+  'RAMMIS_BANK',
+  'HELLO_CASH',
+  'KACHA',
+  'CHAPA',
+];
+
+export const PAYMENT_RAIL_LABELS: Record<PaymentRail, string> = {
+  ONCHAIN_VAULT: 'On-Chain Smart Vault',
+  TELEBIRR: 'Telebirr',
+  CBE_BIRR: 'CBE Birr',
+  CBE_TRANSFER: 'CBE (Commercial Bank of Ethiopia)',
+  ABYSSINIA: 'Bank of Abyssinia (BOA)',
+  DASHEN_AMOLE: 'Dashen Bank / Amole',
+  AWASH_BIRR: 'Awash Bank / AwashBirr',
+  COOP_BANK: 'Cooperative Bank of Oromia (Coopbank)',
+  OROMIA_BANK: 'Oromia Bank (OrooDigital)',
+  TSEHAY_BANK: 'Tsehay Bank',
+  MPESA_ETHIOPIA: 'M-PESA Ethiopia (Safaricom)',
+  WEGAGEN_BANK: 'Wegagen Bank',
+  HIBRET_BANK: 'Hibret Bank',
+  NIB_BANK: 'Nib International Bank (NIB)',
+  ZEMEN_BANK: 'Zemen Bank',
+  BUNNA_BANK: 'Bunna Bank',
+  BERHAN_BANK: 'Berhan Bank',
+  ABAY_BANK: 'Abay Bank',
+  ENAT_BANK: 'Enat Bank',
+  LION_BANK: 'Lion International Bank (Anbesa)',
+  ADDIS_BANK: 'Addis International Bank',
+  GLOBAL_BANK: 'Global Bank Ethiopia (Debub Global)',
+  ZAMZAM_BANK: 'ZamZam Bank (Interest-Free)',
+  HIJRA_BANK: 'Hijra Bank (Interest-Free)',
+  SHABELLE_BANK: 'Shabelle Bank',
+  SINQEE_BANK: 'Siinqee Bank',
+  AHADU_BANK: 'Ahadu Bank',
+  AMHARA_BANK: 'Amhara Bank',
+  TSIDEY_BANK: 'Tsedey Bank',
+  GOH_BETOCH: 'Goh Betoch Bank',
+  GADAA_BANK: 'Gadaa Bank',
+  RAMMIS_BANK: 'Rammis Bank (Interest-Free)',
+  HELLO_CASH: 'HelloCash',
+  KACHA: 'Kacha Mobile Money',
+  CHAPA: 'Chapa / ArifPay Bank Rail',
+};
+
+export function formatReceivingRailsEntries(
+  rails?: ReceivingRails
+): Array<{ railKey: string; label: string; value: string }> {
+  if (!rails) return [];
+  const entries: Array<{ railKey: string; label: string; value: string }> = [];
+  if (rails.telebirr) entries.push({ railKey: 'TELEBIRR', label: 'Telebirr', value: rails.telebirr });
+  if (rails.cbeAccount) entries.push({ railKey: 'CBE_TRANSFER', label: 'CBE Account', value: rails.cbeAccount });
+  if (rails.cbeBirr) entries.push({ railKey: 'CBE_BIRR', label: 'CBE Birr', value: rails.cbeBirr });
+  if (rails.abyssinia) entries.push({ railKey: 'ABYSSINIA', label: 'Abyssinia', value: rails.abyssinia });
+  if (rails.dashen) entries.push({ railKey: 'DASHEN_AMOLE', label: 'Dashen / Amole', value: rails.dashen });
+  if (rails.awash) entries.push({ railKey: 'AWASH_BIRR', label: 'Awash / AwashBirr', value: rails.awash });
+  if (rails.coopBank) entries.push({ railKey: 'COOP_BANK', label: 'Coopbank', value: rails.coopBank });
+  if (rails.oromiaBank) entries.push({ railKey: 'OROMIA_BANK', label: 'Oromia Bank', value: rails.oromiaBank });
+  if (rails.tsehayBank) entries.push({ railKey: 'TSEHAY_BANK', label: 'Tsehay Bank', value: rails.tsehayBank });
+  if (rails.mpesa) entries.push({ railKey: 'MPESA_ETHIOPIA', label: 'M-PESA Ethiopia', value: rails.mpesa });
+  if (rails.otherBanks) {
+    for (const [k, v] of Object.entries(rails.otherBanks)) {
+      if (!v) continue;
+      const label = PAYMENT_RAIL_LABELS[k as PaymentRail] || k;
+      if (!entries.some((e) => e.railKey === k)) {
+        entries.push({ railKey: k, label, value: v });
+      }
+    }
+  }
+  return entries;
+}
+
+export function getNicheLabel(niche: NicheCategory): string {
+  if (niche === 'P2P_CRYPTO_EXCHANGE') return 'P2P Crypto <-> ETB';
+  return NICHE_CATALOG.find((n) => n.id === niche)?.label || niche;
+}
+
+export const CRYPTO_APP_CATALOG: Array<{
+  id: CryptoAppId;
+  name: string;
+  category: 'EXCHANGE' | 'WALLET';
+  supportsMemoTag?: boolean;
+}> = [
+  { id: 'BYBIT', name: 'Bybit', category: 'EXCHANGE', supportsMemoTag: true },
+  { id: 'MEXC', name: 'MEXC Global', category: 'EXCHANGE', supportsMemoTag: true },
+  { id: 'BINANCE', name: 'Binance', category: 'EXCHANGE', supportsMemoTag: true },
+  { id: 'OKX', name: 'OKX', category: 'EXCHANGE', supportsMemoTag: true },
+  { id: 'KUCOIN', name: 'KuCoin', category: 'EXCHANGE', supportsMemoTag: true },
+  { id: 'GATEIO', name: 'Gate.io', category: 'EXCHANGE', supportsMemoTag: true },
+  { id: 'BITGET', name: 'Bitget', category: 'EXCHANGE', supportsMemoTag: true },
+  { id: 'KRAKEN', name: 'Kraken', category: 'EXCHANGE', supportsMemoTag: true },
+  { id: 'COINBASE', name: 'Coinbase', category: 'EXCHANGE', supportsMemoTag: true },
+  { id: 'HTX', name: 'HTX (Huobi)', category: 'EXCHANGE', supportsMemoTag: true },
+  { id: 'BINGX', name: 'BingX', category: 'EXCHANGE', supportsMemoTag: true },
+  { id: 'COINEX', name: 'CoinEx', category: 'EXCHANGE', supportsMemoTag: true },
+  { id: 'CRYPTO_COM', name: 'Crypto.com', category: 'EXCHANGE', supportsMemoTag: true },
+  { id: 'BITFINEX', name: 'Bitfinex', category: 'EXCHANGE', supportsMemoTag: true },
+  { id: 'TELEGRAM_WALLET', name: 'Telegram Wallet (TON / USDT)', category: 'WALLET', supportsMemoTag: true },
+  { id: 'METAMASK', name: 'MetaMask', category: 'WALLET' },
+  { id: 'TRUST_WALLET', name: 'Trust Wallet', category: 'WALLET' },
+  { id: 'COINBASE_WALLET', name: 'Coinbase Wallet', category: 'WALLET' },
+  { id: 'PHANTOM', name: 'Phantom Wallet', category: 'WALLET' },
+  { id: 'RABBY', name: 'Rabby Wallet', category: 'WALLET' },
+  { id: 'LEDGER', name: 'Ledger Live', category: 'WALLET' },
+  { id: 'TREZOR', name: 'Trezor Suite', category: 'WALLET' },
+  { id: 'SAFEPAL', name: 'SafePal Wallet', category: 'WALLET' },
+  { id: 'EXODUS', name: 'Exodus Wallet', category: 'WALLET' },
+  { id: 'OTHER_CRYPTO_APP', name: 'Other External Crypto App', category: 'WALLET', supportsMemoTag: true },
+];
+
+export const CRYPTO_NETWORK_CATALOG: Array<{
+  id: CryptoTransferNetwork;
+  label: string;
+  shortTag: string;
+  isEvm: boolean;
+  supportedAssets: Array<Exclude<CurrencyCode, 'ETB'>>;
+}> = [
+  { id: 'TRON_TRC20', label: 'Tron (TRC-20)', shortTag: 'TRC-20', isEvm: false, supportedAssets: ['USDT', 'USDC'] },
+  { id: 'POLYGON', label: 'Polygon PoS', shortTag: 'POL', isEvm: true, supportedAssets: ['USDT', 'USDC', 'ETH'] },
+  { id: 'ARBITRUM', label: 'Arbitrum One', shortTag: 'ARB', isEvm: true, supportedAssets: ['USDT', 'USDC', 'ETH'] },
+  { id: 'BASE', label: 'Base Mainnet', shortTag: 'BASE', isEvm: true, supportedAssets: ['USDC', 'ETH'] },
+  { id: 'ETHEREUM', label: 'Ethereum (ERC-20)', shortTag: 'ERC-20', isEvm: true, supportedAssets: ['USDT', 'USDC', 'ETH'] },
+  { id: 'BSC', label: 'BNB Smart Chain (BEP-20)', shortTag: 'BEP-20', isEvm: true, supportedAssets: ['USDT', 'USDC', 'ETH'] },
+  { id: 'TON', label: 'TON Network', shortTag: 'TON', isEvm: false, supportedAssets: ['USDT'] },
+  { id: 'SOLANA', label: 'Solana (SPL)', shortTag: 'SOL', isEvm: false, supportedAssets: ['USDT', 'USDC'] },
+  { id: 'BITCOIN', label: 'Bitcoin Mainnet', shortTag: 'BTC', isEvm: false, supportedAssets: ['BTC'] },
+];

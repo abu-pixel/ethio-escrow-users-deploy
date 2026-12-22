@@ -1,0 +1,6 @@
+{
+  "name": "Ethio-Escrow",
+  "description": "Non-custodial P2P crypto exchange and universal multi-niche escrow platform for Android 8+, iOS 12+, and all modern web browsers.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
