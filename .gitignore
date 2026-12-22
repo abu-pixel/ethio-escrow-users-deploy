@@ -15,7 +15,7 @@ data/
 
 
 .gradle/
-app/
+/app/
 gradle/
 gradlew
 gradlew.bat
