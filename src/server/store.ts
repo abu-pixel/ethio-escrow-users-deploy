@@ -67,313 +67,31 @@ let lastObservedDiskMtimeMs = 0;
 let lastRemoteUpdatedAtMs = 0;
 let lastRemoteSyncAttemptMs = 0;
 let remoteSyncInFlight: Promise<void> | null = null;
+let needsMigrationPersist = false;
 
-function localHashPassword(password: string, existingSalt?: string): { hash: string; salt: string } {
-  const salt = existingSalt || crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64).toString('hex');
-  return { hash: derived, salt };
-}
+const SYNTHETIC_SEED_USER_IDS = new Set([
+  'usr_client_selam',
+  'usr_merchant_addisfx',
+  'usr_arb_council',
+]);
 
-function localCanonicalTermsHash(input: {
-  title: string;
-  nicheCategory: string;
-  terms: Record<string, string>;
-  currency: string;
-  amount: number;
-  buyerId: string;
-  sellerId: string;
-}): string {
-  const sortedTerms = Object.keys(input.terms)
-    .sort()
-    .reduce<Record<string, string>>((acc, k) => {
-      acc[k] = input.terms[k];
-      return acc;
-    }, {});
+const SYNTHETIC_SEED_OFFER_IDS = new Set([
+  'p2p_usdt_poly_1',
+  'p2p_usdc_arb_1',
+  'p2p_eth_trc_buy_1',
+  'p2p_btc_1',
+]);
 
-  const canonical = JSON.stringify({
-    amount: input.amount.toFixed(8),
-    buyerId: input.buyerId,
-    currency: input.currency,
-    nicheCategory: input.nicheCategory,
-    sellerId: input.sellerId,
-    terms: sortedTerms,
-    title: input.title,
-  });
+const SYNTHETIC_SEED_ESCROW_IDS = new Set(['ESC-2026-1042']);
 
-  return '0x' + crypto.createHash('sha256').update(canonical).digest('hex');
-}
-
-function buildDefaultHoldingAccounts(now: string): OperatorHoldingAccount[] {
-  return [
-    {
-      id: 'hold_telebirr_main',
-      label: 'Operator Telebirr Holding Desk',
-      rail: 'TELEBIRR',
-      accountName: 'Ethio-Escrow Clearing Desk',
-      accountNumber: '+251 900 000 000',
-      notes: 'Include the EE-XXXX-XXXX memo code when sending to operator holding.',
-      isActive: true,
-      createdAt: now,
-    },
-    {
-      id: 'hold_cbe_main',
-      label: 'Operator CBE Clearing Account',
-      rail: 'CBE_TRANSFER',
-      accountName: 'Ethio-Escrow Clearing PLC',
-      accountNumber: '1000492019482',
-      notes: 'Commercial Bank of Ethiopia holding ledger for verified high-value escrows.',
-      isActive: false,
-      createdAt: now,
-    },
-  ];
-}
+const SYNTHETIC_PLACEHOLDER_HOLDING_NUMBERS = new Set([
+  '+251 900 000 000',
+  '+251900000000',
+  '1000492019482',
+]);
 
 function buildInitialState(): DatabaseState {
   const now = new Date().toISOString();
-  const demoPass = localHashPassword('EthioDemo@2026');
-  const merchantPass = localHashPassword('AddisFX@2026');
-  const arbPass = localHashPassword('Arbitrator@2026');
-
-  const users: Record<string, UserRecord> = {
-    usr_client_selam: {
-      id: 'usr_client_selam',
-      identifier: 'selam@ethioescrow.et',
-      fullName: 'Selamawit Tadesse',
-      role: 'TRADER',
-      walletAddress: '0x71C7656EC7ab88b098defB751B7401B5f6d8976F',
-      walletVerified: true,
-      receivingRails: {
-        telebirr: '+251911245890',
-        cbeAccount: '1000284910294',
-        dashen: '50192837461',
-      },
-      supportProfile: {
-        phoneNumber: '+251911245890',
-        cityRegion: 'Addis Ababa / Bole',
-        telegramHandle: '@selam_tadesse',
-        idDocumentType: 'FAYDA',
-        idNumberRef: 'FAY-8841-2026',
-        supportConsent: true,
-        updatedAt: now,
-      },
-      kycTier: 1,
-      totpEnabled: false,
-      passwordHash: demoPass.hash,
-      passwordSalt: demoPass.salt,
-      tokenVersion: 1,
-      ratingAvg: 4.95,
-      completedCount: 18,
-      createdAt: now,
-    },
-    usr_merchant_addisfx: {
-      id: 'usr_merchant_addisfx',
-      identifier: 'addisfx@ethioescrow.et',
-      fullName: 'AddisFX Verified Liquidity',
-      role: 'MERCHANT',
-      walletAddress: '0x3C44CdDdB6a900fa2b585dd299e03d12FA4293BC',
-      walletVerified: true,
-      receivingRails: {
-        telebirr: '+251912990112',
-        cbeBirr: '+251912990112',
-        cbeAccount: '1000112233445',
-        abyssinia: '88291034',
-        dashen: '55102938471',
-        awash: '0132098765400',
-        coopBank: '1000084756321',
-        oromiaBank: '1049283746501',
-        tsehayBank: '2019485726101',
-        mpesa: '+251712990112',
-      },
-      supportProfile: {
-        phoneNumber: '+251912990112',
-        cityRegion: 'Addis Ababa / Kazanchis',
-        telegramHandle: '@addisfx_desk',
-        idDocumentType: 'PASSPORT',
-        idNumberRef: 'EP-449102',
-        supportConsent: true,
-        updatedAt: now,
-      },
-      kycTier: 2,
-      totpEnabled: false,
-      passwordHash: merchantPass.hash,
-      passwordSalt: merchantPass.salt,
-      tokenVersion: 1,
-      ratingAvg: 4.98,
-      completedCount: 312,
-      createdAt: now,
-    },
-    usr_arb_council: {
-      id: 'usr_arb_council',
-      identifier: 'arbitrator@ethioescrow.et',
-      fullName: 'Hana Girma (Lead Arbitrator)',
-      role: 'ARBITRATOR',
-      walletAddress: '0x90F79bf6EB2c4f870365E785982E1f101E93b906',
-      walletVerified: true,
-      receivingRails: {
-        telebirr: '+251911550088',
-        cbeAccount: '1000998877665',
-      },
-      kycTier: 2,
-      totpEnabled: false,
-      passwordHash: arbPass.hash,
-      passwordSalt: arbPass.salt,
-      tokenVersion: 1,
-      ratingAvg: 5.0,
-      completedCount: 94,
-      createdAt: now,
-    },
-  };
-
-  const p2pOffers: P2POfferRecord[] = [
-    {
-      id: 'p2p_usdt_poly_1',
-      merchantId: 'usr_merchant_addisfx',
-      merchantName: 'AddisFX Verified Liquidity',
-      completionRate: 99.4,
-      completedTrades: 312,
-      avgReleaseMinutes: 6,
-      side: 'SELL_CRYPTO',
-      cryptoAsset: 'USDT',
-      chain: 'Polygon',
-      priceEtbPerUnit: 132.5,
-      minEtb: 2500,
-      maxEtb: 450000,
-      availableCrypto: 18500,
-      paymentMethods: [
-        'TELEBIRR',
-        'CBE_TRANSFER',
-        'CBE_BIRR',
-        'DASHEN_AMOLE',
-        'AWASH_BIRR',
-        'ABYSSINIA',
-        'COOP_BANK',
-        'OROMIA_BANK',
-        'TSEHAY_BANK',
-        'MPESA_ETHIOPIA',
-      ],
-      isActive: true,
-      createdAt: now,
-    },
-    {
-      id: 'p2p_usdc_arb_1',
-      merchantId: 'usr_merchant_addisfx',
-      merchantName: 'AddisFX Verified Liquidity',
-      completionRate: 99.4,
-      completedTrades: 312,
-      avgReleaseMinutes: 7,
-      side: 'SELL_CRYPTO',
-      cryptoAsset: 'USDC',
-      chain: 'Arbitrum',
-      priceEtbPerUnit: 132.2,
-      minEtb: 3000,
-      maxEtb: 300000,
-      availableCrypto: 12000,
-      paymentMethods: [
-        'CBE_TRANSFER',
-        'TELEBIRR',
-        'DASHEN_AMOLE',
-        'COOP_BANK',
-        'OROMIA_BANK',
-        'TSEHAY_BANK',
-      ],
-      isActive: true,
-      createdAt: now,
-    },
-    {
-      id: 'p2p_eth_trc_buy_1',
-      merchantId: 'usr_merchant_addisfx',
-      merchantName: 'AddisFX Verified Liquidity',
-      completionRate: 99.4,
-      completedTrades: 312,
-      avgReleaseMinutes: 8,
-      side: 'BUY_CRYPTO',
-      cryptoAsset: 'USDT',
-      chain: 'Tron TRC-20',
-      priceEtbPerUnit: 129.8,
-      minEtb: 5000,
-      maxEtb: 500000,
-      availableCrypto: 25000,
-      paymentMethods: ['TELEBIRR', 'CBE_TRANSFER', 'AWASH_BIRR', 'ABYSSINIA', 'DASHEN_AMOLE'],
-      isActive: true,
-      createdAt: now,
-    },
-    {
-      id: 'p2p_btc_1',
-      merchantId: 'usr_merchant_addisfx',
-      merchantName: 'AddisFX Verified Liquidity',
-      completionRate: 99.4,
-      completedTrades: 312,
-      avgReleaseMinutes: 12,
-      side: 'SELL_CRYPTO',
-      cryptoAsset: 'BTC',
-      chain: 'Ethereum',
-      priceEtbPerUnit: 11850000,
-      minEtb: 15000,
-      maxEtb: 1500000,
-      availableCrypto: 0.85,
-      paymentMethods: ['CBE_TRANSFER', 'DASHEN_AMOLE', 'ABYSSINIA', 'AWASH_BIRR', 'ZEMEN_BANK'],
-      isActive: true,
-      createdAt: now,
-    },
-  ];
-
-  const sampleEscrowId = 'ESC-2026-1042';
-  const sampleTerms = {
-    deliverable: 'Full React + SaaS payment dashboard milestone delivery',
-    inspectionWindow: '72 hours post-submission',
-    acceptanceCriteria: 'Clean repository commit + passing verification checklist',
-  };
-
-  const sampleEscrow: EscrowOrderRecord = {
-    id: sampleEscrowId,
-    onchainEscrowId: 1001,
-    buyerId: 'usr_client_selam',
-    buyerName: 'Selamawit Tadesse',
-    sellerId: 'usr_merchant_addisfx',
-    sellerName: 'AddisFX Verified Liquidity',
-    sellerReceivingRails: users.usr_merchant_addisfx.receivingRails,
-    nicheCategory: 'FREELANCE_SOFTWARE',
-    title: 'Addis FinTech Portal Phase-2 UI Delivery',
-    terms: sampleTerms,
-    termsHash: localCanonicalTermsHash({
-      title: 'Addis FinTech Portal Phase-2 UI Delivery',
-      nicheCategory: 'FREELANCE_SOFTWARE',
-      terms: sampleTerms,
-      currency: 'ETB',
-      amount: 45000,
-      buyerId: 'usr_client_selam',
-      sellerId: 'usr_merchant_addisfx',
-    }),
-    currency: 'ETB',
-    amount: 45000,
-    feeAmount: 450,
-    sellerServiceFeeRate: 0.01,
-    sellerServiceFeeAmount: 450,
-    netRecipientAmount: 44550,
-    paymentRail: 'CBE_TRANSFER',
-    settlementMode: 'DIRECT_P2P',
-    operatorHoldingStage: 'NONE',
-    etbPaymentMemo: 'EE-1042-A8C1',
-    custodyVerification: 'LEDGER_RESERVED',
-    status: 'FUNDED',
-    fundingDeadline: new Date(Date.now() + 72 * 3600 * 1000).toISOString(),
-    createdAt: now,
-    updatedAt: now,
-    auditLogs: [
-      {
-        id: crypto.randomUUID(),
-        escrowId: sampleEscrowId,
-        actorId: 'usr_client_selam',
-        actorName: 'Selamawit Tadesse',
-        action: 'ESCROW_CREATED_AND_FUNDED',
-        ipAddress: '127.0.0.1',
-        metadata: { amount: 45000, currency: 'ETB', feeRate: 0.01 },
-        createdAt: now,
-      },
-    ],
-  };
-
-  const holdingAccounts = buildDefaultHoldingAccounts(now);
 
   const adminSettings: PlatformAdminSettings = {
     defaultSettlementMode: 'DIRECT_P2P',
@@ -384,36 +102,23 @@ function buildInitialState(): DatabaseState {
     allowAnyAdminDevice: true,
     platformFrozen: false,
     platformFreezeReason: '',
-    allowSandboxDemo: process.env.ETHIO_ESCROW_ENABLE_DEMO !== 'false',
-    activeHoldingAccountId: holdingAccounts[0].id,
-    holdingAccounts,
+    allowSandboxDemo: process.env.ETHIO_ESCROW_ENABLE_DEMO === 'true',
+    sandboxDemoPolicyVersion: 1,
+    seedDataPurgedVersion: 1,
+    activeHoldingAccountId: undefined,
+    holdingAccounts: [],
     passkeys: [],
     masterEnrollmentLocked: false,
-    feePolicyVersion: 3,
+    feePolicyVersion: 4,
     updatedAt: now,
   };
 
   return {
-    nextOnchainId: 1002,
-    users,
-    p2pOffers,
-    escrows: {
-      [sampleEscrowId]: sampleEscrow,
-    },
-    claimableBalances: {
-      usr_client_selam: {
-        ETB: 75000,
-        USDT: 1250,
-        USDC: 450,
-        ETH: 0.35,
-        BTC: 0.015,
-      },
-      usr_merchant_addisfx: {
-        ETB: 180000,
-        USDT: 4500,
-        USDC: 1500,
-      },
-    },
+    nextOnchainId: 1001,
+    users: {},
+    p2pOffers: [],
+    escrows: {},
+    claimableBalances: {},
     withdrawals: [],
     idempotency: {},
     smsBridgeEvents: [],
@@ -447,7 +152,6 @@ function normalizeDatabaseState(raw: DatabaseState): DatabaseState {
   if (!s.depositIntents) s.depositIntents = {};
 
   if (!s.adminSettings) {
-    const holdingAccounts = buildDefaultHoldingAccounts(now);
     s.adminSettings = {
       defaultSettlementMode: 'DIRECT_P2P',
       allowUserModeSelection: true,
@@ -457,9 +161,11 @@ function normalizeDatabaseState(raw: DatabaseState): DatabaseState {
       allowAnyAdminDevice: true,
       platformFrozen: false,
       platformFreezeReason: '',
-      allowSandboxDemo: process.env.ETHIO_ESCROW_ENABLE_DEMO !== 'false',
-      activeHoldingAccountId: holdingAccounts[0].id,
-      holdingAccounts,
+      allowSandboxDemo: process.env.ETHIO_ESCROW_ENABLE_DEMO === 'true',
+      sandboxDemoPolicyVersion: 1,
+      seedDataPurgedVersion: 1,
+      activeHoldingAccountId: undefined,
+      holdingAccounts: [],
       passkeys: [],
       masterEnrollmentLocked: false,
       feePolicyVersion: 4,
@@ -470,9 +176,8 @@ function normalizeDatabaseState(raw: DatabaseState): DatabaseState {
   const cfg = s.adminSettings;
   if (!Array.isArray(cfg.passkeys)) cfg.passkeys = [];
   if (!Array.isArray(cfg.feeCollectionWallets)) cfg.feeCollectionWallets = [];
-  if (!Array.isArray(cfg.holdingAccounts) || cfg.holdingAccounts.length === 0) {
-    cfg.holdingAccounts = buildDefaultHoldingAccounts(now);
-    cfg.activeHoldingAccountId = cfg.holdingAccounts[0].id;
+  if (!Array.isArray(cfg.holdingAccounts)) {
+    cfg.holdingAccounts = [];
   }
   if (!cfg.adminSecurityLevel) {
     cfg.adminSecurityLevel = 'OPEN';
@@ -480,8 +185,87 @@ function normalizeDatabaseState(raw: DatabaseState): DatabaseState {
   if (cfg.allowAnyAdminDevice === undefined) {
     cfg.allowAnyAdminDevice = true;
   }
+  if ((cfg.sandboxDemoPolicyVersion || 0) < 1) {
+    cfg.allowSandboxDemo = process.env.ETHIO_ESCROW_ENABLE_DEMO === 'true';
+    cfg.sandboxDemoPolicyVersion = 1;
+    needsMigrationPersist = true;
+  }
   if (cfg.allowSandboxDemo === undefined) {
-    cfg.allowSandboxDemo = process.env.ETHIO_ESCROW_ENABLE_DEMO !== 'false';
+    cfg.allowSandboxDemo = process.env.ETHIO_ESCROW_ENABLE_DEMO === 'true';
+  }
+
+  // One-time safe cleanup: purge synthetic seed offers, sample escrow, fake balances,
+  // unedited placeholder holding numbers, and unused seed accounts from existing Railway/local DBs.
+  // NEVER touches real users, real offers, real escrows, or real operator accounts.
+  if ((cfg.seedDataPurgedVersion || 0) < 1) {
+    const beforeOffers = s.p2pOffers.length;
+    s.p2pOffers = s.p2pOffers.filter(
+      (o) =>
+        !SYNTHETIC_SEED_OFFER_IDS.has(o.id) &&
+        !SYNTHETIC_SEED_USER_IDS.has(o.merchantId) &&
+        o.merchantName !== 'AddisFX Verified Liquidity'
+    );
+    if (s.p2pOffers.length !== beforeOffers) {
+      needsMigrationPersist = true;
+    }
+
+    for (const [escId, esc] of Object.entries(s.escrows)) {
+      const bothSynthetic =
+        SYNTHETIC_SEED_USER_IDS.has(esc.buyerId) && SYNTHETIC_SEED_USER_IDS.has(esc.sellerId);
+      if (SYNTHETIC_SEED_ESCROW_IDS.has(escId) || bothSynthetic) {
+        delete s.escrows[escId];
+        needsMigrationPersist = true;
+      }
+    }
+
+    // Track seed IDs referenced by any REAL trade so we never break real history
+    const referencedSeedIds = new Set<string>();
+    for (const esc of Object.values(s.escrows)) {
+      if (SYNTHETIC_SEED_USER_IDS.has(esc.buyerId)) referencedSeedIds.add(esc.buyerId);
+      if (SYNTHETIC_SEED_USER_IDS.has(esc.sellerId)) referencedSeedIds.add(esc.sellerId);
+    }
+    for (const w of s.withdrawals) {
+      if (SYNTHETIC_SEED_USER_IDS.has(w.userId)) referencedSeedIds.add(w.userId);
+    }
+    for (const tr of s.cryptoTransfers) {
+      if (SYNTHETIC_SEED_USER_IDS.has(tr.userId)) referencedSeedIds.add(tr.userId);
+      if (tr.recipientUserId && SYNTHETIC_SEED_USER_IDS.has(tr.recipientUserId)) {
+        referencedSeedIds.add(tr.recipientUserId);
+      }
+    }
+
+    for (const seedId of SYNTHETIC_SEED_USER_IDS) {
+      if (!referencedSeedIds.has(seedId)) {
+        if (s.users[seedId]) {
+          delete s.users[seedId];
+          needsMigrationPersist = true;
+        }
+        if (s.claimableBalances[seedId]) {
+          delete s.claimableBalances[seedId];
+          needsMigrationPersist = true;
+        }
+      } else if (s.users[seedId]) {
+        // Release any device locks from legacy seed accounts without deleting real trade refs
+        delete s.users[seedId].registeredDeviceHash;
+        delete s.users[seedId].deviceDnaHash;
+        needsMigrationPersist = true;
+      }
+    }
+
+    // Remove only UNEDITED fake placeholder holding accounts (+251 900 000 000 / 1000492019482)
+    const beforeHoldings = cfg.holdingAccounts.length;
+    cfg.holdingAccounts = cfg.holdingAccounts.filter((acc) => {
+      const compact = (acc.accountNumber || '').replace(/\s+/g, '');
+      return !SYNTHETIC_PLACEHOLDER_HOLDING_NUMBERS.has(acc.accountNumber) && !SYNTHETIC_PLACEHOLDER_HOLDING_NUMBERS.has(compact);
+    });
+    if (cfg.holdingAccounts.length !== beforeHoldings) {
+      cfg.activeHoldingAccountId = cfg.holdingAccounts[0]?.id;
+      needsMigrationPersist = true;
+    }
+
+    cfg.seedDataPurgedVersion = 1;
+    cfg.updatedAt = now;
+    needsMigrationPersist = true;
   }
 
   if ((cfg.feePolicyVersion || 1) < 4) {
@@ -560,7 +344,7 @@ function writeLocalStateSync(snapshot: DatabaseState): void {
 
 let state: DatabaseState = normalizeDatabaseState(readLocalStateSync() || buildInitialState());
 lastObservedDiskMtimeMs = getLatestDiskMtimeMs();
-if (!readLocalStateSync()) {
+if (!readLocalStateSync() || needsMigrationPersist) {
   writeLocalStateSync(state);
 }
 
@@ -665,7 +449,17 @@ function ensureInit(): Promise<void> {
         if (remote) {
           state = remote;
           writeLocalStateSync(state);
+          if (needsMigrationPersist) {
+            needsMigrationPersist = false;
+            await persistState();
+          }
+        } else {
+          // Transient cold-start error on Railway Postgres — retry on next request instead of staying stuck on local empty state
+          initPromise = null;
         }
+      } else if (needsMigrationPersist) {
+        needsMigrationPersist = false;
+        writeLocalStateSync(state);
       }
     })();
   }
@@ -676,7 +470,7 @@ export async function syncStateFromRemoteIfStale(force = false): Promise<void> {
   if (!sqlClient) return;
   await ensureInit();
   const nowMs = Date.now();
-  if (!force && nowMs - lastRemoteSyncAttemptMs < 1500) {
+  if (!force && neonReady && nowMs - lastRemoteSyncAttemptMs < 1500) {
     return;
   }
   if (remoteSyncInFlight) {
