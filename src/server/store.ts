@@ -920,3 +920,1204 @@ export async function adjustP2POfferLiquidity(offerId: string, delta: number): P
     offer.availableCrypto = Math.max(0, Number((offer.availableCrypto + delta).toFixed(8)));
     await persistState();
   }
+}
+
+export async function applyUserRating(targetUserId: string, score: number): Promise<void> {
+  await ensureInit();
+  const target = state.users[targetUserId];
+  if (!target) return;
+  const totalWeight = target.completedCount + 1;
+  target.ratingAvg = Number((((target.ratingAvg * target.completedCount) + score) / totalWeight).toFixed(2));
+  target.completedCount = totalWeight;
+  for (const offer of state.p2pOffers) {
+    if (offer.merchantId === targetUserId) offer.completedTrades = target.completedCount;
+  }
+  await persistState();
+}
+
+export function listEscrowsForUser(userId: string, includeDisputedForArbitrator = false): EscrowOrderRecord[] {
+  return Object.values(state.escrows)
+    .filter((e) => {
+      if (e.buyerId === userId || e.sellerId === userId) return true;
+      if (includeDisputedForArbitrator && e.status === 'DISPUTED') return true;
+      return false;
+    })
+    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+}
+
+export function listDisputedEscrows(): EscrowOrderRecord[] {
+  return Object.values(state.escrows)
+    .filter((e) => e.status === 'DISPUTED')
+    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+}
+
+export function findEscrowById(id: string): EscrowOrderRecord | undefined {
+  return state.escrows[id];
+}
+
+export function findEscrowByMemoOrId(textOrId: string): EscrowOrderRecord | undefined {
+  const upper = textOrId.toUpperCase();
+  const sorted = Object.values(state.escrows).sort(
+    (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+  );
+  const activeMemoMatch = sorted.find(
+    (e) => (e.status === 'FUNDED' || e.status === 'CREATED') &&
+      e.etbPaymentMemo && upper.includes(e.etbPaymentMemo.toUpperCase())
+  );
+  if (activeMemoMatch) return activeMemoMatch;
+  const activeIdMatch = sorted.find(
+    (e) => (e.status === 'FUNDED' || e.status === 'CREATED') &&
+      (e.id.toUpperCase() === upper || upper.includes(e.id.toUpperCase()))
+  );
+  if (activeIdMatch) return activeIdMatch;
+  return sorted.find(
+    (e) => e.id.toUpperCase() === upper ||
+      (e.etbPaymentMemo && upper.includes(e.etbPaymentMemo.toUpperCase())) ||
+      upper.includes(e.id.toUpperCase())
+  );
+}
+
+export function isProofReferenceUsedElsewhere(reference: string, excludeEscrowId: string): boolean {
+  const norm = normalizeReceiptReference(reference);
+  if (!norm || norm.length < 3) return false;
+  return Object.values(state.escrows).some(
+    (e) =>
+      e.id !== excludeEscrowId &&
+      e.status !== 'CANCELLED' &&
+      e.status !== 'REFUNDED' &&
+      e.proofReference &&
+      normalizeReceiptReference(e.proofReference) === norm
+  );
+}
+
+export function isOnchainTxHashUsedElsewhere(txHash: string, excludeEscrowId: string): boolean {
+  const norm = txHash.trim().toLowerCase();
+  if (!norm) return false;
+  return Object.values(state.escrows).some(
+    (e) => e.id !== excludeEscrowId && e.status !== 'CANCELLED' && e.status !== 'REFUNDED' &&
+      e.onchainTxHash?.trim().toLowerCase() === norm
+  );
+}
+
+export async function saveEscrow(escrow: EscrowOrderRecord): Promise<EscrowOrderRecord> {
+  await ensureInit();
+  state.escrows[escrow.id] = escrow;
+  await persistState();
+  return escrow;
+}
+
+export function allocateOnchainId(): number {
+  const id = state.nextOnchainId;
+  state.nextOnchainId += 1;
+  return id;
+}
+
+export function getClaimableBalances(userId: string): Partial<Record<CurrencyCode, number>> {
+  return { ...(state.claimableBalances[userId] || {}) };
+}
+
+export async function creditClaimableBalance(userId: string, currency: CurrencyCode, amount: number): Promise<void> {
+  if (amount <= 0) return;
+  await withUserLock(userId, async () => {
+    if (!state.claimableBalances[userId]) state.claimableBalances[userId] = {};
+    const current = state.claimableBalances[userId][currency] || 0;
+    state.claimableBalances[userId][currency] = Number((current + amount).toFixed(8));
+    await persistState();
+  });
+}
+
+export async function withdrawClaimableBalance(
+  userId: string,
+  currency: CurrencyCode,
+  destination: string,
+  opts?: {
+    amount?: number;
+    feeRate?: number;
+    linkedDestinationId?: string;
+    appName?: string;
+    network?: CryptoTransferNetwork;
+  }
+): Promise<WithdrawalRecord> {
+  return withUserLock(userId, async () => {
+    const current = state.claimableBalances[userId]?.[currency] || 0;
+    if (current <= 0) throw new Error('NO_BALANCE');
+
+    const gross = opts?.amount !== undefined ? Number(opts.amount.toFixed(8)) : current;
+    if (gross <= 0 || gross > current + 1e-8) throw new Error('INSUFFICIENT_BALANCE');
+
+    const feeRate = Math.max(0, Math.min(0.25, opts?.feeRate ?? 0));
+    const feeAmount = Number((gross * feeRate).toFixed(8));
+    const netAmount = Number((gross - feeAmount).toFixed(8));
+    const remaining = Number(Math.max(0, current - gross).toFixed(8));
+    state.claimableBalances[userId]![currency] = remaining;
+
+    const now = new Date().toISOString();
+    const txReference = 'LEDGER-WD-' + crypto.randomBytes(6).toString('hex').toUpperCase();
+    const withdrawal: WithdrawalRecord = {
+      id: 'WD-' + crypto.randomUUID().slice(0, 8).toUpperCase(),
+      userId,
+      currency,
+      amount: netAmount,
+      grossAmount: gross,
+      feeRate,
+      feeAmount,
+      netAmount,
+      destination,
+      linkedDestinationId: opts?.linkedDestinationId,
+      appName: opts?.appName,
+      network: opts?.network,
+      txReference,
+      createdAt: now,
+    };
+    state.withdrawals.unshift(withdrawal);
+
+    if (feeAmount > 0) {
+      const user = state.users[userId];
+      const feeWallet = resolveActiveFeeWallet(currency);
+      if (!state.feeRevenues) state.feeRevenues = [];
+      state.feeRevenues.unshift({
+        id: 'rev-' + crypto.randomUUID().slice(0, 8),
+        escrowId: withdrawal.id,
+        currency,
+        grossAmount: gross,
+        feeRate,
+        feeAmount,
+        netAmount,
+        sellerId: userId,
+        sellerName: user?.fullName || userId,
+        sourceType: 'WITHDRAWAL',
+        feeWalletId: feeWallet?.id,
+        feeWalletLabel: feeWallet?.label,
+        feeWalletAddress: feeWallet?.address,
+        feeWalletNetwork: feeWallet?.network,
+        createdAt: now,
+      });
+    }
+
+    await persistState();
+    return withdrawal;
+  });
+}
+
+export function listWithdrawals(userId: string): WithdrawalRecord[] {
+  return state.withdrawals.filter((w) => w.userId === userId);
+}
+
+export function listAllWithdrawalsForAdmin(): Array<
+  WithdrawalRecord & { userName: string; userIdentifier: string }
+> {
+  return state.withdrawals.map((w) => {
+    const u = state.users[w.userId];
+    return {
+      ...w,
+      userName: u?.fullName || w.userId,
+      userIdentifier: u?.identifier || '',
+    };
+  });
+}
+
+function normalizeComparableAddress(address: string, network: CryptoTransferNetwork): string {
+  const isEvm =
+    network === 'POLYGON' || network === 'ARBITRUM' || network === 'BASE' ||
+    network === 'ETHEREUM' || network === 'BSC';
+  return isEvm ? address.trim().toLowerCase() : address.trim();
+}
+
+export function findGlobalAddressOwner(
+  address: string,
+  network: CryptoTransferNetwork
+): { ownerUserId: string; ownerName: string } | null {
+  const targetNorm = normalizeComparableAddress(address, network);
+  if (!targetNorm) return null;
+  const isEvm =
+    network === 'POLYGON' || network === 'ARBITRUM' || network === 'BASE' ||
+    network === 'ETHEREUM' || network === 'BSC';
+
+  for (const [uid, list] of Object.entries(state.linkedDestinations || {})) {
+    for (const item of list || []) {
+      const sameNetwork =
+        item.network === network ||
+        (isEvm &&
+          (item.network === 'POLYGON' || item.network === 'ARBITRUM' ||
+            item.network === 'BASE' || item.network === 'ETHEREUM' || item.network === 'BSC'));
+      if (!sameNetwork) continue;
+      if (normalizeComparableAddress(item.address, item.network) === targetNorm) {
+        const owner = state.users[uid];
+        return { ownerUserId: uid, ownerName: owner?.fullName || uid };
+      }
+    }
+  }
+
+  if (isEvm) {
+    for (const u of Object.values(state.users)) {
+      if (u.walletAddress && u.walletAddress.trim().toLowerCase() === targetNorm) {
+        return { ownerUserId: u.id, ownerName: u.fullName };
+      }
+    }
+  }
+  return null;
+}
+
+export function listLinkedDestinations(userId: string): LinkedCryptoDestinationRecord[] {
+  return [...(state.linkedDestinations?.[userId] || [])];
+}
+
+export async function addLinkedDestination(
+  record: LinkedCryptoDestinationRecord
+): Promise<LinkedCryptoDestinationRecord[]> {
+  return withUserLock(record.userId, async () => {
+    if (!state.linkedDestinations) state.linkedDestinations = {};
+    if (!state.linkedDestinations[record.userId]) state.linkedDestinations[record.userId] = [];
+    const existing = state.linkedDestinations[record.userId];
+    const targetNorm = normalizeComparableAddress(record.address, record.network);
+    const duplicateSelf = existing.find(
+      (d) => d.network === record.network && d.asset === record.asset &&
+        normalizeComparableAddress(d.address, d.network) === targetNorm
+    );
+    if (duplicateSelf) throw new Error('ALREADY_LINKED_SELF');
+    existing.unshift(record);
+    await persistState();
+    return [...existing];
+  });
+}
+
+export async function removeLinkedDestination(
+  userId: string,
+  id: string
+): Promise<LinkedCryptoDestinationRecord[]> {
+  return withUserLock(userId, async () => {
+    if (!state.linkedDestinations) state.linkedDestinations = {};
+    const current = state.linkedDestinations[userId] || [];
+    const next = current.filter((d) => d.id !== id);
+    if (next.length === current.length) throw new Error('NOT_FOUND');
+    state.linkedDestinations[userId] = next;
+    await persistState();
+    return [...next];
+  });
+}
+
+export async function executeInternalCryptoTransfer(input: {
+  fromUser: UserRecord;
+  recipientUser: UserRecord;
+  currency: CurrencyCode;
+  amount: number;
+  feeRate: number;
+}): Promise<{ transfer: CryptoTransferRecord }> {
+  const { fromUser, recipientUser, currency, amount, feeRate } = input;
+  if (fromUser.id === recipientUser.id) throw new Error('SELF_TRANSFER');
+  const firstId = fromUser.id < recipientUser.id ? fromUser.id : recipientUser.id;
+  const secondId = fromUser.id < recipientUser.id ? recipientUser.id : fromUser.id;
+
+  return withUserLock(firstId, () =>
+    withUserLock(secondId, async () => {
+      const currentBal = state.claimableBalances[fromUser.id]?.[currency] || 0;
+      if (amount <= 0 || amount > currentBal + 1e-8) throw new Error('INSUFFICIENT_BALANCE');
+      const feeAmount = Number((amount * feeRate).toFixed(8));
+      const netAmount = Number((amount - feeAmount).toFixed(8));
+      if (netAmount <= 0) throw new Error('AMOUNT_TOO_SMALL');
+
+      state.claimableBalances[fromUser.id]![currency] = Number(
+        Math.max(0, currentBal - amount).toFixed(8)
+      );
+      if (!state.claimableBalances[recipientUser.id]) {
+        state.claimableBalances[recipientUser.id] = {};
+      }
+      const recBal = state.claimableBalances[recipientUser.id][currency] || 0;
+      state.claimableBalances[recipientUser.id][currency] = Number((recBal + netAmount).toFixed(8));
+
+      const now = new Date().toISOString();
+      const txReference = 'EE-INT-' + crypto.randomBytes(6).toString('hex').toUpperCase();
+      const transfer: CryptoTransferRecord = {
+        id: 'TXF-' + crypto.randomUUID().slice(0, 8).toUpperCase(),
+        userId: fromUser.id,
+        userName: fromUser.fullName,
+        direction: 'INTERNAL',
+        currency,
+        grossAmount: Number(amount.toFixed(8)),
+        feeRate,
+        feeAmount,
+        netAmount,
+        recipientUserId: recipientUser.id,
+        recipientUserName: recipientUser.fullName,
+        txReference,
+        status: 'COMPLETED',
+        createdAt: now,
+      };
+
+      if (!state.cryptoTransfers) state.cryptoTransfers = [];
+      state.cryptoTransfers.unshift(transfer);
+
+      if (feeAmount > 0) {
+        const feeWallet = resolveActiveFeeWallet(currency);
+        if (!state.feeRevenues) state.feeRevenues = [];
+        state.feeRevenues.unshift({
+          id: 'rev-' + crypto.randomUUID().slice(0, 8),
+          escrowId: transfer.id,
+          currency,
+          grossAmount: transfer.grossAmount,
+          feeRate,
+          feeAmount,
+          netAmount,
+          sellerId: fromUser.id,
+          sellerName: fromUser.fullName,
+          sourceType: 'INTERNAL_SEND',
+          feeWalletId: feeWallet?.id,
+          feeWalletLabel: feeWallet?.label,
+          feeWalletAddress: feeWallet?.address,
+          feeWalletNetwork: feeWallet?.network,
+          createdAt: now,
+        });
+      }
+
+      await persistState();
+      return { transfer };
+    })
+  );
+}
+
+export async function executeExternalCryptoTransfer(input: {
+  user: UserRecord;
+  destination: LinkedCryptoDestinationRecord;
+  amount: number;
+  feeRate: number;
+}): Promise<{ transfer: CryptoTransferRecord; withdrawal: WithdrawalRecord }> {
+  const { user, destination, amount, feeRate } = input;
+  return withUserLock(user.id, async () => {
+    const currency = destination.asset;
+    const currentBal = state.claimableBalances[user.id]?.[currency] || 0;
+    if (amount <= 0 || amount > currentBal + 1e-8) throw new Error('INSUFFICIENT_BALANCE');
+
+    const grossAmount = Number(amount.toFixed(8));
+    const feeAmount = Number((grossAmount * feeRate).toFixed(8));
+    const netAmount = Number((grossAmount - feeAmount).toFixed(8));
+    if (netAmount <= 0) throw new Error('AMOUNT_TOO_SMALL');
+
+    state.claimableBalances[user.id]![currency] = Number(
+      Math.max(0, currentBal - grossAmount).toFixed(8)
+    );
+
+    const now = new Date().toISOString();
+    destination.lastUsedAt = now;
+    const txReference = 'EE-EXT-' + crypto.randomBytes(6).toString('hex').toUpperCase();
+
+    const transfer: CryptoTransferRecord = {
+      id: 'TXF-' + crypto.randomUUID().slice(0, 8).toUpperCase(),
+      userId: user.id,
+      userName: user.fullName,
+      direction: 'SEND_EXTERNAL',
+      appId: destination.appId,
+      appName: destination.appName,
+      network: destination.network,
+      currency,
+      grossAmount,
+      feeRate,
+      feeAmount,
+      netAmount,
+      destinationAddress: destination.address,
+      maskedDestination: destination.maskedAddress,
+      memoTag: destination.memoTag,
+      txReference,
+      status: 'COMPLETED',
+      createdAt: now,
+    };
+
+    const withdrawal: WithdrawalRecord = {
+      id: 'WD-' + crypto.randomUUID().slice(0, 8).toUpperCase(),
+      userId: user.id,
+      currency,
+      amount: netAmount,
+      grossAmount,
+      feeRate,
+      feeAmount,
+      netAmount,
+      destination: `${destination.appName} (${destination.network}) · ${destination.maskedAddress}`,
+      linkedDestinationId: destination.id,
+      appName: destination.appName,
+      network: destination.network,
+      txReference,
+      createdAt: now,
+    };
+
+    if (!state.cryptoTransfers) state.cryptoTransfers = [];
+    state.cryptoTransfers.unshift(transfer);
+    state.withdrawals.unshift(withdrawal);
+
+    if (feeAmount > 0) {
+      const feeWallet = resolveActiveFeeWallet(currency, destination.network);
+      if (!state.feeRevenues) state.feeRevenues = [];
+      state.feeRevenues.unshift({
+        id: 'rev-' + crypto.randomUUID().slice(0, 8),
+        escrowId: transfer.id,
+        currency,
+        grossAmount,
+        feeRate,
+        feeAmount,
+        netAmount,
+        sellerId: user.id,
+        sellerName: user.fullName,
+        sourceType: 'EXTERNAL_SEND',
+        feeWalletId: feeWallet?.id,
+        feeWalletLabel: feeWallet?.label,
+        feeWalletAddress: feeWallet?.address,
+        feeWalletNetwork: feeWallet?.network,
+        createdAt: now,
+      });
+    }
+
+    await persistState();
+    return { transfer, withdrawal };
+  });
+}
+
+export function listDepositIntents(userId: string): DepositIntentRecord[] {
+  return [...(state.depositIntents?.[userId] || [])];
+}
+
+export function findDepositIntent(userId: string, intentId: string): DepositIntentRecord | undefined {
+  return (state.depositIntents?.[userId] || []).find((i) => i.id === intentId);
+}
+
+export async function createDepositIntent(
+  intent: DepositIntentRecord
+): Promise<DepositIntentRecord[]> {
+  return withUserLock(intent.userId, async () => {
+    if (!state.depositIntents) state.depositIntents = {};
+    if (!state.depositIntents[intent.userId]) state.depositIntents[intent.userId] = [];
+    state.depositIntents[intent.userId].unshift(intent);
+    if (state.depositIntents[intent.userId].length > 50) {
+      state.depositIntents[intent.userId] = state.depositIntents[intent.userId].slice(0, 50);
+    }
+    await persistState();
+    return [...state.depositIntents[intent.userId]];
+  });
+}
+
+export function isDepositTxHashUsedGlobally(txHash: string): boolean {
+  const norm = txHash.trim().toLowerCase();
+  if (!norm) return false;
+  for (const list of Object.values(state.depositIntents || {})) {
+    if (list.some((i) => i.txHash?.trim().toLowerCase() === norm)) return true;
+  }
+  return isOnchainTxHashUsedElsewhere(txHash, '__NONE__');
+}
+
+export async function completeDepositIntent(input: {
+  user: UserRecord;
+  intentId: string;
+  txHash: string;
+  creditedAmount: number;
+}): Promise<{ intent: DepositIntentRecord; transfer: CryptoTransferRecord }> {
+  const { user, intentId, txHash, creditedAmount } = input;
+  return withUserLock(user.id, async () => {
+    const intents = state.depositIntents?.[user.id] || [];
+    const intent = intents.find((i) => i.id === intentId);
+    if (!intent) throw new Error('INTENT_NOT_FOUND');
+    if (intent.status === 'CREDITED') throw new Error('ALREADY_CREDITED');
+    if (isDepositTxHashUsedGlobally(txHash)) throw new Error('DUPLICATE_TX_HASH');
+
+    const amount = Number(creditedAmount.toFixed(8));
+    if (amount <= 0) throw new Error('INVALID_AMOUNT');
+
+    const now = new Date().toISOString();
+    intent.status = 'CREDITED';
+    intent.txHash = txHash.trim();
+    intent.creditedAmount = amount;
+    intent.creditedAt = now;
+
+    if (!state.claimableBalances[user.id]) state.claimableBalances[user.id] = {};
+    const cur = state.claimableBalances[user.id][intent.currency] || 0;
+    state.claimableBalances[user.id][intent.currency] = Number((cur + amount).toFixed(8));
+
+    const transfer: CryptoTransferRecord = {
+      id: 'TXF-' + crypto.randomUUID().slice(0, 8).toUpperCase(),
+      userId: user.id,
+      userName: user.fullName,
+      direction: 'RECEIVE_EXTERNAL',
+      appId: intent.sourceAppId,
+      appName: intent.sourceAppName,
+      network: intent.network,
+      currency: intent.currency,
+      grossAmount: amount,
+      feeRate: 0,
+      feeAmount: 0,
+      netAmount: amount,
+      depositAddress: intent.depositAddress,
+      depositMemo: intent.depositMemo,
+      txReference: txHash.trim(),
+      status: 'COMPLETED',
+      createdAt: now,
+    };
+
+    if (!state.cryptoTransfers) state.cryptoTransfers = [];
+    state.cryptoTransfers.unshift(transfer);
+
+    await persistState();
+    return { intent: { ...intent }, transfer };
+  });
+}
+
+export function listCryptoTransfers(userId: string): CryptoTransferRecord[] {
+  return (state.cryptoTransfers || [])
+    .filter((t) => t.userId === userId || t.recipientUserId === userId)
+    .slice(0, 100);
+}
+
+export function listAllCryptoTransfersForAdmin(): CryptoTransferRecord[] {
+  return [...(state.cryptoTransfers || [])].slice(0, 200);
+}
+
+export function getIdempotencyRecord(key: string): IdempotencyRecord | undefined {
+  return state.idempotency[key];
+}
+
+export async function saveIdempotencyRecord(record: IdempotencyRecord): Promise<void> {
+  await ensureInit();
+  state.idempotency[record.key] = record;
+  await persistState();
+}
+
+export async function recordSmsBridgeEvent(event: SmsBridgeEventRecord): Promise<void> {
+  await ensureInit();
+  if (!state.smsBridgeEvents) state.smsBridgeEvents = [];
+  state.smsBridgeEvents.unshift(event);
+  if (state.smsBridgeEvents.length > 100) state.smsBridgeEvents = state.smsBridgeEvents.slice(0, 100);
+  await persistState();
+}
+
+export function listSmsBridgeEventsForUser(userId: string, includeAll = false): SmsBridgeEventRecord[] {
+  const events = state.smsBridgeEvents || [];
+  if (includeAll) return events.slice(0, 30);
+  return events.filter((ev) => {
+    const esc = state.escrows[ev.escrowId];
+    return Boolean(esc && (esc.buyerId === userId || esc.sellerId === userId));
+  }).slice(0, 30);
+}
+
+export function listSmsBridgeEventsForAdmin(): SmsBridgeEventRecord[] {
+  return [...(state.smsBridgeEvents || [])].slice(0, 60);
+}
+
+export function getAdminSettings(): PlatformAdminSettings {
+  state = normalizeDatabaseState(state);
+  return state.adminSettings!;
+}
+
+export function getActiveHoldingAccount(preferredRail?: PaymentRail): OperatorHoldingAccount | null {
+  const cfg = getAdminSettings();
+  if (preferredRail) {
+    const byRail = cfg.holdingAccounts.find((a) => a.rail === preferredRail && a.isActive);
+    if (byRail) return byRail;
+  }
+  if (cfg.activeHoldingAccountId) {
+    const explicit = cfg.holdingAccounts.find((a) => a.id === cfg.activeHoldingAccountId);
+    if (explicit) return explicit;
+  }
+  return cfg.holdingAccounts.find((a) => a.isActive) || cfg.holdingAccounts[0] || null;
+}
+
+export async function updateAdminSettings(
+  mutator: (current: PlatformAdminSettings) => void
+): Promise<PlatformAdminSettings> {
+  await ensureInit();
+  const settings = getAdminSettings();
+  mutator(settings);
+  settings.updatedAt = new Date().toISOString();
+  await persistState();
+  return settings;
+}
+
+export function listAllEscrows(): EscrowOrderRecord[] {
+  return Object.values(state.escrows).sort(
+    (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime()
+  );
+}
+
+export function recordUserActivity(
+  user: UserRecord,
+  action: string,
+  details: string,
+  ipAddress?: string
+): void {
+  const safeDetails = details.slice(0, 280);
+  const entry = {
+    id: 'act_' + crypto.randomUUID().slice(0, 10),
+    action: action.slice(0, 60),
+    details: safeDetails,
+    ipAddress: ipAddress ? ipAddress.slice(0, 64) : undefined,
+    createdAt: new Date().toISOString(),
+  };
+  if (!Array.isArray(user.activityLog)) {
+    user.activityLog = [];
+  }
+  user.activityLog.unshift(entry);
+  if (user.activityLog.length > 60) {
+    user.activityLog = user.activityLog.slice(0, 60);
+  }
+}
+
+const SEED_ACCOUNT_IDS = new Set([
+  'usr_client_selam',
+  'usr_merchant_addisfx',
+  'usr_arb_council',
+]);
+
+function hasSavedReceivingRails(rails?: UserRecord['receivingRails']): boolean {
+  if (!rails) return false;
+  const directValues = [
+    rails.telebirr,
+    rails.cbeBirr,
+    rails.cbeAccount,
+    rails.abyssinia,
+    rails.dashen,
+    rails.awash,
+    rails.coopBank,
+    rails.oromiaBank,
+    rails.tsehayBank,
+    rails.mpesa,
+  ];
+  if (directValues.some((v) => typeof v === 'string' && v.trim().length > 0)) {
+    return true;
+  }
+  if (rails.otherBanks && Object.values(rails.otherBanks).some((v) => typeof v === 'string' && v.trim().length > 0)) {
+    return true;
+  }
+  return false;
+}
+
+export function isAccountIncompleteAndEmpty(userId: string): boolean {
+  const u = state.users[userId];
+  if (!u) return false;
+  if (SEED_ACCOUNT_IDS.has(u.id)) return false;
+  if (u.role === 'ARBITRATOR') return false;
+  if (u.kycTier >= 2) return false;
+  if (u.isFrozen || u.isBanned) return false;
+  if (u.walletVerified) return false;
+  if (u.supportProfile?.idNumberRef && u.supportProfile.idNumberRef.trim().length > 0) return false;
+  if (hasSavedReceivingRails(u.receivingRails)) return false;
+
+  const balances = getClaimableBalances(u.id);
+  const hasAnyBalance = Object.values(balances).some((val) => Number(val || 0) > 0);
+  if (hasAnyBalance) return false;
+
+  const hasEscrows = Object.values(state.escrows).some(
+    (e) => e.buyerId === u.id || e.sellerId === u.id
+  );
+  if (hasEscrows) return false;
+  if (listMerchantP2POffers(u.id).length > 0) return false;
+  if (listWithdrawals(u.id).length > 0) return false;
+  if (listCryptoTransfers(u.id).length > 0) return false;
+  if (listDepositIntents(u.id).length > 0) return false;
+  if (listLinkedDestinations(u.id).length > 0) return false;
+
+  return true;
+}
+
+export async function releaseAbandonedDeviceSetup(
+  oldUserId: string,
+  reason: string,
+  ipAddress?: string
+): Promise<boolean> {
+  await ensureInit();
+  const target = state.users[oldUserId];
+  if (!target || !isAccountIncompleteAndEmpty(oldUserId)) {
+    return false;
+  }
+  const hadDevice = Boolean(target.registeredDeviceHash);
+  const hadDna = Boolean(target.deviceDnaHash);
+  delete target.registeredDeviceHash;
+  delete target.deviceDnaHash;
+  target.tokenVersion = (target.tokenVersion || 1) + 1;
+  target.abandonedResetCount = (target.abandonedResetCount || 0) + 1;
+  target.setupReleasedAt = new Date().toISOString();
+  recordUserActivity(
+    target,
+    'ABANDONED_SETUP_REPLACED',
+    `Released empty unfinished setup device link (${[
+      hadDevice ? 'deviceKey' : '',
+      hadDna ? 'deviceDna' : '',
+    ]
+      .filter(Boolean)
+      .join(', ') || 'none'}): ${reason}`.slice(0, 260),
+    ipAddress
+  );
+  await persistState();
+  return true;
+}
+
+function buildAdminUserEntry(u: UserRecord) {
+  const userEscrows = Object.values(state.escrows).filter(
+    (e) => e.buyerId === u.id || e.sellerId === u.id
+  );
+  const offers = listMerchantP2POffers(u.id);
+  const withdrawals = listWithdrawals(u.id);
+  const transfers = listCryptoTransfers(u.id);
+  const linked = listLinkedDestinations(u.id);
+  const securityAlerts = (state.securityEvents || []).filter(
+    (ev) =>
+      ev.userId === u.id ||
+      (Boolean(u.registeredDeviceHash) && ev.deviceFingerprintHash === u.registeredDeviceHash)
+  );
+  const balances = getClaimableBalances(u.id);
+
+  return {
+    id: u.id,
+    identifier: u.identifier,
+    canonicalIdentifier: u.canonicalIdentifier,
+    fullName: u.fullName,
+    role: u.role,
+    walletAddress: u.walletAddress,
+    walletVerified: Boolean(u.walletVerified),
+    receivingRails: u.receivingRails || {},
+    supportProfile: u.supportProfile || {},
+    kycTier: u.kycTier,
+    totpEnabled: u.totpEnabled,
+    hasRecoveryCode: Boolean(u.recoveryCodeHash && u.recoveryCodeSalt),
+    hasTelegramLinked: Boolean(u.telegramChatId),
+    telegramLinkedUsername: u.telegramUsername,
+    telegramLinkedAt: u.telegramLinkedAt,
+    passwordResetCount: u.passwordResetCount || 0,
+    ratingAvg: u.ratingAvg,
+    completedCount: u.completedCount,
+    isFrozen: Boolean(u.isFrozen),
+    frozenReason: u.frozenReason,
+    isBanned: Boolean(u.isBanned),
+    bannedReason: u.bannedReason,
+    bannedAt: u.bannedAt,
+    lastLoginAt: u.lastLoginAt,
+    lastSeenAt: u.lastSeenAt || u.lastLoginAt,
+    lastLoginIp: u.lastLoginIp,
+    loginCount: u.loginCount || 0,
+    deviceResetCount: u.deviceResetCount || 0,
+    abandonedResetCount: u.abandonedResetCount || 0,
+    setupReleasedAt: u.setupReleasedAt,
+    deviceLocked: Boolean(u.registeredDeviceHash),
+    deviceDnaLocked: Boolean(u.deviceDnaHash),
+    isIncompleteSetup: isAccountIncompleteAndEmpty(u.id),
+    identityLockCounts: {
+      phone: Boolean(u.identityHashes?.phoneHash),
+      idDocument: Boolean(u.identityHashes?.idDocumentHash),
+      paymentRails: u.identityHashes?.paymentRailHashes?.length || 0,
+    },
+    claimableBalances: balances,
+    activityLog: (u.activityLog || []).slice(0, 60),
+    createdAt: u.createdAt,
+    escrowCount: userEscrows.length,
+    disputedCount: userEscrows.filter((e) => e.status === 'DISPUTED').length,
+    offersCount: offers.length,
+    withdrawalsCount: withdrawals.length,
+    transfersCount: transfers.length,
+    linkedDestinationsCount: linked.length,
+    securityAlertsCount: securityAlerts.length,
+  };
+}
+
+export function listAllUsersForAdmin() {
+  return Object.values(state.users)
+    .map((u) => buildAdminUserEntry(u))
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+}
+
+export function listGlobalActivityForAdmin(limit = 150) {
+  const items: Array<{
+    id: string;
+    source: 'USER_ACTION' | 'SECURITY_EVENT';
+    userId?: string;
+    userName?: string;
+    identifier?: string;
+    action: string;
+    details: string;
+    severity?: 'LOW' | 'HIGH' | 'CRITICAL';
+    ipAddress?: string;
+    createdAt: string;
+  }> = [];
+
+  for (const u of Object.values(state.users)) {
+    const log = Array.isArray(u.activityLog) ? u.activityLog : [];
+    for (const act of log) {
+      items.push({
+        id: `${u.id}:${act.id}`,
+        source: 'USER_ACTION',
+        userId: u.id,
+        userName: u.fullName,
+        identifier: u.identifier,
+        action: act.action,
+        details: act.details,
+        ipAddress: act.ipAddress,
+        createdAt: act.createdAt,
+      });
+    }
+  }
+
+  for (const ev of (state.securityEvents || []).slice(0, 120)) {
+    const matchedUser = ev.userId ? state.users[ev.userId] : undefined;
+    items.push({
+      id: `sec:${ev.id}`,
+      source: 'SECURITY_EVENT',
+      userId: ev.userId,
+      userName: matchedUser?.fullName,
+      identifier: matchedUser?.identifier,
+      action: ev.type,
+      details: ev.details,
+      severity: ev.severity,
+      ipAddress: ev.ipAddress,
+      createdAt: ev.createdAt,
+    });
+  }
+
+  return items
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .slice(0, Math.max(10, Math.min(limit, 300)));
+}
+
+export function getUserFullDossierForAdmin(userId: string) {
+  const u = state.users[userId];
+  if (!u) return null;
+  const userEscrows = Object.values(state.escrows)
+    .filter((e) => e.buyerId === u.id || e.sellerId === u.id)
+    .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+  const securityEvents = (state.securityEvents || [])
+    .filter(
+      (ev) =>
+        ev.userId === u.id ||
+        (Boolean(u.registeredDeviceHash) && ev.deviceFingerprintHash === u.registeredDeviceHash)
+    )
+    .slice(0, 100);
+
+  return {
+    user: buildAdminUserEntry(u),
+    balances: getClaimableBalances(u.id),
+    escrows: userEscrows,
+    p2pOffers: listMerchantP2POffers(u.id),
+    withdrawals: listWithdrawals(u.id),
+    linkedDestinations: listLinkedDestinations(u.id),
+    cryptoTransfers: listCryptoTransfers(u.id),
+    depositIntents: listDepositIntents(u.id),
+    securityEvents,
+  };
+}
+
+export function resolveActiveFeeWallet(
+  currency: CurrencyCode,
+  network?: string
+) {
+  if (currency === 'ETB') return undefined;
+  const wallets = getAdminSettings().feeCollectionWallets || [];
+  if (network) {
+    const exact = wallets.find(
+      (w) => w.isActive && w.currency === currency && w.network === network
+    );
+    if (exact) return exact;
+  }
+  const byCurrency = wallets.find((w) => w.isActive && w.currency === currency);
+  if (byCurrency) return byCurrency;
+  return undefined;
+}
+
+export async function recordFeeRevenue(entry: FeeRevenueRecord): Promise<void> {
+  await ensureInit();
+  if (!state.feeRevenues) state.feeRevenues = [];
+  if (state.feeRevenues.some((r) => r.escrowId === entry.escrowId)) return;
+  const feeWallet = entry.feeWalletAddress
+    ? undefined
+    : resolveActiveFeeWallet(entry.currency, entry.feeWalletNetwork);
+  state.feeRevenues.unshift({
+    ...entry,
+    sourceType: entry.sourceType || 'ESCROW_P2P',
+    feeWalletId: entry.feeWalletId || feeWallet?.id,
+    feeWalletLabel: entry.feeWalletLabel || feeWallet?.label,
+    feeWalletAddress: entry.feeWalletAddress || feeWallet?.address,
+    feeWalletNetwork: entry.feeWalletNetwork || feeWallet?.network,
+  });
+  await persistState();
+}
+
+export function listFeeRevenues(): FeeRevenueRecord[] {
+  return [...(state.feeRevenues || [])];
+}
+
+const adminAuthStrikes = new Map<string, { count: number; lastAttempt: number }>();
+
+export function getAdminPasskeys(): OperatorPasskeyCredential[] {
+  return [...(getAdminSettings().passkeys || [])];
+}
+
+export async function upsertAdminPasskey(cred: OperatorPasskeyCredential): Promise<void> {
+  await updateAdminSettings((s) => {
+    if (!s.passkeys) s.passkeys = [];
+    const idx = s.passkeys.findIndex((p) => p.id === cred.id);
+    if (idx >= 0) s.passkeys[idx] = cred; else s.passkeys.unshift(cred);
+  });
+}
+
+export async function removeAdminPasskey(id: string): Promise<boolean> {
+  let removed = false;
+  await updateAdminSettings((s) => {
+    const before = (s.passkeys || []).length;
+    s.passkeys = (s.passkeys || []).filter((p) => p.id !== id);
+    removed = s.passkeys.length < before;
+  });
+  return removed;
+}
+
+export function isEntityBanned(check: { ip?: string; deviceHash?: string; userId?: string }): BannedEntityRecord | null {
+  const list = state.bannedEntities || [];
+  if (check.userId) {
+    const u = state.users[check.userId];
+    if (u?.isBanned) {
+      const existing = list.find((b) => b.type === 'USER' && b.value === check.userId);
+      if (existing) return existing;
+      return {
+        id: 'ban_user_' + u.id, type: 'USER', value: u.id, label: u.fullName,
+        reason: u.bannedReason || 'Account permanently banned by Intrusion Firewall.',
+        permanent: true, createdAt: u.bannedAt || new Date().toISOString(),
+      };
+    }
+  }
+  for (const b of list) {
+    if (b.type === 'IP' && check.ip && b.value === check.ip) return b;
+    if (b.type === 'DEVICE' && check.deviceHash && b.value === check.deviceHash) return b;
+    if (b.type === 'USER' && check.userId && b.value === check.userId) return b;
+  }
+  return null;
+}
+
+export async function banEntity(input: { type: 'IP' | 'DEVICE' | 'USER'; value: string; label?: string; reason: string }): Promise<BannedEntityRecord> {
+  await ensureInit();
+  if (!state.bannedEntities) state.bannedEntities = [];
+  const normalizedValue = input.value.trim();
+  const existing = state.bannedEntities.find((b) => b.type === input.type && b.value === normalizedValue);
+  if (existing) { existing.reason = input.reason; await persistState(); return existing; }
+  const now = new Date().toISOString();
+  const rec: BannedEntityRecord = {
+    id: 'ban_' + crypto.randomUUID().slice(0, 10), type: input.type, value: normalizedValue,
+    label: input.label, reason: input.reason, permanent: true, createdAt: now,
+  };
+  state.bannedEntities.unshift(rec);
+  if (input.type === 'USER' && state.users[normalizedValue]) {
+    state.users[normalizedValue].isBanned = true;
+    state.users[normalizedValue].bannedReason = input.reason;
+    state.users[normalizedValue].bannedAt = now;
+    state.users[normalizedValue].tokenVersion = (state.users[normalizedValue].tokenVersion || 1) + 1;
+    recordUserActivity(
+      state.users[normalizedValue],
+      'ADMIN_BANNED',
+      `Account banned by Admin: ${input.reason}`
+    );
+  }
+  await persistState();
+  return rec;
+}
+
+export async function unbanEntity(banId: string): Promise<boolean> {
+  await ensureInit();
+  if (!state.bannedEntities) return false;
+  const target = state.bannedEntities.find((b) => b.id === banId);
+  if (!target) return false;
+  state.bannedEntities = state.bannedEntities.filter((b) => b.id !== banId);
+  if (target.type === 'USER' && state.users[target.value]) {
+    state.users[target.value].isBanned = false;
+    state.users[target.value].bannedReason = undefined;
+    state.users[target.value].bannedAt = undefined;
+    recordUserActivity(state.users[target.value], 'ADMIN_UNBANNED', 'Account ban removed by Admin.');
+  }
+  if (target.type === 'IP') adminAuthStrikes.delete(`ip:${target.value}`);
+  if (target.type === 'DEVICE') adminAuthStrikes.delete(`dev:${target.value}`);
+  await persistState();
+  return true;
+}
+
+export function listBannedEntities(): BannedEntityRecord[] {
+  return [...(state.bannedEntities || [])];
+}
+
+export async function banUserAccount(userId: string, reason: string): Promise<UserRecord | null> {
+  await ensureInit();
+  const user = state.users[userId];
+  if (!user) return null;
+  const now = new Date().toISOString();
+  user.isBanned = true; user.bannedReason = reason; user.bannedAt = now;
+  user.tokenVersion = (user.tokenVersion || 1) + 1;
+  await banEntity({ type: 'USER', value: userId, label: `${user.fullName} (${user.identifier})`, reason });
+  return user;
+}
+
+export async function unbanUserAccount(userId: string): Promise<UserRecord | null> {
+  await ensureInit();
+  const user = state.users[userId];
+  if (!user) return null;
+  user.isBanned = false; user.bannedReason = undefined; user.bannedAt = undefined;
+  if (state.bannedEntities) {
+    state.bannedEntities = state.bannedEntities.filter((b) => !(b.type === 'USER' && b.value === userId));
+  }
+  await persistState();
+  return user;
+}
+
+export async function recordSecurityEvent(event: Omit<SecurityThreatEvent, 'id' | 'createdAt'>): Promise<SecurityThreatEvent> {
+  await ensureInit();
+  if (!state.securityEvents) state.securityEvents = [];
+  const full: SecurityThreatEvent = { ...event, id: 'sec_' + crypto.randomUUID().slice(0, 10), createdAt: new Date().toISOString() };
+  state.securityEvents.unshift(full);
+  if (state.securityEvents.length > 250) state.securityEvents = state.securityEvents.slice(0, 250);
+  await persistState();
+  return full;
+}
+
+export function listSecurityEvents(): SecurityThreatEvent[] {
+  return [...(state.securityEvents || [])];
+}
+
+export async function recordAdminAuthStrike(input: {
+  ip: string; deviceHash?: string; userId?: string; reason: string; path: string; immediateBan?: boolean;
+}): Promise<{ strikes: number; bannedNow: boolean }> {
+  await ensureInit();
+  const level = getAdminSettings().adminSecurityLevel || 'OPEN';
+  const now = Date.now();
+  const keys = [`ip:${input.ip}`];
+  if (input.deviceHash) keys.push(`dev:${input.deviceHash}`);
+  let maxCount = 0;
+  for (const k of keys) {
+    const prev = adminAuthStrikes.get(k);
+    const nextCount = prev && now - prev.lastAttempt < 30 * 60 * 1000 ? prev.count + 1 : 1;
+    adminAuthStrikes.set(k, { count: nextCount, lastAttempt: now });
+    if (nextCount > maxCount) maxCount = nextCount;
+  }
+
+  const strikeThreshold =
+    level === 'FORTRESS' ? 3 : level === 'BIOMETRIC' ? 6 : level === 'PASSCODE' ? 10 : Number.POSITIVE_INFINITY;
+  const shouldBan = level !== 'OPEN' && (Boolean(input.immediateBan) || maxCount >= strikeThreshold);
+
+  if (shouldBan) {
+    await banEntity({ type: 'IP', value: input.ip, reason: input.reason });
+    if (input.deviceHash) await banEntity({ type: 'DEVICE', value: input.deviceHash, reason: input.reason });
+    if (input.userId) await banUserAccount(input.userId, input.reason);
+    await recordSecurityEvent({
+      severity: 'CRITICAL', type: 'INTRUSION_PERMANENT_BAN', ipAddress: input.ip,
+      userId: input.userId, deviceFingerprintHash: input.deviceHash, path: input.path,
+      details: `${input.reason} (Strike #${maxCount}, level=${level})`, actionTaken: 'PERMANENT_BAN',
+    });
+  } else {
+    await recordSecurityEvent({
+      severity: 'HIGH', type: 'FAILED_ADMIN_AUTH', ipAddress: input.ip,
+      userId: input.userId, deviceFingerprintHash: input.deviceHash, path: input.path,
+      details: `${input.reason} (Attempt #${maxCount}, level=${level})`, actionTaken: 'BLOCKED',
+    });
+  }
+  return { strikes: maxCount, bannedNow: shouldBan };
+}
+
+export function clearAdminAuthStrikes(ip: string, deviceHash?: string): void {
+  adminAuthStrikes.delete(`ip:${ip}`);
+  if (deviceHash) adminAuthStrikes.delete(`dev:${deviceHash}`);
+}
+
+export async function issueAdminSession(session: AdminSessionRecord): Promise<void> {
+  await ensureInit();
+  if (!state.adminSessions) state.adminSessions = {};
+  const nowMs = Date.now();
+  for (const [k, s] of Object.entries(state.adminSessions)) {
+    if (s.revoked || new Date(s.expiresAt).getTime() <= nowMs) delete state.adminSessions[k];
+  }
+  state.adminSessions[session.jti] = session;
+  await persistState();
+}
+
+export function isAdminSessionActive(
+  jti?: string,
+  deviceHash?: string,
+  _ipAddress?: string
+): { valid: boolean; reason?: string; mismatchType?: 'DEVICE' | 'IP'; session?: AdminSessionRecord } {
+  if (!state.adminSessions) return { valid: false, reason: 'Session missing or revoked.' };
+  if (!jti) return { valid: false, reason: 'Session missing or revoked.' };
+  const session = state.adminSessions[jti];
+  if (!session || session.revoked) return { valid: false, reason: 'Admin session has been revoked.' };
+  if (new Date(session.expiresAt).getTime() <= Date.now()) return { valid: false, reason: 'Admin session expired.' };
+
+  const level = getAdminSettings().adminSecurityLevel || 'OPEN';
+  if (level === 'BIOMETRIC' || level === 'FORTRESS') {
+    if (!deviceHash) return { valid: false, mismatchType: 'DEVICE', reason: 'Hardware device fingerprint header missing on Admin session.' };
+    if (session.deviceFingerprintHash && session.deviceFingerprintHash !== deviceHash) {
+      return { valid: false, mismatchType: 'DEVICE', reason: 'Device fingerprint mismatch (suspected token theft).' };
+    }
+  }
+  return { valid: true, session };
+}
+
+export function listActiveAdminSessions(): AdminSessionRecord[] {
+  const nowMs = Date.now();
+  return Object.values(state.adminSessions || {})
+    .filter((s) => !s.revoked && new Date(s.expiresAt).getTime() > nowMs)
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+}
+
+export async function revokeOtherAdminSessions(currentJti: string): Promise<number> {
+  await ensureInit();
+  let count = 0;
+  if (state.adminSessions) {
+    for (const s of Object.values(state.adminSessions)) {
+      if (!s.revoked && s.jti !== currentJti) { s.revoked = true; count += 1; }
+    }
+    if (count > 0) await persistState();
+  }
+  return count;
+}
+
+export async function revokeAdminSession(jti: string): Promise<void> {
+  await ensureInit();
+  if (state.adminSessions?.[jti]) { state.adminSessions[jti].revoked = true; await persistState(); }
+}
+
+export async function revokeAllAdminSessions(): Promise<void> {
+  await ensureInit();
+  if (state.adminSessions) {
+    for (const s of Object.values(state.adminSessions)) s.revoked = true;
+    await persistState();
+  }
+}
+
+export function getAdminDatabaseDiagnostics(): SqliteDiagnostics | {
+  engine: 'Neon Serverless Postgres';
+  sqliteActive: boolean;
+  dbFilePath: string;
+  dbFileSizeBytes: number;
+  lastSyncedAt: string | null;
+  counts: SqliteDiagnostics['counts'];
+} {
+  if (sqlClient && neonReady) {
+    const usersList = Object.values(state.users || {});
+    const escrowsList = Object.values(state.escrows || {});
+    return {
+      engine: 'Neon Serverless Postgres',
+      sqliteActive: false,
+      dbFilePath: 'Neon Postgres (ethio_escrow_state)',
+      dbFileSizeBytes: Buffer.byteLength(JSON.stringify(state), 'utf8'),
+      lastSyncedAt: state.adminSettings?.updatedAt || new Date().toISOString(),
+      counts: {
+        users: usersList.length,
+        supportProfiles: usersList.filter(
+          (u) => Boolean(u.supportProfile?.phoneNumber) || Boolean(u.supportProfile?.telegramHandle) ||
+            Boolean(u.supportProfile?.cityRegion) || Boolean(u.supportProfile?.idNumberRef)
+        ).length,
+        escrows: escrowsList.length,
+        incidents: escrowsList.filter((e) => Boolean(e.dispute) || e.status === 'DISPUTED').length,
+        activeOffers: (state.p2pOffers || []).filter((o) => o.isActive).length,
+        withdrawals: (state.withdrawals || []).length,
+        cryptoTransfers: (state.cryptoTransfers || []).length,
+        feeRevenues: (state.feeRevenues || []).length,
+        securityEvents: (state.securityEvents || []).length,
+        bannedEntities: (state.bannedEntities || []).length,
+      },
+    };
+  }
+  return getSqliteDiagnostics(dataDir, state);
+}
+
+export function exportAdminDatabase(
+  dataset: ExportDataset,
+  format: 'json' | 'csv'
+): { contentType: string; filename: string; body: string } {
+  return buildAdminDatabaseExport(state, dataset, format);
+}
+
+// Warm up optional remote Postgres on module load (non-blocking)
+ensureInit().catch(() => {});
