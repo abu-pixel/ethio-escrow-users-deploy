@@ -313,16 +313,36 @@ export function areLikelySamePerson(
 ): boolean {
   if (!a || !b) return false;
   if (a.id === b.id) return true;
-  if (a.registeredDeviceHash && b.registeredDeviceHash && a.registeredDeviceHash === b.registeredDeviceHash) {
+  if (
+    a.registeredDeviceHash &&
+    b.registeredDeviceHash &&
+    !a.registeredDeviceHash.startsWith('bypass_') &&
+    a.registeredDeviceHash === b.registeredDeviceHash
+  ) {
     return true;
   }
-  if (a.deviceDnaHash && b.deviceDnaHash && a.deviceDnaHash === b.deviceDnaHash) {
+  if (
+    a.deviceDnaHash &&
+    b.deviceDnaHash &&
+    !a.deviceDnaHash.startsWith('bypass_') &&
+    a.deviceDnaHash === b.deviceDnaHash
+  ) {
     return true;
   }
-  if (actorDeviceHash && ((a.registeredDeviceHash === actorDeviceHash && b.registeredDeviceHash === actorDeviceHash))) {
+  if (
+    actorDeviceHash &&
+    !actorDeviceHash.startsWith('bypass_') &&
+    a.registeredDeviceHash === actorDeviceHash &&
+    b.registeredDeviceHash === actorDeviceHash
+  ) {
     return true;
   }
-  if (actorDeviceDnaHash && ((a.deviceDnaHash === actorDeviceDnaHash && b.deviceDnaHash === actorDeviceDnaHash))) {
+  if (
+    actorDeviceDnaHash &&
+    !actorDeviceDnaHash.startsWith('bypass_') &&
+    a.deviceDnaHash === actorDeviceDnaHash &&
+    b.deviceDnaHash === actorDeviceDnaHash
+  ) {
     return true;
   }
   if (

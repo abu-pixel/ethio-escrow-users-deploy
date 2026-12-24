@@ -630,7 +630,11 @@ async function loadStateFromNeon(): Promise<DatabaseState | null> {
       if (!Number.isNaN(ts)) lastRemoteUpdatedAtMs = ts;
     }
     return state;
-  } catch {
+  } catch (err) {
+    console.error(
+      '[store] Failed to load state from remote Postgres:',
+      err instanceof Error ? err.message : String(err)
+    );
     return null;
   }
 }
@@ -739,7 +743,11 @@ async function persistState(): Promise<void> {
         const ts = new Date(writtenRows[0].updated_at).getTime();
         if (!Number.isNaN(ts)) lastRemoteUpdatedAtMs = ts;
       }
-    } catch {
+    } catch (err) {
+      console.error(
+        '[store] Failed to persist state to remote Postgres (kept local copy only):',
+        err instanceof Error ? err.message : String(err)
+      );
       // keep local state
     }
   });
@@ -1531,6 +1539,95 @@ export function recordUserActivity(
   }
 }
 
+const SEED_ACCOUNT_IDS = new Set([
+  'usr_client_selam',
+  'usr_merchant_addisfx',
+  'usr_arb_council',
+]);
+
+function hasSavedReceivingRails(rails?: UserRecord['receivingRails']): boolean {
+  if (!rails) return false;
+  const directValues = [
+    rails.telebirr,
+    rails.cbeBirr,
+    rails.cbeAccount,
+    rails.abyssinia,
+    rails.dashen,
+    rails.awash,
+    rails.coopBank,
+    rails.oromiaBank,
+    rails.tsehayBank,
+    rails.mpesa,
+  ];
+  if (directValues.some((v) => typeof v === 'string' && v.trim().length > 0)) {
+    return true;
+  }
+  if (rails.otherBanks && Object.values(rails.otherBanks).some((v) => typeof v === 'string' && v.trim().length > 0)) {
+    return true;
+  }
+  return false;
+}
+
+export function isAccountIncompleteAndEmpty(userId: string): boolean {
+  const u = state.users[userId];
+  if (!u) return false;
+  if (SEED_ACCOUNT_IDS.has(u.id)) return false;
+  if (u.role === 'ARBITRATOR') return false;
+  if (u.kycTier >= 2) return false;
+  if (u.isFrozen || u.isBanned) return false;
+  if (u.walletVerified) return false;
+  if (u.supportProfile?.idNumberRef && u.supportProfile.idNumberRef.trim().length > 0) return false;
+  if (hasSavedReceivingRails(u.receivingRails)) return false;
+
+  const balances = getClaimableBalances(u.id);
+  const hasAnyBalance = Object.values(balances).some((val) => Number(val || 0) > 0);
+  if (hasAnyBalance) return false;
+
+  const hasEscrows = Object.values(state.escrows).some(
+    (e) => e.buyerId === u.id || e.sellerId === u.id
+  );
+  if (hasEscrows) return false;
+  if (listMerchantP2POffers(u.id).length > 0) return false;
+  if (listWithdrawals(u.id).length > 0) return false;
+  if (listCryptoTransfers(u.id).length > 0) return false;
+  if (listDepositIntents(u.id).length > 0) return false;
+  if (listLinkedDestinations(u.id).length > 0) return false;
+
+  return true;
+}
+
+export async function releaseAbandonedDeviceSetup(
+  oldUserId: string,
+  reason: string,
+  ipAddress?: string
+): Promise<boolean> {
+  await ensureInit();
+  const target = state.users[oldUserId];
+  if (!target || !isAccountIncompleteAndEmpty(oldUserId)) {
+    return false;
+  }
+  const hadDevice = Boolean(target.registeredDeviceHash);
+  const hadDna = Boolean(target.deviceDnaHash);
+  delete target.registeredDeviceHash;
+  delete target.deviceDnaHash;
+  target.tokenVersion = (target.tokenVersion || 1) + 1;
+  target.abandonedResetCount = (target.abandonedResetCount || 0) + 1;
+  target.setupReleasedAt = new Date().toISOString();
+  recordUserActivity(
+    target,
+    'ABANDONED_SETUP_REPLACED',
+    `Released empty unfinished setup device link (${[
+      hadDevice ? 'deviceKey' : '',
+      hadDna ? 'deviceDna' : '',
+    ]
+      .filter(Boolean)
+      .join(', ') || 'none'}): ${reason}`.slice(0, 260),
+    ipAddress
+  );
+  await persistState();
+  return true;
+}
+
 function buildAdminUserEntry(u: UserRecord) {
   const userEscrows = Object.values(state.escrows).filter(
     (e) => e.buyerId === u.id || e.sellerId === u.id
@@ -1558,6 +1655,11 @@ function buildAdminUserEntry(u: UserRecord) {
     supportProfile: u.supportProfile || {},
     kycTier: u.kycTier,
     totpEnabled: u.totpEnabled,
+    hasRecoveryCode: Boolean(u.recoveryCodeHash && u.recoveryCodeSalt),
+    hasTelegramLinked: Boolean(u.telegramChatId),
+    telegramLinkedUsername: u.telegramUsername,
+    telegramLinkedAt: u.telegramLinkedAt,
+    passwordResetCount: u.passwordResetCount || 0,
     ratingAvg: u.ratingAvg,
     completedCount: u.completedCount,
     isFrozen: Boolean(u.isFrozen),
@@ -1566,11 +1668,15 @@ function buildAdminUserEntry(u: UserRecord) {
     bannedReason: u.bannedReason,
     bannedAt: u.bannedAt,
     lastLoginAt: u.lastLoginAt,
+    lastSeenAt: u.lastSeenAt || u.lastLoginAt,
     lastLoginIp: u.lastLoginIp,
     loginCount: u.loginCount || 0,
     deviceResetCount: u.deviceResetCount || 0,
+    abandonedResetCount: u.abandonedResetCount || 0,
+    setupReleasedAt: u.setupReleasedAt,
     deviceLocked: Boolean(u.registeredDeviceHash),
     deviceDnaLocked: Boolean(u.deviceDnaHash),
+    isIncompleteSetup: isAccountIncompleteAndEmpty(u.id),
     identityLockCounts: {
       phone: Boolean(u.identityHashes?.phoneHash),
       idDocument: Boolean(u.identityHashes?.idDocumentHash),
@@ -1593,6 +1699,58 @@ export function listAllUsersForAdmin() {
   return Object.values(state.users)
     .map((u) => buildAdminUserEntry(u))
     .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+}
+
+export function listGlobalActivityForAdmin(limit = 150) {
+  const items: Array<{
+    id: string;
+    source: 'USER_ACTION' | 'SECURITY_EVENT';
+    userId?: string;
+    userName?: string;
+    identifier?: string;
+    action: string;
+    details: string;
+    severity?: 'LOW' | 'HIGH' | 'CRITICAL';
+    ipAddress?: string;
+    createdAt: string;
+  }> = [];
+
+  for (const u of Object.values(state.users)) {
+    const log = Array.isArray(u.activityLog) ? u.activityLog : [];
+    for (const act of log) {
+      items.push({
+        id: `${u.id}:${act.id}`,
+        source: 'USER_ACTION',
+        userId: u.id,
+        userName: u.fullName,
+        identifier: u.identifier,
+        action: act.action,
+        details: act.details,
+        ipAddress: act.ipAddress,
+        createdAt: act.createdAt,
+      });
+    }
+  }
+
+  for (const ev of (state.securityEvents || []).slice(0, 120)) {
+    const matchedUser = ev.userId ? state.users[ev.userId] : undefined;
+    items.push({
+      id: `sec:${ev.id}`,
+      source: 'SECURITY_EVENT',
+      userId: ev.userId,
+      userName: matchedUser?.fullName,
+      identifier: matchedUser?.identifier,
+      action: ev.type,
+      details: ev.details,
+      severity: ev.severity,
+      ipAddress: ev.ipAddress,
+      createdAt: ev.createdAt,
+    });
+  }
+
+  return items
+    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime())
+    .slice(0, Math.max(10, Math.min(limit, 300)));
 }
 
 export function getUserFullDossierForAdmin(userId: string) {

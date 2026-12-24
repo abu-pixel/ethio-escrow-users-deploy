@@ -146,6 +146,12 @@ export interface UserProfile {
   supportProfile?: UserSupportProfile;
   kycTier: 0 | 1 | 2;
   totpEnabled: boolean;
+  hasRecoveryCode?: boolean;
+  hasTelegramLinked?: boolean;
+  telegramLinkedUsername?: string;
+  telegramLinkedAt?: string;
+  passwordResetCount?: number;
+  lastSeenAt?: string;
   ratingAvg: number;
   completedCount: number;
   isFrozen?: boolean;
@@ -349,8 +355,11 @@ export interface AdminUserDirectoryEntry extends UserProfile {
   lastLoginIp?: string;
   loginCount?: number;
   deviceResetCount?: number;
+  abandonedResetCount?: number;
+  setupReleasedAt?: string;
   deviceLocked?: boolean;
   deviceDnaLocked?: boolean;
+  isIncompleteSetup?: boolean;
   identityLockCounts?: {
     phone: boolean;
     idDocument: boolean;
@@ -358,6 +367,19 @@ export interface AdminUserDirectoryEntry extends UserProfile {
   };
   claimableBalances?: Partial<Record<CurrencyCode, number>>;
   activityLog?: UserActivityItem[];
+}
+
+export interface AdminLiveActivityItem {
+  id: string;
+  source: 'USER_ACTION' | 'SECURITY_EVENT';
+  userId?: string;
+  userName?: string;
+  identifier?: string;
+  action: string;
+  details: string;
+  severity?: 'LOW' | 'HIGH' | 'CRITICAL';
+  ipAddress?: string;
+  createdAt: string;
 }
 
 export interface AdminUserDossier {

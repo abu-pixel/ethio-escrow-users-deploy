@@ -14,6 +14,7 @@ import {
   authRateLimiter,
   computeCanonicalTermsHash,
   financialRateLimiter,
+  generateUserRecoveryCode,
   generateWalletAddress,
   getDeviceDnaHashFromRequest,
   getDeviceFingerprintHash,
@@ -23,6 +24,9 @@ import {
   isEnvAdminEmailConfigured,
   isEnvAdminPasscodeConfigured,
   isEnvOwnerSealConfigured,
+  maskIdentifierHint,
+  maskNameHint,
+  normalizeRecoveryCode,
   requireActivePlatformAndUser,
   requireAdmin,
   requireAdminDeviceBinding,
@@ -32,6 +36,7 @@ import {
   signAuthToken,
   strictAdminAuthRateLimiter,
   verifyAdminAuthToken,
+  verifyAuthToken,
   verifyEnvAdminEmail,
   verifyEnvAdminPasscode,
   verifyEnvOwnerSeal,
@@ -50,6 +55,14 @@ import {
   verifyOnchainEscrowTx,
   verifyOnchainWalletBalance,
 } from './payments.ts';
+import {
+  generateTelegramLinkToken,
+  generateTelegramOtp,
+  getTelegramBotConfig,
+  isTelegramConfigured,
+  sendTelegramMessage,
+  verifyTelegramWebhookSecret,
+} from './telegram.ts';
 import {
   addLinkedDestination,
   adjustP2POfferLiquidity,
@@ -84,6 +97,7 @@ import {
   getClaimableBalances,
   getPublicStats,
   getUserFullDossierForAdmin,
+  isAccountIncompleteAndEmpty,
   isDepositTxHashUsedGlobally,
   isEntityBanned,
   isOnchainTxHashUsedElsewhere,
@@ -103,6 +117,7 @@ import {
   listDisputedEscrows,
   listEscrowsForUser,
   listFeeRevenues,
+  listGlobalActivityForAdmin,
   listLinkedDestinations,
   listMerchantP2POffers,
   listP2POffers,
@@ -115,12 +130,14 @@ import {
   recordSecurityEvent,
   recordSmsBridgeEvent,
   recordUserActivity,
+  releaseAbandonedDeviceSetup,
   removeAdminPasskey,
   removeLinkedDestination,
   revokeAdminSession,
   revokeAllAdminSessions,
   revokeOtherAdminSessions,
   saveEscrow,
+  syncStateFromRemoteIfStale,
   syncStoreFromDisk,
   toggleP2POfferByAdmin,
   unbanEntity,
@@ -231,6 +248,12 @@ function sanitizeUser(u: UserRecord, includeSupportProfile = false) {
     receivingRails: u.receivingRails || {},
     kycTier: u.kycTier,
     totpEnabled: u.totpEnabled,
+    hasRecoveryCode: Boolean(u.recoveryCodeHash && u.recoveryCodeSalt),
+    hasTelegramLinked: Boolean(u.telegramChatId),
+    telegramLinkedUsername: u.telegramUsername,
+    telegramLinkedAt: u.telegramLinkedAt,
+    passwordResetCount: u.passwordResetCount || 0,
+    lastSeenAt: u.lastSeenAt || u.lastLoginAt,
     ratingAvg: u.ratingAvg,
     completedCount: u.completedCount,
     isFrozen: Boolean(u.isFrozen),
@@ -280,8 +303,12 @@ apiRouter.get('/p2p/my-offers', requireAuth, (req: AuthedRequest, res) => {
   res.json({ offers: listMerchantP2POffers(req.user!.userId) });
 });
 
-apiRouter.get('/counterparties', (req: AuthedRequest, res) => {
-  res.json({ counterparties: listCounterparties() });
+apiRouter.get('/counterparties', (_req: AuthedRequest, res) => {
+  const masked = listCounterparties().map((c) => ({
+    ...c,
+    identifier: maskIdentifierHint(c.identifier),
+  }));
+  res.json({ counterparties: masked });
 });
 
 const RegisterSchema = z.object({
@@ -291,6 +318,7 @@ const RegisterSchema = z.object({
   role: z.enum(['TRADER', 'MERCHANT']).default('TRADER'),
   kycTier: z.union([z.literal(0), z.literal(1)]).default(1),
   supportProfile: SupportProfileSchema.optional(),
+  replaceAbandonedSetup: z.boolean().optional(),
 });
 
 const INSTALLED_APP_RUNTIMES = new Set(['installed-pwa', 'native-mobile', 'desktop-app']);
@@ -298,6 +326,19 @@ const INSTALLED_APP_RUNTIMES = new Set(['installed-pwa', 'native-mobile', 'deskt
 function isInstalledAppRequest(req: Request): boolean {
   const runtimeHeader = (req.header('x-app-runtime') || '').trim().toLowerCase();
   return INSTALLED_APP_RUNTIMES.has(runtimeHeader);
+}
+
+function verifyUserPin(user: UserRecord, rawPin?: string): boolean {
+  if (!user.totpPinHash || !rawPin) return false;
+  const pin = rawPin.trim();
+  if (!/^\d{6}$/.test(pin)) return false;
+  if (user.totpPinHash.includes(':')) {
+    const [salt, storedHash] = user.totpPinHash.split(':');
+    return Boolean(salt && storedHash && verifyPassword(pin, salt, storedHash));
+  }
+  const candidate = crypto.createHash('sha256').update(pin).digest();
+  const stored = Buffer.from(user.totpPinHash, 'hex');
+  return stored.length === candidate.length && crypto.timingSafeEqual(candidate, stored);
 }
 
 apiRouter.post('/auth/register', authRateLimiter, async (req, res) => {
@@ -311,15 +352,16 @@ apiRouter.post('/auth/register', authRateLimiter, async (req, res) => {
 
   const parsed = RegisterSchema.safeParse(req.body);
   if (!parsed.success) {
-    return res.status(400).json({ error: 'Invalid registration details (Arbitrator role and Tier 2 KYC require Operator approval).' });
+    return res.status(400).json({ error: 'Please check your name, email/phone, and password (at least 8 characters).' });
   }
 
-  const { identifier, fullName, password, role, kycTier, supportProfile } = parsed.data;
+  const { identifier, fullName, password, role, kycTier, supportProfile, replaceAbandonedSetup } = parsed.data;
   const deviceHash = getDeviceFingerprintHash(req);
   const deviceDnaHash = getDeviceDnaHashFromRequest(req);
-  const allUsers = listAllUsers();
+  const ip = getRequestIp(req);
+  let allUsers = listAllUsers();
 
-  const onePersonConflict = checkOnePersonConflict({
+  let onePersonConflict = checkOnePersonConflict({
     users: allUsers,
     identifier,
     deviceHash,
@@ -328,11 +370,70 @@ apiRouter.post('/auth/register', authRateLimiter, async (req, res) => {
     supportProfile,
   });
 
+  // Soft, safe recovery ONLY for completely empty unfinished setups on this exact device.
+  // Never weakens protection for funded, verified, bank-bound, seed, frozen, or banned accounts!
+  if (
+    onePersonConflict &&
+    (onePersonConflict.reasonCode === 'DUPLICATE_DEVICE_KEY' ||
+      onePersonConflict.reasonCode === 'DUPLICATE_DEVICE_DNA') &&
+    onePersonConflict.matchedUserId &&
+    isAccountIncompleteAndEmpty(onePersonConflict.matchedUserId)
+  ) {
+    const matchedUser = findUserById(onePersonConflict.matchedUserId);
+    const sameDeviceConfirmed = Boolean(
+      matchedUser &&
+        ((deviceHash && matchedUser.registeredDeviceHash === deviceHash) ||
+          (deviceDnaHash && matchedUser.deviceDnaHash === deviceDnaHash))
+    );
+    if (matchedUser && sameDeviceConfirmed) {
+      if (replaceAbandonedSetup === true) {
+        const released = await releaseAbandonedDeviceSetup(
+          matchedUser.id,
+          `User restarted empty unfinished sign-up as ${identifier.trim()}`,
+          ip
+        );
+        if (released) {
+          await recordSecurityEvent({
+            severity: 'LOW',
+            type: 'ABANDONED_SETUP_REPLACED',
+            ipAddress: ip,
+            userId: matchedUser.id,
+            deviceFingerprintHash: deviceHash,
+            path: req.originalUrl,
+            details: `Released empty unfinished setup (${matchedUser.id}) so the same device could restart sign-up cleanly.`,
+            actionTaken: 'LOGGED',
+          });
+          allUsers = listAllUsers();
+          onePersonConflict = checkOnePersonConflict({
+            users: allUsers,
+            identifier,
+            deviceHash,
+            deviceDnaHash,
+            phoneNumber: supportProfile?.phoneNumber,
+            supportProfile,
+          });
+        }
+      } else {
+        return res.status(409).json({
+          error:
+            'We found an unfinished empty sign-up on this phone (no money, no bank, no trades). You can recover it right now or start fresh in one tap.',
+          reasonCode: onePersonConflict.reasonCode,
+          onePersonLock: true,
+          recoverableEmptyAccount: true,
+          matchedAccountStage: 'INCOMPLETE',
+          maskedIdentifier: maskIdentifierHint(matchedUser.identifier),
+          fullNameHint: maskNameHint(matchedUser.fullName),
+        });
+      }
+    }
+  }
+
   if (onePersonConflict) {
+    const matched = onePersonConflict.matchedUserId ? findUserById(onePersonConflict.matchedUserId) : undefined;
     await recordSecurityEvent({
       severity: 'HIGH',
       type: `ACCOUNT_FARMING_BLOCKED_${onePersonConflict.reasonCode}`,
-      ipAddress: getRequestIp(req),
+      ipAddress: ip,
       deviceFingerprintHash: deviceHash,
       path: req.originalUrl,
       details: `Blocked duplicate registration (${onePersonConflict.reasonCode}) for ${identifier.trim()}.`,
@@ -342,11 +443,15 @@ apiRouter.post('/auth/register', authRateLimiter, async (req, res) => {
       error: onePersonConflict.message,
       reasonCode: onePersonConflict.reasonCode,
       onePersonLock: true,
+      maskedIdentifier: matched ? maskIdentifierHint(matched.identifier) : undefined,
+      canRecoverAccount: Boolean(matched),
     });
   }
 
   const now = new Date().toISOString();
   const { hash, salt } = hashPassword(password);
+  const recoveryCode = generateUserRecoveryCode();
+  const recoveryHashed = hashPassword(recoveryCode);
   const phoneHash = computePhoneBlindHash(supportProfile?.phoneNumber || identifier);
   const idDocumentHash = computeIdDocumentBlindHash(supportProfile);
   const newUser: UserRecord = {
@@ -378,11 +483,17 @@ apiRouter.post('/auth/register', authRateLimiter, async (req, res) => {
     totpEnabled: false,
     passwordHash: hash,
     passwordSalt: salt,
+    recoveryCodeHash: recoveryHashed.hash,
+    recoveryCodeSalt: recoveryHashed.salt,
+    recoveryCodeUpdatedAt: now,
+    passwordResetCount: 0,
+    abandonedResetCount: 0,
     tokenVersion: 1,
     ratingAvg: 5.0,
     completedCount: 0,
     lastLoginAt: now,
-    lastLoginIp: getRequestIp(req),
+    lastSeenAt: now,
+    lastLoginIp: ip,
     loginCount: 1,
     deviceResetCount: 0,
     createdAt: now,
@@ -391,12 +502,12 @@ apiRouter.post('/auth/register', authRateLimiter, async (req, res) => {
   recordUserActivity(
     newUser,
     'REGISTER',
-    `Created account as ${role} (${identifier.trim()})`,
-    getRequestIp(req)
+    `Created account as ${role} (${identifier.trim()})${replaceAbandonedSetup ? ' after releasing empty unfinished setup' : ''}`,
+    ip
   );
   await createUser(newUser);
   const token = signAuthToken(newUser);
-  return res.status(201).json({ token, user: sanitizeUser(newUser, true) });
+  return res.status(201).json({ token, user: sanitizeUser(newUser, true), recoveryCode });
 });
 
 const LoginSchema = z.object({
@@ -404,7 +515,7 @@ const LoginSchema = z.object({
   password: z.string().min(1).max(128),
 });
 
-apiRouter.post('/auth/login', authRateLimiter, (req, res) => {
+apiRouter.post('/auth/login', authRateLimiter, async (req, res) => {
   if (!isInstalledAppRequest(req)) {
     return res.status(403).json({
       error:
@@ -420,7 +531,9 @@ apiRouter.post('/auth/login', authRateLimiter, (req, res) => {
 
   const user = findUserByIdentifier(parsed.data.identifier);
   if (!user || !user.passwordHash || !verifyPassword(parsed.data.password, user.passwordSalt, user.passwordHash)) {
-    return res.status(401).json({ error: 'Invalid identifier or password.' });
+    return res.status(401).json({
+      error: 'That email/phone or password did not match. Tap "Forgot email or password?" below to recover right away.',
+    });
   }
 
   const ban = isEntityBanned({
@@ -436,7 +549,6 @@ apiRouter.post('/auth/login', authRateLimiter, (req, res) => {
   }
 
   const token = signAuthToken(user);
-  // Lazily bind canonical identity & device lock on returning accounts (only if unclaimed)
   const loginDeviceHash = getDeviceFingerprintHash(req);
   const loginDeviceDna = getDeviceDnaHashFromRequest(req);
   const loginIp = getRequestIp(req);
@@ -450,12 +562,709 @@ apiRouter.post('/auth/login', authRateLimiter, (req, res) => {
   if (loginDeviceDna && !user.deviceDnaHash && !otherUsers.some((u) => u.deviceDnaHash === loginDeviceDna)) {
     user.deviceDnaHash = loginDeviceDna;
   }
-  user.lastLoginAt = new Date().toISOString();
+  const now = new Date().toISOString();
+  user.lastLoginAt = now;
+  user.lastSeenAt = now;
   user.lastLoginIp = loginIp;
   user.loginCount = (user.loginCount || 0) + 1;
   recordUserActivity(user, 'LOGIN', 'Signed in to the app', loginIp);
-  void updateUser(user).catch(() => undefined);
+  await updateUser(user);
   return res.json({ token, user: sanitizeUser(user, true) });
+});
+
+apiRouter.post('/auth/logout', async (req, res) => {
+  const authHeader = req.headers.authorization;
+  if (authHeader?.startsWith('Bearer ')) {
+    const rawTok = authHeader.slice(7).trim();
+    const payload = verifyAuthToken(rawTok);
+    if (payload?.userId) {
+      const user = findUserById(payload.userId);
+      if (user && (user.tokenVersion || 1) === (payload.tokenVersion || 1)) {
+        user.tokenVersion = (user.tokenVersion || 1) + 1;
+        user.lastSeenAt = new Date().toISOString();
+        recordUserActivity(user, 'LOGOUT', 'Signed out cleanly (session revoked)', getRequestIp(req));
+        await updateUser(user);
+      }
+    }
+  }
+  return res.json({ loggedOut: true });
+});
+
+const LookupAccountSchema = z.object({
+  identifier: z.string().max(120).optional(),
+});
+
+/**
+ * Self-service masked account lookup ("Forgot Email / Phone / Unfinished Setup").
+ * Never leaks raw emails, phone numbers, balances, or password hashes.
+ */
+apiRouter.post('/auth/lookup-account', authRateLimiter, async (req, res) => {
+  if (!isInstalledAppRequest(req)) {
+    return res.status(403).json({
+      error: 'Open the installed Ethio-Escrow app to look up your account.',
+      appInstallRequired: true,
+    });
+  }
+  const parsed = LookupAccountSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Please check what you typed and try again.' });
+  }
+
+  const deviceHash = getDeviceFingerprintHash(req);
+  const deviceDnaHash = getDeviceDnaHashFromRequest(req);
+  const queryId = parsed.data.identifier?.trim();
+  const allUsers = listAllUsers();
+
+  let matched: UserRecord | undefined;
+  let matchedByDevice = false;
+
+  if (queryId && queryId.length >= 4) {
+    matched = findUserByIdentifier(queryId);
+    if (!matched) {
+      const incomingPhoneHash = computePhoneBlindHash(queryId);
+      if (incomingPhoneHash) {
+        matched = allUsers.find((u) => u.identityHashes?.phoneHash === incomingPhoneHash);
+      }
+    }
+  }
+
+  if (!matched && (deviceHash || deviceDnaHash)) {
+    matched = allUsers.find(
+      (u) =>
+        (deviceHash && !deviceHash.startsWith('bypass_') && u.registeredDeviceHash === deviceHash) ||
+        (deviceDnaHash && !deviceDnaHash.startsWith('bypass_') && u.deviceDnaHash === deviceDnaHash)
+    );
+    if (matched) matchedByDevice = true;
+  }
+
+  if (!matched) {
+    return res.json({
+      found: false,
+      message: 'We did not find an account linked to this phone or email. You can create your account right away.',
+    });
+  }
+
+  const isSameDevice = Boolean(
+    matchedByDevice ||
+      (deviceHash && !deviceHash.startsWith('bypass_') && matched.registeredDeviceHash === deviceHash) ||
+      (deviceDnaHash && !deviceDnaHash.startsWith('bypass_') && matched.deviceDnaHash === deviceDnaHash)
+  );
+  const incomplete = isAccountIncompleteAndEmpty(matched.id);
+
+  return res.json({
+    found: true,
+    matchedByDevice: isSameDevice,
+    maskedIdentifier: maskIdentifierHint(matched.identifier),
+    fullNameHint: maskNameHint(matched.fullName),
+    hasRecoveryCode: Boolean(matched.recoveryCodeHash && matched.recoveryCodeSalt),
+    hasTelegramLinked: Boolean(matched.telegramChatId),
+    hasPin: Boolean(matched.totpEnabled),
+    isIncompleteSetup: incomplete,
+    canResetOnThisDevice: isSameDevice && !matched.isBanned,
+    canReleaseEmptySetup: isSameDevice && incomplete,
+    message: isSameDevice
+      ? 'We found your account on this device. You can reset your password instantly right here.'
+      : matched.telegramChatId
+      ? 'We found your account. Send a 6-digit code to your linked Telegram or enter your Backup Recovery Code.'
+      : 'We found your account. For your safety, enter your saved Backup Recovery Code to reset your password on a new device.',
+  });
+});
+
+const ResetPasswordSchema = z.object({
+  identifier: z.string().max(120).optional(),
+  fullName: z.string().max(80).optional(),
+  recoveryCode: z.string().max(40).optional(),
+  telegramOtp: z.string().max(12).optional(),
+  pin: z.string().max(12).optional(),
+  newPassword: z.string().min(8).max(128),
+});
+
+/**
+ * Hijack-proof self-service password reset.
+ * Allowed ONLY via:
+ *   1) Valid scrypt-hashed Backup Recovery Code (works from ANY device), OR
+ *   2) Same bound device (deviceHash or deviceDnaHash matches) + matching full name (and 6-digit PIN if enabled).
+ * Never lets a stranger on another device take over someone's account!
+ */
+apiRouter.post('/auth/reset-password', authRateLimiter, async (req, res) => {
+  if (!isInstalledAppRequest(req)) {
+    return res.status(403).json({
+      error: 'Open the installed Ethio-Escrow app to reset your password.',
+      appInstallRequired: true,
+    });
+  }
+  const parsed = ResetPasswordSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Please enter a new password with at least 8 characters.' });
+  }
+
+  const ip = getRequestIp(req);
+  const deviceHash = getDeviceFingerprintHash(req);
+  const deviceDnaHash = getDeviceDnaHashFromRequest(req);
+  const queryId = parsed.data.identifier?.trim();
+  const providedCode = parsed.data.recoveryCode?.trim()
+    ? normalizeRecoveryCode(parsed.data.recoveryCode)
+    : '';
+  const providedTelegramOtp = (parsed.data.telegramOtp || '').replace(/\D/g, '').trim();
+  const allUsers = listAllUsers();
+
+  let target: UserRecord | undefined;
+  if (queryId && queryId.length >= 4) {
+    target = findUserByIdentifier(queryId);
+    if (!target) {
+      const incomingPhoneHash = computePhoneBlindHash(queryId);
+      if (incomingPhoneHash) {
+        target = allUsers.find((u) => u.identityHashes?.phoneHash === incomingPhoneHash);
+      }
+    }
+  }
+  if (!target && (deviceHash || deviceDnaHash)) {
+    target = allUsers.find(
+      (u) =>
+        (deviceHash && !deviceHash.startsWith('bypass_') && u.registeredDeviceHash === deviceHash) ||
+        (deviceDnaHash && !deviceDnaHash.startsWith('bypass_') && u.deviceDnaHash === deviceDnaHash)
+    );
+  }
+
+  if (!target) {
+    return res.status(404).json({
+      error: 'We could not find that account. Try checking this phone first or double-checking your email/phone.',
+    });
+  }
+
+  const ban = isEntityBanned({ ip, deviceHash, userId: target.id });
+  if (target.isBanned || ban) {
+    return res.status(403).json({
+      error: `Account permanently banned (${target.bannedReason || ban?.reason || 'Security policy violation'}).`,
+      banned: true,
+    });
+  }
+
+  const isSameDevice = Boolean(
+    (deviceHash && !deviceHash.startsWith('bypass_') && target.registeredDeviceHash === deviceHash) ||
+      (deviceDnaHash && !deviceDnaHash.startsWith('bypass_') && target.deviceDnaHash === deviceDnaHash)
+  );
+
+  let verifiedMethod: 'RECOVERY_CODE' | 'TELEGRAM_OTP' | 'SAME_DEVICE' | null = null;
+
+  if (providedTelegramOtp) {
+    const expMs = target.telegramOtpExpiresAt ? new Date(target.telegramOtpExpiresAt).getTime() : 0;
+    const attempts = target.telegramOtpAttempts || 0;
+    if (!target.telegramOtpHash || !target.telegramOtpSalt || !expMs || Date.now() > expMs) {
+      target.telegramOtpHash = undefined;
+      target.telegramOtpSalt = undefined;
+      target.telegramOtpExpiresAt = undefined;
+      target.telegramOtpAttempts = 0;
+      await updateUser(target);
+      return res.status(403).json({
+        error: 'That Telegram code expired. Tap "Send 6-Digit Code to Telegram" to get a fresh one.',
+      });
+    }
+    if (attempts >= 5) {
+      target.telegramOtpHash = undefined;
+      target.telegramOtpSalt = undefined;
+      target.telegramOtpExpiresAt = undefined;
+      target.telegramOtpAttempts = 0;
+      await updateUser(target);
+      return res.status(403).json({
+        error: 'Too many wrong guesses. Request a brand-new 6-digit code in Telegram.',
+      });
+    }
+    if (
+      /^\d{6}$/.test(providedTelegramOtp) &&
+      verifyPassword(providedTelegramOtp, target.telegramOtpSalt, target.telegramOtpHash)
+    ) {
+      verifiedMethod = 'TELEGRAM_OTP';
+    } else {
+      target.telegramOtpAttempts = attempts + 1;
+      if (target.telegramOtpAttempts >= 5) {
+        target.telegramOtpHash = undefined;
+        target.telegramOtpSalt = undefined;
+        target.telegramOtpExpiresAt = undefined;
+        target.telegramOtpAttempts = 0;
+      }
+      await updateUser(target);
+      await recordSecurityEvent({
+        severity: 'HIGH',
+        type: 'ACCOUNT_RECOVERY_BAD_TELEGRAM_OTP',
+        ipAddress: ip,
+        userId: target.id,
+        deviceFingerprintHash: deviceHash,
+        path: req.originalUrl,
+        details: `Rejected password reset due to invalid Telegram OTP for ${target.id}.`,
+        actionTaken: 'BLOCKED',
+      });
+      return res.status(403).json({
+        error: 'That 6-digit Telegram code did not match. Please double-check your latest message.',
+      });
+    }
+  } else if (providedCode) {
+    if (
+      target.recoveryCodeHash &&
+      target.recoveryCodeSalt &&
+      verifyPassword(providedCode, target.recoveryCodeSalt, target.recoveryCodeHash)
+    ) {
+      verifiedMethod = 'RECOVERY_CODE';
+    } else {
+      await recordSecurityEvent({
+        severity: 'HIGH',
+        type: 'ACCOUNT_RECOVERY_BAD_CODE',
+        ipAddress: ip,
+        userId: target.id,
+        deviceFingerprintHash: deviceHash,
+        path: req.originalUrl,
+        details: `Rejected password reset due to invalid Backup Recovery Code for ${target.id}.`,
+        actionTaken: 'BLOCKED',
+      });
+      return res.status(403).json({
+        error: 'That Backup Recovery Code did not match. Please double-check the letters and try again.',
+      });
+    }
+  } else if (isSameDevice) {
+    const providedName = (parsed.data.fullName || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const storedName = target.fullName.trim().toLowerCase().replace(/\s+/g, ' ');
+    if (!providedName || providedName !== storedName) {
+      return res.status(403).json({
+        error: 'Please enter the exact full name saved on this account to confirm it is you.',
+      });
+    }
+    if (target.totpEnabled && target.totpPinHash) {
+      if (!verifyUserPin(target, parsed.data.pin)) {
+        return res.status(403).json({
+          error: 'Please enter your 6-digit security PIN to reset your password safely.',
+        });
+      }
+    }
+    verifiedMethod = 'SAME_DEVICE';
+  } else {
+    await recordSecurityEvent({
+      severity: 'HIGH',
+      type: 'ACCOUNT_RECOVERY_BLOCKED_NEW_DEVICE',
+      ipAddress: ip,
+      userId: target.id,
+      deviceFingerprintHash: deviceHash,
+      path: req.originalUrl,
+      details: `Blocked password reset attempt from unrecognized device for ${target.id} (no recovery proof provided).`,
+      actionTaken: 'BLOCKED',
+    });
+    return res.status(403).json({
+      error:
+        'For your safety, we cannot reset your password from a different phone without your Telegram code or Backup Recovery Code.',
+    });
+  }
+
+  const now = new Date().toISOString();
+  const nextPass = hashPassword(parsed.data.newPassword);
+  const freshRecoveryCode = generateUserRecoveryCode();
+  const freshRecoveryHashed = hashPassword(freshRecoveryCode);
+
+  target.passwordHash = nextPass.hash;
+  target.passwordSalt = nextPass.salt;
+  target.recoveryCodeHash = freshRecoveryHashed.hash;
+  target.recoveryCodeSalt = freshRecoveryHashed.salt;
+  target.recoveryCodeUpdatedAt = now;
+  target.telegramOtpHash = undefined;
+  target.telegramOtpSalt = undefined;
+  target.telegramOtpExpiresAt = undefined;
+  target.telegramOtpAttempts = 0;
+  target.tokenVersion = (target.tokenVersion || 1) + 1;
+  target.passwordResetCount = (target.passwordResetCount || 0) + 1;
+  target.lastLoginAt = now;
+  target.lastSeenAt = now;
+  target.lastLoginIp = ip;
+
+  // Bind new device cleanly when recovered via Telegram OTP or Backup Recovery Code
+  if (verifiedMethod === 'RECOVERY_CODE' || verifiedMethod === 'TELEGRAM_OTP') {
+    const others = listAllUsers().filter((u) => u.id !== target!.id);
+    if (deviceHash && !deviceHash.startsWith('bypass_') && !others.some((u) => u.registeredDeviceHash === deviceHash)) {
+      target.registeredDeviceHash = deviceHash;
+    }
+    if (deviceDnaHash && !deviceDnaHash.startsWith('bypass_') && !others.some((u) => u.deviceDnaHash === deviceDnaHash)) {
+      target.deviceDnaHash = deviceDnaHash;
+    }
+  }
+
+  recordUserActivity(
+    target,
+    'PASSWORD_RESET',
+    `Reset password via ${
+      verifiedMethod === 'TELEGRAM_OTP'
+        ? 'Telegram 6-digit code'
+        : verifiedMethod === 'RECOVERY_CODE'
+        ? 'Backup Recovery Code'
+        : 'same-device check'
+    }; all old sessions revoked`,
+    ip
+  );
+  await updateUser(target);
+
+  await recordSecurityEvent({
+    severity: 'LOW',
+    type: 'USER_PASSWORD_RESET',
+    ipAddress: ip,
+    userId: target.id,
+    deviceFingerprintHash: deviceHash,
+    path: req.originalUrl,
+    details: `${target.fullName} reset their password securely via ${verifiedMethod}. Old sessions signed out.`,
+    actionTaken: 'LOGGED',
+  });
+
+  const token = signAuthToken(target);
+  return res.json({
+    token,
+    user: sanitizeUser(target, true),
+    recoveryCode: freshRecoveryCode,
+    message:
+      'Your password is updated and you are signed back in. Save your new Backup Recovery Code somewhere safe.',
+  });
+});
+
+apiRouter.post('/auth/recovery-code/rotate', requireAuth, authRateLimiter, async (req: AuthedRequest, res: Response) => {
+  const user = findUserById(req.user!.userId);
+  if (!user) return res.status(404).json({ error: 'User not found.' });
+
+  const now = new Date().toISOString();
+  const recoveryCode = generateUserRecoveryCode();
+  const hashed = hashPassword(recoveryCode);
+  user.recoveryCodeHash = hashed.hash;
+  user.recoveryCodeSalt = hashed.salt;
+  user.recoveryCodeUpdatedAt = now;
+  user.lastSeenAt = now;
+  recordUserActivity(
+    user,
+    'RECOVERY_CODE_ROTATED',
+    'Generated a new Backup Recovery Code (previous code invalidated)',
+    getRequestIp(req)
+  );
+  await updateUser(user);
+  return res.json({
+    recoveryCode,
+    user: sanitizeUser(user, true),
+    message: 'New Backup Recovery Code ready. Write it down or save it safely—your old code no longer works.',
+  });
+});
+
+apiRouter.get('/auth/telegram/status', (_req, res) => {
+  const cfg = getTelegramBotConfig();
+  return res.json({
+    enabled: isTelegramConfigured(),
+    botUsername: cfg.botUsername || null,
+  });
+});
+
+apiRouter.post('/auth/telegram/link/start', requireAuth, authRateLimiter, async (req: AuthedRequest, res: Response) => {
+  if (!isTelegramConfigured()) {
+    return res.status(503).json({
+      error: 'Telegram recovery is not turned on yet on this server.',
+    });
+  }
+  const user = findUserById(req.user!.userId);
+  if (!user) return res.status(404).json({ error: 'User not found.' });
+
+  const cfg = getTelegramBotConfig();
+  const rawToken = generateTelegramLinkToken();
+  const hashed = hashPassword(rawToken);
+  const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+
+  user.telegramLinkTokenHash = hashed.hash;
+  user.telegramLinkTokenSalt = hashed.salt;
+  user.telegramLinkTokenExpiresAt = expiresAt;
+  user.lastSeenAt = new Date().toISOString();
+  await updateUser(user);
+
+  return res.json({
+    linkUrl: `https://t.me/${cfg.botUsername}?start=${rawToken}`,
+    botUsername: cfg.botUsername,
+    expiresAt,
+    alreadyLinked: Boolean(user.telegramChatId),
+  });
+});
+
+apiRouter.post('/auth/telegram/unlink', requireAuth, authRateLimiter, async (req: AuthedRequest, res: Response) => {
+  const user = findUserById(req.user!.userId);
+  if (!user) return res.status(404).json({ error: 'User not found.' });
+
+  user.telegramChatId = undefined;
+  user.telegramUsername = undefined;
+  user.telegramLinkedAt = undefined;
+  user.telegramLinkTokenHash = undefined;
+  user.telegramLinkTokenSalt = undefined;
+  user.telegramLinkTokenExpiresAt = undefined;
+  user.telegramOtpHash = undefined;
+  user.telegramOtpSalt = undefined;
+  user.telegramOtpExpiresAt = undefined;
+  user.telegramOtpAttempts = 0;
+  recordUserActivity(user, 'TELEGRAM_UNLINKED', 'Unlinked Telegram backup recovery', getRequestIp(req));
+  await updateUser(user);
+
+  return res.json({
+    unlinked: true,
+    user: sanitizeUser(user, true),
+    message: 'Telegram recovery unlinked from your account.',
+  });
+});
+
+const TelegramSendOtpSchema = z.object({
+  identifier: z.string().max(120).optional(),
+});
+
+apiRouter.post('/auth/telegram/send-otp', authRateLimiter, async (req, res) => {
+  if (!isInstalledAppRequest(req)) {
+    return res.status(403).json({
+      error: 'Open the installed Ethio-Escrow app to request a recovery code.',
+      appInstallRequired: true,
+    });
+  }
+  if (!isTelegramConfigured()) {
+    return res.status(503).json({
+      error: 'Telegram recovery is not turned on yet on this server. Use Same Phone or Backup Recovery Code.',
+    });
+  }
+  const parsed = TelegramSendOtpSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Please check what you typed and try again.' });
+  }
+
+  const deviceHash = getDeviceFingerprintHash(req);
+  const deviceDnaHash = getDeviceDnaHashFromRequest(req);
+  const queryId = parsed.data.identifier?.trim();
+  const allUsers = listAllUsers();
+
+  let target: UserRecord | undefined;
+  if (queryId && queryId.length >= 4) {
+    target = findUserByIdentifier(queryId);
+    if (!target) {
+      const incomingPhoneHash = computePhoneBlindHash(queryId);
+      if (incomingPhoneHash) {
+        target = allUsers.find((u) => u.identityHashes?.phoneHash === incomingPhoneHash);
+      }
+    }
+  }
+  if (!target && (deviceHash || deviceDnaHash)) {
+    target = allUsers.find(
+      (u) =>
+        (deviceHash && !deviceHash.startsWith('bypass_') && u.registeredDeviceHash === deviceHash) ||
+        (deviceDnaHash && !deviceDnaHash.startsWith('bypass_') && u.deviceDnaHash === deviceDnaHash)
+    );
+  }
+
+  // Neutral response protects against account enumeration if user is missing or unlinked
+  const neutralMsg = 'If that account has Telegram linked, we sent a 6-digit recovery code to your Telegram bot chat.';
+  if (!target || !target.telegramChatId || target.isBanned) {
+    return res.json({ sent: true, cooldownSeconds: 60, message: neutralMsg });
+  }
+
+  const lastSentMs = target.telegramOtpSentAt ? new Date(target.telegramOtpSentAt).getTime() : 0;
+  const elapsedSec = lastSentMs ? Math.floor((Date.now() - lastSentMs) / 1000) : 999;
+  if (elapsedSec < 60) {
+    const wait = 60 - elapsedSec;
+    return res.status(429).json({
+      error: `Please wait ${wait} second${wait === 1 ? '' : 's'} before requesting another Telegram code.`,
+      cooldownSeconds: wait,
+    });
+  }
+
+  const otp = generateTelegramOtp();
+  const hashed = hashPassword(otp);
+  const nowIso = new Date().toISOString();
+  const expIso = new Date(Date.now() + 10 * 60 * 1000).toISOString();
+
+  target.telegramOtpHash = hashed.hash;
+  target.telegramOtpSalt = hashed.salt;
+  target.telegramOtpExpiresAt = expIso;
+  target.telegramOtpSentAt = nowIso;
+  target.telegramOtpAttempts = 0;
+  await updateUser(target);
+
+  const sendRes = await sendTelegramMessage(
+    target.telegramChatId,
+    `Your Ethio-Escrow recovery code is: ${otp}\n\nThis code expires in 10 minutes. Never share this code with anyone, including support.`
+  );
+  if (!sendRes.ok) {
+    target.telegramOtpHash = undefined;
+    target.telegramOtpSalt = undefined;
+    target.telegramOtpExpiresAt = undefined;
+    await updateUser(target);
+    return res.status(502).json({
+      error: 'Could not deliver the Telegram message right now. Open your Telegram bot chat once and try again.',
+    });
+  }
+
+  recordUserActivity(target, 'TELEGRAM_OTP_SENT', 'Sent 6-digit recovery code to linked Telegram chat', getRequestIp(req));
+  await updateUser(target);
+  await recordSecurityEvent({
+    severity: 'LOW',
+    type: 'TELEGRAM_RECOVERY_OTP_SENT',
+    ipAddress: getRequestIp(req),
+    userId: target.id,
+    deviceFingerprintHash: deviceHash,
+    path: req.originalUrl,
+    details: `Sent 6-digit recovery OTP to linked Telegram for ${target.id}.`,
+    actionTaken: 'LOGGED',
+  });
+
+  return res.json({ sent: true, cooldownSeconds: 60, message: neutralMsg });
+});
+
+const TelegramUpdateSchema = z.object({
+  message: z
+    .object({
+      text: z.string().optional(),
+      chat: z.object({
+        id: z.union([z.number(), z.string()]),
+        type: z.string().optional(),
+        username: z.string().optional(),
+      }),
+      from: z
+        .object({
+          username: z.string().optional(),
+        })
+        .optional(),
+    })
+    .optional(),
+});
+
+apiRouter.post('/webhooks/telegram', authRateLimiter, async (req, res) => {
+  if (!isTelegramConfigured() || !verifyTelegramWebhookSecret(req.header('x-telegram-bot-api-secret-token'))) {
+    return res.status(401).json({ error: 'Unauthorized Telegram webhook.' });
+  }
+
+  const parsed = TelegramUpdateSchema.safeParse(req.body ?? {});
+  if (!parsed.success || !parsed.data.message) {
+    return res.json({ ok: true });
+  }
+
+  const msg = parsed.data.message;
+  if (msg.chat.type && msg.chat.type !== 'private') {
+    return res.json({ ok: true });
+  }
+
+  const chatId = String(msg.chat.id);
+  const text = (msg.text || '').trim();
+  const tgUsername = msg.from?.username || msg.chat.username || undefined;
+
+  if (!text.startsWith('/start ')) {
+    if (text === '/start' || text === '/help') {
+      await sendTelegramMessage(
+        chatId,
+        'Welcome to Ethio-Escrow Recovery Bot.\n\nTo link your account, open the Ethio-Escrow app -> Account -> Tap "Link Telegram" -> press Start.'
+      );
+    }
+    return res.json({ ok: true });
+  }
+
+  const tokenArg = text.slice(7).trim();
+  if (!tokenArg.startsWith('tg_') || tokenArg.length < 20) {
+    await sendTelegramMessage(
+      chatId,
+      'That link looks incomplete or expired. Open the Ethio-Escrow app -> Account -> Tap "Link Telegram" to get a fresh link.'
+    );
+    return res.json({ ok: true });
+  }
+
+  const nowMs = Date.now();
+  const allUsers = listAllUsers();
+  const matched = allUsers.find((u) => {
+    if (!u.telegramLinkTokenHash || !u.telegramLinkTokenSalt || !u.telegramLinkTokenExpiresAt) return false;
+    const expMs = new Date(u.telegramLinkTokenExpiresAt).getTime();
+    if (!expMs || nowMs > expMs) return false;
+    return verifyPassword(tokenArg, u.telegramLinkTokenSalt, u.telegramLinkTokenHash);
+  });
+
+  if (!matched) {
+    await sendTelegramMessage(
+      chatId,
+      'That link expired or was already used. Open the Ethio-Escrow app -> Account -> Tap "Link Telegram" to get a new one.'
+    );
+    return res.json({ ok: true });
+  }
+
+  const takenByOther = allUsers.find((u) => u.id !== matched.id && u.telegramChatId === chatId);
+  if (takenByOther) {
+    await sendTelegramMessage(
+      chatId,
+      'This Telegram account is already linked to another Ethio-Escrow account. One Telegram account can only protect one profile.'
+    );
+    return res.json({ ok: true });
+  }
+
+  const nowIso = new Date().toISOString();
+  matched.telegramChatId = chatId;
+  matched.telegramUsername = tgUsername;
+  matched.telegramLinkedAt = nowIso;
+  matched.telegramLinkTokenHash = undefined;
+  matched.telegramLinkTokenSalt = undefined;
+  matched.telegramLinkTokenExpiresAt = undefined;
+  matched.lastSeenAt = nowIso;
+  recordUserActivity(
+    matched,
+    'TELEGRAM_LINKED',
+    `Linked Telegram backup recovery${tgUsername ? ` (@${tgUsername})` : ''}`,
+    getRequestIp(req)
+  );
+  await updateUser(matched);
+  await recordSecurityEvent({
+    severity: 'LOW',
+    type: 'TELEGRAM_ACCOUNT_LINKED',
+    ipAddress: getRequestIp(req),
+    userId: matched.id,
+    path: req.originalUrl,
+    details: `${matched.fullName} linked a Telegram chat for free 6-digit recovery OTPs.`,
+    actionTaken: 'LOGGED',
+  });
+
+  await sendTelegramMessage(
+    chatId,
+    `Linked successfully to your Ethio-Escrow account (${maskIdentifierHint(matched.identifier)}).\n\nIf you ever forget your email, password, or lose your phone, choose "Telegram Code" in the Recover tab to get back in safely.`
+  );
+  return res.json({ ok: true });
+});
+
+apiRouter.post('/auth/release-abandoned-device', authRateLimiter, async (req, res) => {
+  if (!isInstalledAppRequest(req)) {
+    return res.status(403).json({
+      error: 'Open the installed Ethio-Escrow app to continue.',
+      appInstallRequired: true,
+    });
+  }
+  const deviceHash = getDeviceFingerprintHash(req);
+  const deviceDnaHash = getDeviceDnaHashFromRequest(req);
+  if (!deviceHash && !deviceDnaHash) {
+    return res.status(400).json({ error: 'Could not read this device identifier.' });
+  }
+  const allUsers = listAllUsers();
+  const matched = allUsers.find(
+    (u) =>
+      (deviceHash && !deviceHash.startsWith('bypass_') && u.registeredDeviceHash === deviceHash) ||
+      (deviceDnaHash && !deviceDnaHash.startsWith('bypass_') && u.deviceDnaHash === deviceDnaHash)
+  );
+  if (!matched) {
+    return res.json({ released: false, message: 'No unfinished setup is linked to this device.' });
+  }
+  if (!isAccountIncompleteAndEmpty(matched.id)) {
+    return res.status(409).json({
+      error:
+        'This phone is linked to a real active account with saved info or history. Please use "Forgot email or password?" to recover it safely.',
+      recoverableEmptyAccount: false,
+      maskedIdentifier: maskIdentifierHint(matched.identifier),
+    });
+  }
+  const ip = getRequestIp(req);
+  await releaseAbandonedDeviceSetup(matched.id, 'User released empty unfinished setup from recovery menu', ip);
+  await recordSecurityEvent({
+    severity: 'LOW',
+    type: 'ABANDONED_SETUP_REPLACED',
+    ipAddress: ip,
+    userId: matched.id,
+    deviceFingerprintHash: deviceHash,
+    path: req.originalUrl,
+    details: `User released empty unfinished setup (${matched.id}) on the same device.`,
+    actionTaken: 'LOGGED',
+  });
+  return res.json({
+    released: true,
+    message: 'Unfinished setup cleared. You can now create your account cleanly on this phone.',
+  });
 });
 
 const SandboxSchema = z.object({
@@ -545,6 +1354,16 @@ apiRouter.delete('/auth/me', requireAuth, async (req: AuthedRequest, res: Respon
     });
   }
 
+  await recordSecurityEvent({
+    severity: 'LOW',
+    type: 'USER_ACCOUNT_DELETED',
+    ipAddress: getRequestIp(req),
+    userId: user.id,
+    deviceFingerprintHash: getDeviceFingerprintHash(req),
+    path: req.originalUrl,
+    details: `${user.fullName} (${user.identifier}) permanently deleted their own account after clearing balances and active trades.`,
+    actionTaken: 'LOGGED',
+  });
   await deleteUserAccount(user.id);
   return res.json({ deleted: true });
 });
@@ -721,23 +1540,25 @@ apiRouter.post('/auth/move-device', requireAuth, authRateLimiter, async (req: Au
   const newDeviceDna = getDeviceDnaHashFromRequest(req);
   const otherUsers = listAllUsers().filter((u) => u.id !== user.id);
 
-  if (newDeviceHash && otherUsers.some((u) => u.registeredDeviceHash === newDeviceHash)) {
+  if (newDeviceHash && !newDeviceHash.startsWith('bypass_') && otherUsers.some((u) => u.registeredDeviceHash === newDeviceHash)) {
     return res.status(409).json({
       error: 'This phone already belongs to another account. One person can only use one account.',
     });
   }
-  if (newDeviceDna && otherUsers.some((u) => u.deviceDnaHash === newDeviceDna)) {
+  if (newDeviceDna && !newDeviceDna.startsWith('bypass_') && otherUsers.some((u) => u.deviceDnaHash === newDeviceDna)) {
     return res.status(409).json({
       error: 'This device hardware already belongs to another account. One person can only use one account.',
     });
   }
 
+  const now = new Date().toISOString();
   const ip = getRequestIp(req);
   user.tokenVersion = (user.tokenVersion || 1) + 1;
-  if (newDeviceHash) user.registeredDeviceHash = newDeviceHash;
-  if (newDeviceDna) user.deviceDnaHash = newDeviceDna;
+  if (newDeviceHash && !newDeviceHash.startsWith('bypass_')) user.registeredDeviceHash = newDeviceHash;
+  if (newDeviceDna && !newDeviceDna.startsWith('bypass_')) user.deviceDnaHash = newDeviceDna;
   user.deviceResetCount = (user.deviceResetCount || 0) + 1;
-  user.lastLoginAt = new Date().toISOString();
+  user.lastLoginAt = now;
+  user.lastSeenAt = now;
   user.lastLoginIp = ip;
   recordUserActivity(
     user,
@@ -1316,8 +2137,7 @@ apiRouter.post(
             throw new Error('HOLDING_CONFIRMATION_REQUIRED');
           }
           if (actor.totpEnabled && actor.totpPinHash) {
-            const [salt, expected] = actor.totpPinHash.split(':');
-            if (!securityPin || !verifyPassword(securityPin, salt, expected)) {
+            if (!verifyUserPin(actor, securityPin)) {
               throw new Error('PIN_REQUIRED');
             }
           }
@@ -1724,8 +2544,7 @@ apiRouter.post(
     if (!actor) return res.status(404).json({ error: 'User not found.' });
 
     if (actor.totpEnabled && actor.totpPinHash) {
-      const [salt, expected] = actor.totpPinHash.split(':');
-      if (!parsed.data.securityPin || !verifyPassword(parsed.data.securityPin, salt, expected)) {
+      if (!verifyUserPin(actor, parsed.data.securityPin)) {
         return res.status(403).json({ error: 'Valid 6-digit security PIN required to withdraw funds.' });
       }
     }
@@ -1995,8 +2814,7 @@ apiRouter.post(
     if (!actor) return res.status(404).json({ error: 'User not found.' });
 
     if (actor.totpEnabled && actor.totpPinHash) {
-      const [salt, expected] = actor.totpPinHash.split(':');
-      if (!parsed.data.securityPin || !verifyPassword(parsed.data.securityPin, salt, expected)) {
+      if (!verifyUserPin(actor, parsed.data.securityPin)) {
         return res.status(403).json({ error: 'Valid 6-digit security PIN required to authorize transfer.' });
       }
     }
@@ -4117,7 +4935,8 @@ apiRouter.post('/admin/logout', requireAdmin, async (req: AuthedAdminRequest, re
   return res.json({ locked: true });
 });
 
-apiRouter.get('/admin/dashboard', requireAdmin, (_req: AuthedAdminRequest, res: Response) => {
+apiRouter.get('/admin/dashboard', requireAdmin, async (_req: AuthedAdminRequest, res: Response) => {
+  await syncStateFromRemoteIfStale(true);
   const raw = getAdminSettings();
   return res.json({
     settings: sanitizeAdminSettings(raw),
@@ -4132,11 +4951,23 @@ apiRouter.get('/admin/dashboard', requireAdmin, (_req: AuthedAdminRequest, res: 
     cryptoTransfers: listAllCryptoTransfersForAdmin(),
     smsEvents: listSmsBridgeEventsForAdmin(),
     adminSessions: listActiveAdminSessions(),
+    liveActivity: listGlobalActivityForAdmin(120),
     dbDiagnostics: getAdminDatabaseDiagnostics(),
   });
 });
 
-apiRouter.get('/admin/database/stats', requireAdmin, (_req: AuthedAdminRequest, res: Response) => {
+apiRouter.get('/admin/activity', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  await syncStateFromRemoteIfStale(true);
+  const rawLimit = Number(req.query.limit);
+  const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.floor(rawLimit), 10), 300) : 150;
+  return res.json({
+    activity: listGlobalActivityForAdmin(limit),
+    syncedAt: new Date().toISOString(),
+  });
+});
+
+apiRouter.get('/admin/database/stats', requireAdmin, async (_req: AuthedAdminRequest, res: Response) => {
+  await syncStateFromRemoteIfStale(true);
   return res.json(getAdminDatabaseDiagnostics());
 });
 
@@ -4146,6 +4977,7 @@ const AdminDbExportQuerySchema = z.object({
 });
 
 apiRouter.get('/admin/database/export', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  await syncStateFromRemoteIfStale(true);
   const parsed = AdminDbExportQuerySchema.safeParse(req.query);
   if (!parsed.success) {
     return res.status(400).json({ error: 'Invalid export dataset or format.' });
@@ -4165,7 +4997,8 @@ apiRouter.get('/admin/database/export', requireAdmin, async (req: AuthedAdminReq
   return res.send(out.body);
 });
 
-apiRouter.get('/admin/security', requireAdmin, (_req: AuthedAdminRequest, res: Response) => {
+apiRouter.get('/admin/security', requireAdmin, async (_req: AuthedAdminRequest, res: Response) => {
+  await syncStateFromRemoteIfStale(true);
   const raw = getAdminSettings();
   return res.json({
     passkeys: sanitizePasskeysForClient(raw),
@@ -4699,12 +5532,91 @@ apiRouter.patch('/admin/users/:id/support', requireAdmin, async (req: AuthedAdmi
   return res.json({ user: updatedEntry });
 });
 
-apiRouter.get('/admin/users/:id/details', requireAdmin, (req: AuthedAdminRequest, res: Response) => {
+apiRouter.get('/admin/users/:id/details', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  await syncStateFromRemoteIfStale(true);
   const dossier = getUserFullDossierForAdmin(req.params.id);
   if (!dossier) {
     return res.status(404).json({ error: 'User not found.' });
   }
   return res.json(dossier);
+});
+
+apiRouter.get('/admin/users', requireAdmin, async (_req: AuthedAdminRequest, res: Response) => {
+  await syncStateFromRemoteIfStale(true);
+  return res.json({ users: listAllUsersForAdmin() });
+});
+
+const AdminResetDeviceLockSchema = z.object({
+  reason: z.string().max(300).optional(),
+});
+
+apiRouter.post('/admin/users/:id/reset-device-lock', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const parsed = AdminResetDeviceLockSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid device lock reset payload.' });
+  }
+
+  await syncStateFromRemoteIfStale(true);
+  const target = findUserById(req.params.id);
+  if (!target) {
+    return res.status(404).json({ error: 'User not found.' });
+  }
+
+  const wasDeviceLocked = Boolean(target.registeredDeviceHash);
+  const wasDeviceDnaLocked = Boolean(target.deviceDnaHash);
+  const clearedFields: Array<'registeredDeviceHash' | 'deviceDnaHash'> = [];
+  if (wasDeviceLocked) clearedFields.push('registeredDeviceHash');
+  if (wasDeviceDnaLocked) clearedFields.push('deviceDnaHash');
+
+  const previousDevicePrefix = target.registeredDeviceHash
+    ? target.registeredDeviceHash.slice(0, 12)
+    : undefined;
+  const previousDnaPrefix = target.deviceDnaHash
+    ? target.deviceDnaHash.slice(0, 12)
+    : undefined;
+
+  delete target.registeredDeviceHash;
+  delete target.deviceDnaHash;
+  target.tokenVersion = (target.tokenVersion || 1) + 1;
+  target.deviceResetCount = (target.deviceResetCount || 0) + 1;
+
+  const reason = parsed.data.reason?.trim();
+  const detailParts = [
+    clearedFields.length > 0
+      ? `cleared ${clearedFields.join(', ')}`
+      : 'no active device bindings were set (sessions still rotated)',
+  ];
+  if (previousDevicePrefix) detailParts.push(`prevDevice=${previousDevicePrefix}...`);
+  if (previousDnaPrefix) detailParts.push(`prevDna=${previousDnaPrefix}...`);
+  if (reason) detailParts.push(`reason=${reason}`);
+
+  recordUserActivity(
+    target,
+    'ADMIN_DEVICE_RESET',
+    `Admin explicitly reset device lock: ${detailParts.join('; ')}`,
+    getRequestIp(req)
+  );
+
+  await updateUser(target);
+  await recordSecurityEvent({
+    severity: 'LOW',
+    type: 'ADMIN_DEVICE_LOCK_RESET',
+    ipAddress: getRequestIp(req),
+    userId: target.id,
+    path: req.originalUrl,
+    details: `Admin explicitly reset device lock for ${target.fullName} (${target.id}): ${detailParts.join('; ')}`,
+    actionTaken: 'LOGGED',
+  });
+
+  const updatedEntry = listAllUsersForAdmin().find((u) => u.id === target.id);
+  return res.json({
+    reset: true,
+    userId: target.id,
+    wasDeviceLocked,
+    wasDeviceDnaLocked,
+    clearedFields,
+    user: updatedEntry,
+  });
 });
 
 const AdminUserControlSchema = z.object({
@@ -4722,12 +5634,16 @@ apiRouter.patch('/admin/users/:id/control', requireAdmin, async (req: AuthedAdmi
   if (!parsed.success) {
     return res.status(400).json({ error: 'Invalid user governance payload.' });
   }
+  await syncStateFromRemoteIfStale(true);
   const target = findUserById(req.params.id);
   if (!target) {
     return res.status(404).json({ error: 'User not found.' });
   }
 
   const actions: string[] = [];
+  const clearedFields: Array<'registeredDeviceHash' | 'deviceDnaHash'> = [];
+  const wasDeviceLocked = Boolean(target.registeredDeviceHash);
+  const wasDeviceDnaLocked = Boolean(target.deviceDnaHash);
   if (parsed.data.role !== undefined) {
     target.role = parsed.data.role;
     actions.push(`role=${target.role}`);
@@ -4748,11 +5664,17 @@ apiRouter.patch('/admin/users/:id/control', requireAdmin, async (req: AuthedAdmi
     actions.push('signed out all devices');
   }
   if (parsed.data.resetDeviceLock) {
-    target.registeredDeviceHash = undefined;
-    target.deviceDnaHash = undefined;
+    if (wasDeviceLocked) clearedFields.push('registeredDeviceHash');
+    if (wasDeviceDnaLocked) clearedFields.push('deviceDnaHash');
+    delete target.registeredDeviceHash;
+    delete target.deviceDnaHash;
     target.tokenVersion = (target.tokenVersion || 1) + 1;
     target.deviceResetCount = (target.deviceResetCount || 0) + 1;
-    actions.push('reset phone lock (lost phone recovery)');
+    actions.push(
+      clearedFields.length > 0
+        ? `reset phone lock (${clearedFields.join(', ')})`
+        : 'reset phone lock (no active bindings; sessions rotated)'
+    );
   }
   if (parsed.data.supportNotes !== undefined) {
     target.supportProfile = {
@@ -4790,7 +5712,12 @@ apiRouter.patch('/admin/users/:id/control', requireAdmin, async (req: AuthedAdmi
   });
 
   const updatedEntry = listAllUsersForAdmin().find((u) => u.id === target.id);
-  return res.json({ user: updatedEntry });
+  return res.json({
+    user: updatedEntry,
+    ...(parsed.data.resetDeviceLock
+      ? { wasDeviceLocked, wasDeviceDnaLocked, clearedFields }
+      : {}),
+  });
 });
 
 const AdminSwitchModeSchema = z.object({

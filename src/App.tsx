@@ -1,16 +1,20 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Check,
+  Copy,
+  KeyRound,
   Moon,
   Sun,
   WifiOff,
+  X,
 } from 'lucide-react';
 import { DownloadAppGate } from './components/DownloadAppGate.tsx';
 import { P2PDeskView } from './components/P2PDeskView.tsx';
 import type { LegalSectionTab } from './components/LegalSupportModal.tsx';
 import { APP_FEATURES, type AppFeatureId } from './features/registry.ts';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall.ts';
-import { escrowApi } from './lib/api.ts';
+import { ApiError, escrowApi } from './lib/api.ts';
 import type {
   CounterpartySummary,
   CurrencyCode,
@@ -49,6 +53,41 @@ const LegalSupportModal = lazy(() =>
 type AppTab = AppFeatureId;
 type HelpSubTab = 'selfhelp' | 'disputes' | 'safety';
 const PUBLIC_CACHE_KEY = 'ethio-escrow-public-cache-v1';
+const USER_SESSION_KEY = 'ethio-escrow-session-v1';
+
+function readPersistedSession(): { token: string | null; user: UserProfile | null } {
+  try {
+    const raw = localStorage.getItem(USER_SESSION_KEY);
+    if (!raw) return { token: null, user: null };
+    const parsed = JSON.parse(raw) as { token?: unknown; user?: unknown };
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      typeof parsed.token === 'string' &&
+      parsed.token.length > 20 &&
+      parsed.user &&
+      typeof parsed.user === 'object' &&
+      'id' in parsed.user
+    ) {
+      return { token: parsed.token, user: parsed.user as UserProfile };
+    }
+    return { token: null, user: null };
+  } catch {
+    return { token: null, user: null };
+  }
+}
+
+function writePersistedSession(token: string | null, user: UserProfile | null) {
+  try {
+    if (!token || !user) {
+      localStorage.removeItem(USER_SESSION_KEY);
+      return;
+    }
+    localStorage.setItem(USER_SESSION_KEY, JSON.stringify({ token, user }));
+  } catch {
+    // Ignore storage quota errors cleanly
+  }
+}
 
 function readCachedPublicSnapshot(): {
   offers?: P2POffer[];
@@ -87,6 +126,7 @@ function readCachedPublicSnapshot(): {
 
 export default function App() {
   const cached = React.useMemo(() => readCachedPublicSnapshot(), []);
+  const initialSession = React.useMemo(() => readPersistedSession(), []);
 
   const [activeTab, setActiveTab] = useState<AppTab>('p2p');
   const [helpSubTab, setHelpSubTab] = useState<HelpSubTab>('selfhelp');
@@ -95,9 +135,11 @@ export default function App() {
   const [legalModalOpen, setLegalModalOpen] = useState(false);
   const [legalInitialTab, setLegalInitialTab] = useState<LegalSectionTab>('privacy');
 
-  // Session Bearer token kept strictly in volatile React memory (never localStorage)
-  const [token, setToken] = useState<string | null>(null);
-  const [user, setUser] = useState<UserProfile | null>(null);
+  // Persistent session hydrated immediately on boot; never cleared unless user signs out or server returns 401
+  const [token, setToken] = useState<string | null>(initialSession.token);
+  const [user, setUser] = useState<UserProfile | null>(initialSession.user);
+  const [pendingRecoveryCode, setPendingRecoveryCode] = useState<string | null>(null);
+  const [copiedRecoveryCode, setCopiedRecoveryCode] = useState(false);
 
   const [offers, setOffers] = useState<P2POffer[]>(
     Array.isArray(cached.offers) ? cached.offers : []
@@ -185,21 +227,47 @@ export default function App() {
         escrowApi.getArbitrationCases(authToken),
       ]);
       setUser(profileRes.user);
+      writePersistedSession(authToken, profileRes.user);
       setClaimableBalances(escrowsRes?.claimableBalances || {});
       setWithdrawals(Array.isArray(profileRes?.withdrawals) ? profileRes.withdrawals : []);
       setEscrows(Array.isArray(escrowsRes?.escrows) ? escrowsRes.escrows : []);
       setArbitrationCases(Array.isArray(arbRes?.cases) ? arbRes.cases : []);
-    } catch {
-      setToken(null);
-      setUser(null);
+    } catch (err) {
+      // ONLY clear session when the server explicitly confirms HTTP 401 (revoked or expired).
+      // Transient offline / timeout / 5xx network blips NEVER sign the user out!
+      if (err instanceof ApiError && err.status === 401) {
+        writePersistedSession(null, null);
+        setToken(null);
+        setUser(null);
+        setEscrows([]);
+        setArbitrationCases([]);
+        setClaimableBalances({});
+        setWithdrawals([]);
+      }
     }
   }, []);
 
   useEffect(() => {
     if (isInstalled) {
       loadPublicData();
+      if (token) {
+        loadAuthenticatedData(token);
+      }
     }
-  }, [isInstalled, loadPublicData]);
+  }, [isInstalled, token, loadPublicData, loadAuthenticatedData]);
+
+  // Quietly refresh when returning to the app from background so balances stay live without logging out
+  useEffect(() => {
+    if (!isInstalled) return;
+    const handleResume = () => {
+      if (document.visibilityState === 'visible') {
+        loadPublicData();
+        if (token) loadAuthenticatedData(token);
+      }
+    };
+    document.addEventListener('visibilitychange', handleResume);
+    return () => document.removeEventListener('visibilitychange', handleResume);
+  }, [isInstalled, token, loadPublicData, loadAuthenticatedData]);
 
   // Smoothly refresh once when internet reconnects after being offline
   useEffect(() => {
@@ -211,15 +279,30 @@ export default function App() {
     }
   }, [isOnline, isInstalled, token, loadPublicData, loadAuthenticatedData]);
 
-  const handleAuthenticated = (newToken: string, newUser: UserProfile) => {
+  const handleAuthenticated = (
+    newToken: string,
+    newUser: UserProfile,
+    newRecoveryCode?: string
+  ) => {
+    writePersistedSession(newToken, newUser);
     setToken(newToken);
     setUser(newUser);
+    if (newRecoveryCode) {
+      setPendingRecoveryCode(newRecoveryCode);
+      setCopiedRecoveryCode(false);
+    }
     loadAuthenticatedData(newToken);
   };
 
   const handleSignOut = () => {
+    const currentTok = token;
+    if (currentTok) {
+      void escrowApi.logout(currentTok).catch(() => undefined);
+    }
+    writePersistedSession(null, null);
     setToken(null);
     setUser(null);
+    setPendingRecoveryCode(null);
     setEscrows([]);
     setArbitrationCases([]);
     setClaimableBalances({});
@@ -377,6 +460,48 @@ export default function App() {
         <div className="border-b border-amber-300 bg-amber-50 px-4 py-2 text-center text-xs font-medium text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-200">
           <strong>Your Account Is Paused:</strong>{' '}
           {user.frozenReason || 'Please contact support to unlock your account.'}
+        </div>
+      )}
+      {pendingRecoveryCode && (
+        <div className="border-b border-emerald-300 bg-emerald-50 px-4 py-3 dark:border-emerald-900/60 dark:bg-emerald-950/60">
+          <div className="mx-auto flex max-w-7xl flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-2.5 text-xs text-emerald-950 dark:text-emerald-100">
+              <KeyRound className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700 dark:text-emerald-400" />
+              <div>
+                <div className="font-semibold">Save Your Backup Recovery Code (Shown Once)</div>
+                <p className="mt-0.5 text-emerald-900/80 dark:text-emerald-200/80">
+                  If you ever forget both your email and password or lose your phone, this code unlocks your account immediately.
+                </p>
+                <div className="mt-1.5 font-mono text-sm font-bold tracking-wider text-emerald-900 dark:text-emerald-200">
+                  {pendingRecoveryCode}
+                </div>
+              </div>
+            </div>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(pendingRecoveryCode).then(() => {
+                    setCopiedRecoveryCode(true);
+                    setTimeout(() => setCopiedRecoveryCode(false), 2500);
+                  }).catch(() => undefined);
+                }}
+                className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800"
+              >
+                {copiedRecoveryCode ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                {copiedRecoveryCode ? 'Copied' : 'Copy Code'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPendingRecoveryCode(null)}
+                aria-label="I saved my recovery code"
+                className="inline-flex min-h-[38px] items-center gap-1 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs font-medium text-emerald-900 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-200"
+              >
+                <X className="h-3.5 w-3.5" />
+                I Saved It
+              </button>
+            </div>
+          </div>
         </div>
       )}
 

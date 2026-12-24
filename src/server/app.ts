@@ -83,6 +83,7 @@ export function createExpressApp(options: ExpressAppOptions = {}) {
         p === '/admin-manifest.webmanifest' ||
         p === '/sw.js' ||
         p === '/dev-sw.js' ||
+        p === '/admin-sw.js' ||
         p.startsWith('/workbox-') ||
         p.startsWith('/assets/') ||
         /\.(png|svg|ico|woff2?|css|js)$/.test(p);
@@ -186,7 +187,7 @@ export function createExpressApp(options: ExpressAppOptions = {}) {
       syncStoreFromDisk();
       await syncStateFromRemoteIfStale();
 
-      if (req.path === '/health' || req.path === '/webhooks/etb-sms') {
+      if (req.path === '/health' || req.path === '/webhooks/etb-sms' || req.path === '/webhooks/telegram') {
         return next();
       }
 

@@ -18,7 +18,12 @@ import {
   WifiOff,
 } from 'lucide-react';
 import { escrowApi } from '../lib/api.ts';
-import type { EscrowOrder, PaymentCapabilities, UserProfile } from '../types/escrow.ts';
+import {
+  formatReceivingRailsEntries,
+  type EscrowOrder,
+  type PaymentCapabilities,
+  type UserProfile,
+} from '../types/escrow.ts';
 
 interface SelfServiceHelpViewProps {
   user: UserProfile | null;
@@ -108,11 +113,35 @@ export const SelfServiceHelpView: React.FC<SelfServiceHelpViewProps> = ({
         keywords: 'fee fees cost limit maximum amount transfer withdraw deposit percent',
       },
       {
+        id: 'faq-forgot-login',
+        category: 'Account',
+        question: 'I forgot my email, my password, or both — how do I get back in?',
+        answer:
+          'You never have to wait for support. Open Sign In, tap "Forgot email, phone, or password?", and check this device automatically to see a safe hint of your account. On the same phone, confirm your full name (and 6-digit PIN if turned on) to pick a new password instantly. On a brand-new phone, enter your saved Backup Recovery Code (EE-XXXX-XXXX-XXXX) to unlock and move your account immediately.',
+        keywords: 'forgot password forgot email forgot both locked out recover reset login hint backup code',
+      },
+      {
+        id: 'faq-abandoned-setup',
+        category: 'Account',
+        question: 'I started creating an account earlier, never added my bank/wallet, and forgot it.',
+        answer:
+          'No problem at all. When you tap Create Account on this phone again, the app safely notices that the old setup is completely empty (zero money, zero banks, zero trades) and gives you two instant buttons: "Recover Existing Setup" or "Release Empty Setup & Start Fresh". Real accounts with saved money, banks, or IDs remain strictly locked against scammers.',
+        keywords: 'unfinished abandoned setup empty account start fresh stuck second account register again',
+      },
+      {
+        id: 'faq-stay-signed-in',
+        category: 'Account',
+        question: 'Will the app sign me out when I close it or come back later?',
+        answer:
+          'No. Once you sign in on your phone, you stay signed in automatically across app closes, background switches, and temporary internet drops — until you tap Sign Out yourself (or reset your password / move to a new phone for safety).',
+        keywords: 'stay signed in auto logout kicked out remember me session close reopen return',
+      },
+      {
         id: 'faq-second-account',
         category: 'Account',
-        question: 'Why does the app only allow one account per person?',
+        question: 'Why does the app only allow one real account per person?',
         answer:
-          'To keep scammers and fake reviews away, every real person is allowed one account only. You can never create a second account with another email, phone number, bank account, or ID. If you simply got a new phone, always move your existing account instead of registering again.',
+          'To keep scammers and fake reviews away, every real person keeps one active account. Bank/Telebirr numbers, verified wallets, and IDs can never be reused across accounts. If you simply got a new phone or forgot your login, always recover or move your existing account instead of registering a second one.',
         keywords: 'one account second account farming blocked duplicate phone email bank id',
       },
       {
@@ -167,9 +196,7 @@ export const SelfServiceHelpView: React.FC<SelfServiceHelpViewProps> = ({
   const activeTradesCount = escrows.filter(
     (e) => e.status === 'FUNDED' || e.status === 'PROOF_SUBMITTED' || e.status === 'DISPUTED'
   ).length;
-  const hasBankSaved = Boolean(
-    user?.receivingRails && Object.values(user.receivingRails).some((v) => Boolean(v && String(v).trim()))
-  );
+  const hasBankSaved = formatReceivingRailsEntries(user?.receivingRails).length > 0;
 
   const runHealthCheck = async () => {
     setHealthBusy(true);
@@ -327,6 +354,12 @@ export const SelfServiceHelpView: React.FC<SelfServiceHelpViewProps> = ({
               title: 'Update Banks & Safety PIN',
               desc: 'Add or edit Telebirr, CBE, your contact phone, and your release PIN.',
               Icon: Landmark,
+              action: onOpenAccount,
+            },
+            {
+              title: 'Forgot Email, Password, or Stuck Setup?',
+              desc: 'Find your account hint, reset your password instantly, or clear an empty unfinished setup.',
+              Icon: Lock,
               action: onOpenAccount,
             },
             {

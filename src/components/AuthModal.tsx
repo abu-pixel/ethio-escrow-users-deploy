@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
-import { CheckCircle2, Download, ExternalLink, KeyRound, ShieldCheck, Smartphone, UserPlus, Wallet, X } from 'lucide-react';
-import { escrowApi } from '../lib/api.ts';
+import { Check, CheckCircle2, Copy, Download, ExternalLink, KeyRound, LifeBuoy, RefreshCw, Send, ShieldCheck, Smartphone, UserPlus, Wallet, X } from 'lucide-react';
+import { ApiError, escrowApi } from '../lib/api.ts';
 import {
   connectWalletProvider,
   getMobileWalletDeepLinks,
@@ -25,7 +25,7 @@ interface AuthModalProps {
   isInstalledApp: boolean;
   isInstallable: boolean;
   allowSandboxDemo?: boolean;
-  onAuthenticated: (token: string, user: UserProfile) => void;
+  onAuthenticated: (token: string, user: UserProfile, recoveryCode?: string) => void;
   onSignOut: () => void;
   onOpenAccountDeletion?: () => void;
 }
@@ -42,7 +42,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   onSignOut,
   onOpenAccountDeletion,
 }) => {
-  const [tab, setTab] = useState<'login' | 'register'>('login');
+  const [tab, setTab] = useState<'login' | 'register' | 'recover'>('login');
   const [identifier, setIdentifier] = useState('');
   const [fullName, setFullName] = useState('');
   const [password, setPassword] = useState('');
@@ -74,6 +74,42 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [showMoveDevice, setShowMoveDevice] = useState(false);
   const [moveDevicePassword, setMoveDevicePassword] = useState('');
 
+  // Recovery & abandoned unfinished setup state
+  const [emptySetupConflict, setEmptySetupConflict] = useState<{
+    maskedIdentifier?: string;
+    fullNameHint?: string;
+  } | null>(null);
+  const [existingAccountConflict, setExistingAccountConflict] = useState<{
+    maskedIdentifier?: string;
+  } | null>(null);
+  const autoLookedUpRef = React.useRef(false);
+  const [lookupInput, setLookupInput] = useState('');
+  const [lookupResult, setLookupResult] = useState<{
+    found: boolean;
+    matchedByDevice?: boolean;
+    maskedIdentifier?: string;
+    fullNameHint?: string;
+    hasRecoveryCode?: boolean;
+    hasTelegramLinked?: boolean;
+    hasPin?: boolean;
+    isIncompleteSetup?: boolean;
+    canResetOnThisDevice?: boolean;
+    canReleaseEmptySetup?: boolean;
+    message: string;
+  } | null>(null);
+  const [resetMode, setResetMode] = useState<'SAME_DEVICE' | 'TELEGRAM_OTP' | 'RECOVERY_CODE'>('SAME_DEVICE');
+  const [resetFullName, setResetFullName] = useState('');
+  const [resetRecoveryCode, setResetRecoveryCode] = useState('');
+  const [resetTelegramOtp, setResetTelegramOtp] = useState('');
+  const [resetPin, setResetPin] = useState('');
+  const [resetNewPassword, setResetNewPassword] = useState('');
+  const [issuedBackupCode, setIssuedBackupCode] = useState<string | null>(null);
+  const [copiedBackupCode, setCopiedBackupCode] = useState(false);
+  const [telegramEnabled, setTelegramEnabled] = useState(false);
+  const [telegramLinkUrl, setTelegramLinkUrl] = useState<string | null>(null);
+  const [telegramOtpHint, setTelegramOtpHint] = useState<string | null>(null);
+  const [telegramCooldown, setTelegramCooldown] = useState(0);
+
   React.useEffect(() => {
     setTelebirr(currentUser?.receivingRails?.telebirr || '');
     setCbeAccount(currentUser?.receivingRails?.cbeAccount || '');
@@ -86,6 +122,53 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     setIdNumberRef(currentUser?.supportProfile?.idNumberRef || '');
     setSupportConsent(currentUser?.supportProfile?.supportConsent ?? true);
   }, [currentUser]);
+
+  React.useEffect(() => {
+    if (!isOpen) {
+      autoLookedUpRef.current = false;
+      setIssuedBackupCode(null);
+      setCopiedBackupCode(false);
+      setLookupResult(null);
+      setTelegramLinkUrl(null);
+      setTelegramOtpHint(null);
+      setResetTelegramOtp('');
+      return;
+    }
+    setError(null);
+    setNotice(null);
+    setEmptySetupConflict(null);
+    setExistingAccountConflict(null);
+    void escrowApi
+      .getTelegramStatus()
+      .then((res) => setTelegramEnabled(Boolean(res?.enabled)))
+      .catch(() => undefined);
+  }, [isOpen]);
+
+  React.useEffect(() => {
+    if (telegramCooldown <= 0) return;
+    const t = setTimeout(() => setTelegramCooldown((c) => Math.max(0, c - 1)), 1000);
+    return () => clearTimeout(t);
+  }, [telegramCooldown]);
+
+  React.useEffect(() => {
+    if (!isOpen || currentUser || tab !== 'recover' || autoLookedUpRef.current) return;
+    autoLookedUpRef.current = true;
+    void escrowApi
+      .lookupAccount(lookupInput || undefined)
+      .then((res) => {
+        setLookupResult(res);
+        if (res.found) {
+          setResetMode(
+            res.canResetOnThisDevice
+              ? 'SAME_DEVICE'
+              : res.hasTelegramLinked
+              ? 'TELEGRAM_OTP'
+              : 'RECOVERY_CODE'
+          );
+        }
+      })
+      .catch(() => undefined);
+  }, [isOpen, currentUser, tab, lookupInput]);
 
   if (!isOpen) return null;
 
@@ -104,9 +187,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
-  const handleRegister = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitRegister = async (replaceAbandonedSetup = false) => {
     setError(null);
+    setNotice(null);
     setLoading(true);
     try {
       const res = await escrowApi.register({
@@ -115,6 +198,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         password,
         role,
         kycTier,
+        replaceAbandonedSetup,
         supportProfile: {
           phoneNumber: phoneNumber.trim() || undefined,
           cityRegion: cityRegion.trim() || undefined,
@@ -124,10 +208,192 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           supportConsent,
         },
       });
-      onAuthenticated(res.token, res.user);
+      setEmptySetupConflict(null);
+      setExistingAccountConflict(null);
+      onAuthenticated(res.token, res.user, res.recoveryCode);
       onClose();
     } catch (err) {
+      if (err instanceof ApiError) {
+        if (err.meta?.recoverableEmptyAccount) {
+          setEmptySetupConflict({
+            maskedIdentifier: err.meta.maskedIdentifier,
+            fullNameHint: err.meta.fullNameHint,
+          });
+          setExistingAccountConflict(null);
+        } else if (err.meta?.canRecoverAccount) {
+          setExistingAccountConflict({
+            maskedIdentifier: err.meta.maskedIdentifier,
+          });
+        }
+      }
       setError(err instanceof Error ? err.message : 'Registration failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRegister = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await submitRegister(false);
+  };
+
+  const handleLookupAccount = async (e?: React.FormEvent) => {
+    if (e) e.preventDefault();
+    setError(null);
+    setNotice(null);
+    setLoading(true);
+    try {
+      const res = await escrowApi.lookupAccount(lookupInput || undefined);
+      setLookupResult(res);
+      if (res.found) {
+        setResetMode(
+          res.canResetOnThisDevice
+            ? 'SAME_DEVICE'
+            : res.hasTelegramLinked
+            ? 'TELEGRAM_OTP'
+            : 'RECOVERY_CODE'
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not check your account right now.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSendTelegramOtp = async () => {
+    setError(null);
+    setNotice(null);
+    setTelegramOtpHint(null);
+    setLoading(true);
+    try {
+      const res = await escrowApi.sendTelegramOtp(lookupInput.trim() || undefined);
+      setTelegramOtpHint(res.message);
+      setTelegramCooldown(res.cooldownSeconds || 60);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not send Telegram code right now.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleStartTelegramLink = async () => {
+    if (!token) return;
+    setError(null);
+    setNotice(null);
+    setLoading(true);
+    try {
+      const res = await escrowApi.startTelegramLink(token);
+      setTelegramLinkUrl(res.linkUrl);
+      setNotice('Tap "Open Telegram & Press Start" below, then come back and tap Refresh Status.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not create Telegram link right now.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRefreshTelegramLink = async () => {
+    if (!token) return;
+    setError(null);
+    setNotice(null);
+    setLoading(true);
+    try {
+      const res = await escrowApi.getProfile(token);
+      onAuthenticated(token, res.user);
+      if (res.user.hasTelegramLinked) {
+        setTelegramLinkUrl(null);
+        setNotice(
+          `Telegram linked successfully${res.user.telegramLinkedUsername ? ` (@${res.user.telegramLinkedUsername})` : ''}!`
+        );
+      } else {
+        setNotice('Not linked yet—open the Telegram link and press Start, then tap Refresh Status again.');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not refresh Telegram status.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleUnlinkTelegram = async () => {
+    if (!token) return;
+    setError(null);
+    setNotice(null);
+    setLoading(true);
+    try {
+      const res = await escrowApi.unlinkTelegram(token);
+      setTelegramLinkUrl(null);
+      onAuthenticated(token, res.user);
+      setNotice(res.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not unlink Telegram right now.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleResetPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    setNotice(null);
+    setLoading(true);
+    try {
+      const res = await escrowApi.resetPassword({
+        identifier: lookupInput.trim() || undefined,
+        fullName: resetMode === 'SAME_DEVICE' ? resetFullName.trim() : undefined,
+        recoveryCode: resetMode === 'RECOVERY_CODE' ? resetRecoveryCode.trim() : undefined,
+        telegramOtp: resetMode === 'TELEGRAM_OTP' ? resetTelegramOtp.trim() : undefined,
+        pin: resetMode === 'SAME_DEVICE' && resetPin.trim() ? resetPin.trim() : undefined,
+        newPassword: resetNewPassword,
+      });
+      setResetFullName('');
+      setResetRecoveryCode('');
+      setResetTelegramOtp('');
+      setResetPin('');
+      setResetNewPassword('');
+      setTelegramOtpHint(null);
+      setLookupResult(null);
+      setEmptySetupConflict(null);
+      onAuthenticated(res.token, res.user, res.recoveryCode);
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not reset password.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleReleaseEmptySetup = async () => {
+    setError(null);
+    setNotice(null);
+    setLoading(true);
+    try {
+      const res = await escrowApi.releaseAbandonedDevice();
+      setLookupResult(null);
+      setEmptySetupConflict(null);
+      setNotice(res.message);
+      setTab('register');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not clear the unfinished setup.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRotateBackupCode = async () => {
+    if (!token) return;
+    setError(null);
+    setNotice(null);
+    setLoading(true);
+    try {
+      const res = await escrowApi.rotateRecoveryCode(token);
+      setIssuedBackupCode(res.recoveryCode);
+      setCopiedBackupCode(false);
+      onAuthenticated(token, res.user, res.recoveryCode);
+      setNotice(res.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not create a new Backup Recovery Code.');
     } finally {
       setLoading(false);
     }
@@ -386,6 +652,119 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   </form>
                 )}
               </div>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 bg-slate-50/80 p-3 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-800/50 dark:text-slate-200">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold">
+                  <KeyRound className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
+                  <span>Backup Recovery Code</span>
+                </div>
+                <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                  {currentUser.hasRecoveryCode ? 'Active' : 'Not saved yet'}
+                </span>
+              </div>
+              <p className="mt-1 text-slate-600 dark:text-slate-400">
+                Keep one Backup Recovery Code somewhere safe so you can instantly recover your account even if you forget
+                both your email and password or switch to a brand-new phone.
+              </p>
+              {issuedBackupCode && (
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 dark:border-emerald-800 dark:bg-emerald-950/50">
+                  <span className="font-mono text-xs font-bold tracking-wider text-emerald-900 dark:text-emerald-200">
+                    {issuedBackupCode}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(issuedBackupCode).then(() => {
+                        setCopiedBackupCode(true);
+                        setTimeout(() => setCopiedBackupCode(false), 2000);
+                      }).catch(() => undefined);
+                    }}
+                    className="inline-flex min-h-[32px] items-center gap-1 rounded bg-emerald-700 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-800"
+                  >
+                    {copiedBackupCode ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                    {copiedBackupCode ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+              )}
+              <button
+                type="button"
+                disabled={loading}
+                onClick={handleRotateBackupCode}
+                className="mt-2 inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                {currentUser.hasRecoveryCode ? 'Generate New Backup Code' : 'Create Backup Code'}
+              </button>
+            </div>
+
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-700 dark:bg-slate-800/40">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                  <Send className="h-3.5 w-3.5 text-sky-600 dark:text-sky-400" />
+                  Telegram Recovery (Free 6-Digit Code)
+                </div>
+                <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                  {currentUser.hasTelegramLinked
+                    ? `Linked${currentUser.telegramLinkedUsername ? ` (@${currentUser.telegramLinkedUsername})` : ''}`
+                    : 'Not linked'}
+                </span>
+              </div>
+              <p className="mt-1 text-slate-600 dark:text-slate-400">
+                Link your Telegram once so you can receive free 6-digit reset codes if you ever lose both your phone
+                and Backup Recovery Code.
+              </p>
+              {telegramLinkUrl && (
+                <div className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 dark:border-sky-900/60 dark:bg-sky-950/40">
+                  <a
+                    href={telegramLinkUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-md bg-sky-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-sky-700"
+                  >
+                    <ExternalLink className="h-3 w-3" />
+                    Open Telegram &amp; Press Start
+                  </a>
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={handleRefreshTelegramLink}
+                    className="inline-flex min-h-[34px] items-center gap-1 rounded-md border border-sky-300 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-sky-900 hover:bg-sky-100 dark:border-sky-700 dark:bg-slate-900 dark:text-sky-200"
+                  >
+                    Refresh Status
+                  </button>
+                </div>
+              )}
+              {telegramEnabled || currentUser.hasTelegramLinked ? (
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  {telegramEnabled && (
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={handleStartTelegramLink}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-sky-300 bg-white px-3 py-1.5 text-xs font-semibold text-sky-800 hover:bg-sky-50 disabled:opacity-50 dark:border-sky-700 dark:bg-slate-900 dark:text-sky-200"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      {currentUser.hasTelegramLinked ? 'Re-link Telegram' : 'Link Telegram'}
+                    </button>
+                  )}
+                  {currentUser.hasTelegramLinked && (
+                    <button
+                      type="button"
+                      disabled={loading}
+                      onClick={handleUnlinkTelegram}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-300"
+                    >
+                      Unlink
+                    </button>
+                  )}
+                </div>
+              ) : (
+                <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  Telegram bot recovery is optional and turns on automatically once configured in server settings (see README Step 12).
+                </p>
+              )}
             </div>
 
             <div className="border-t border-slate-200 pt-4 dark:border-slate-800">
@@ -807,14 +1186,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
           </div>
         ) : (
           <div className="mt-4">
-            <div className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
+            <div className="grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
               <button
                 type="button"
                 onClick={() => {
                   setTab('login');
                   setError(null);
+                  setNotice(null);
                 }}
-                className={`min-h-[40px] rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                className={`min-h-[40px] rounded-md px-2 py-1.5 text-xs font-medium transition-colors ${
                   tab === 'login'
                     ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
@@ -827,14 +1207,30 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 onClick={() => {
                   setTab('register');
                   setError(null);
+                  setNotice(null);
                 }}
-                className={`min-h-[40px] rounded-md px-3 py-1.5 text-xs font-medium transition-colors ${
+                className={`min-h-[40px] rounded-md px-2 py-1.5 text-xs font-medium transition-colors ${
                   tab === 'register'
                     ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
                 }`}
               >
                 Create Account
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setTab('recover');
+                  setError(null);
+                  setNotice(null);
+                }}
+                className={`min-h-[40px] rounded-md px-2 py-1.5 text-xs font-medium transition-colors ${
+                  tab === 'recover'
+                    ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                }`}
+              >
+                Recover
               </button>
             </div>
 
@@ -873,9 +1269,277 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   <KeyRound className="h-4 w-4" />
                   {loading ? 'Verifying...' : 'Sign In Securely'}
                 </button>
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTab('recover');
+                      setLookupInput(identifier);
+                      setError(null);
+                      setNotice(null);
+                    }}
+                    className="font-semibold text-emerald-700 hover:underline dark:text-emerald-400"
+                  >
+                    Forgot email, phone, or password?
+                  </button>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    You stay signed in until you sign out.
+                  </span>
+                </div>
               </form>
+            ) : tab === 'recover' ? (
+              <div className="mt-4 space-y-4">
+                <form onSubmit={handleLookupAccount} className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-800/40">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    <LifeBuoy className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
+                    Step 1 · Find My Account Automatically
+                  </div>
+                  <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                    Forgot your email or phone? Leave the box blank to check this device, or type a phone number/email hint.
+                  </p>
+                  <div className="flex flex-col gap-2 sm:flex-row">
+                    <input
+                      type="text"
+                      value={lookupInput}
+                      onChange={(e) => setLookupInput(e.target.value)}
+                      placeholder="Optional email or phone (+251...)"
+                      className="flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                    <button
+                      type="submit"
+                      disabled={loading}
+                      className="min-h-[38px] rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                    >
+                      {loading ? 'Checking...' : 'Check My Account'}
+                    </button>
+                  </div>
+                </form>
+
+                {lookupResult && (
+                  <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-3 text-xs text-emerald-950 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-100">
+                    <p className="font-medium">{lookupResult.message}</p>
+                    {lookupResult.found && (
+                      <div className="mt-2 space-y-1 text-[11px] text-emerald-900/90 dark:text-emerald-200/90">
+                        {lookupResult.maskedIdentifier && (
+                          <div>
+                            Account hint: <strong className="font-mono">{lookupResult.maskedIdentifier}</strong>
+                          </div>
+                        )}
+                        {lookupResult.fullNameHint && (
+                          <div>
+                            Name hint: <strong>{lookupResult.fullNameHint}</strong>
+                          </div>
+                        )}
+                        <div>
+                          Status:{' '}
+                          <strong>
+                            {lookupResult.isIncompleteSetup
+                              ? 'Unfinished empty setup (safe to recover or restart)'
+                              : 'Active account (protected)'}
+                          </strong>
+                        </div>
+                      </div>
+                    )}
+                    {lookupResult.canReleaseEmptySetup && (
+                      <button
+                        type="button"
+                        disabled={loading}
+                        onClick={handleReleaseEmptySetup}
+                        className="mt-3 min-h-[38px] rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-50 dark:border-amber-700 dark:bg-slate-900 dark:text-amber-200"
+                      >
+                        Clear Empty Setup &amp; Start Fresh
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                <form onSubmit={handleResetPassword} className="space-y-2.5 rounded-lg border border-slate-200 bg-white p-3 dark:border-slate-700 dark:bg-slate-950/60">
+                  <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                    Step 2 · Reset Password &amp; Sign Back In
+                  </div>
+                  <div className={`grid gap-1 rounded-lg bg-slate-100 p-1 dark:bg-slate-800 ${telegramEnabled || lookupResult?.hasTelegramLinked ? 'grid-cols-3' : 'grid-cols-2'}`}>
+                    <button
+                      type="button"
+                      onClick={() => setResetMode('SAME_DEVICE')}
+                      className={`min-h-[34px] rounded-md px-2 text-[11px] font-semibold ${
+                        resetMode === 'SAME_DEVICE'
+                          ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      Same Phone
+                    </button>
+                    {(telegramEnabled || lookupResult?.hasTelegramLinked) && (
+                      <button
+                        type="button"
+                        onClick={() => setResetMode('TELEGRAM_OTP')}
+                        className={`min-h-[34px] rounded-md px-2 text-[11px] font-semibold ${
+                          resetMode === 'TELEGRAM_OTP'
+                            ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+                            : 'text-slate-600 dark:text-slate-400'
+                        }`}
+                      >
+                        Telegram Code
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setResetMode('RECOVERY_CODE')}
+                      className={`min-h-[34px] rounded-md px-2 text-[11px] font-semibold ${
+                        resetMode === 'RECOVERY_CODE'
+                          ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
+                          : 'text-slate-600 dark:text-slate-400'
+                      }`}
+                    >
+                      Backup Code
+                    </button>
+                  </div>
+
+                  {resetMode === 'SAME_DEVICE' ? (
+                    <>
+                      <input
+                        type="text"
+                        required
+                        value={resetFullName}
+                        onChange={(e) => setResetFullName(e.target.value)}
+                        placeholder="Exact full name on this account"
+                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
+                      {lookupResult?.hasPin && (
+                        <input
+                          type="password"
+                          inputMode="numeric"
+                          maxLength={6}
+                          required
+                          value={resetPin}
+                          onChange={(e) => setResetPin(e.target.value.replace(/\D/g, ''))}
+                          placeholder="Your 6-digit security PIN"
+                          className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                        />
+                      )}
+                    </>
+                  ) : resetMode === 'TELEGRAM_OTP' ? (
+                    <div className="space-y-2">
+                      <button
+                        type="button"
+                        disabled={loading || telegramCooldown > 0}
+                        onClick={handleSendTelegramOtp}
+                        className="flex min-h-[38px] w-full items-center justify-center gap-1.5 rounded-lg border border-sky-300 bg-sky-50 px-3 py-2 text-xs font-semibold text-sky-900 hover:bg-sky-100 disabled:opacity-50 dark:border-sky-700 dark:bg-sky-950/40 dark:text-sky-200"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        {telegramCooldown > 0
+                          ? `Resend Code in ${telegramCooldown}s`
+                          : 'Send 6-Digit Code to Telegram'}
+                      </button>
+                      {telegramOtpHint && (
+                        <p className="rounded-md bg-sky-50 px-2.5 py-1.5 text-[11px] text-sky-900 dark:bg-sky-950/40 dark:text-sky-200">
+                          {telegramOtpHint}
+                        </p>
+                      )}
+                      <input
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={6}
+                        required
+                        value={resetTelegramOtp}
+                        onChange={(e) => setResetTelegramOtp(e.target.value.replace(/\D/g, ''))}
+                        placeholder="Enter 6-digit Telegram code"
+                        className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs tracking-widest text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
+                    </div>
+                  ) : (
+                    <input
+                      type="text"
+                      required
+                      value={resetRecoveryCode}
+                      onChange={(e) => setResetRecoveryCode(e.target.value.toUpperCase())}
+                      placeholder="Backup code (EE-XXXX-XXXX-XXXX)"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs uppercase text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                  )}
+
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={resetNewPassword}
+                    onChange={(e) => setResetNewPassword(e.target.value)}
+                    placeholder="New password (at least 8 characters)"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                    For your safety, strangers on a different phone can never reset your password without your Telegram code or Backup Recovery Code.
+                  </p>
+
+                  <button
+                    type="submit"
+                    disabled={loading}
+                    className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                  >
+                    <KeyRound className="h-4 w-4" />
+                    {loading ? 'Updating password...' : 'Reset Password & Sign In'}
+                  </button>
+                </form>
+              </div>
             ) : (
               <form onSubmit={handleRegister} className="mt-4 space-y-3">
+                {emptySetupConflict && (
+                  <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-100">
+                    <div className="font-semibold">Unfinished Empty Sign-Up Found</div>
+                    <p className="mt-1">
+                      This phone has an empty unfinished setup
+                      {emptySetupConflict.maskedIdentifier ? ` (${emptySetupConflict.maskedIdentifier})` : ''} with no
+                      balance, bank, or trades. Choose the easiest option below:
+                    </p>
+                    <div className="mt-2.5 flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        disabled={loading}
+                        onClick={() => submitRegister(true)}
+                        className="min-h-[38px] rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                      >
+                        Release Empty Setup &amp; Start Fresh
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setTab('recover');
+                          setError(null);
+                          void handleLookupAccount();
+                        }}
+                        className="min-h-[38px] rounded-lg border border-amber-400 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100 dark:border-amber-700 dark:bg-slate-900 dark:text-amber-200"
+                      >
+                        Recover Existing Setup
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {existingAccountConflict && !emptySetupConflict && (
+                  <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 p-3 text-xs text-emerald-950 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-100">
+                    <div className="font-semibold">Already have an account here?</div>
+                    <p className="mt-1">
+                      If that account
+                      {existingAccountConflict.maskedIdentifier ? ` (${existingAccountConflict.maskedIdentifier})` : ''}{' '}
+                      is yours and you forgot your email or password, you can get back in automatically right now.
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExistingAccountConflict(null);
+                        setError(null);
+                        setLookupInput(identifier);
+                        autoLookedUpRef.current = false;
+                        setTab('recover');
+                      }}
+                      className="mt-2.5 min-h-[38px] rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800"
+                    >
+                      Recover My Existing Account
+                    </button>
+                  </div>
+                )}
+
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                     Your Name
@@ -930,8 +1594,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </div>
 
                 <p className="rounded-lg border border-emerald-200 bg-emerald-50/60 px-3 py-2 text-xs text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-200">
-                  <strong>One person, one account only:</strong> This phone/laptop, email, phone number, bank/Telebirr,
-                  and ID can only belong to one account.
+                  <strong>Safe one-account protection:</strong> Real accounts, bank/Telebirr numbers, and IDs stay locked
+                  to one person so scammers cannot fake profiles. Stopped halfway before adding anything? You can recover
+                  or restart anytime in one tap.
                 </p>
 
                 <div>

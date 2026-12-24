@@ -127,9 +127,11 @@ export const LegalSupportModal: React.FC<LegalSupportModalProps> = ({
                 trade records so your money stays safe.
               </p>
               <p>
-                <strong>How Your Data Is Protected:</strong> Your password and 6-digit safety PIN are locked with strong
-                one-way scrambling so nobody can read them. Your sign-in session is never saved in open browser storage.
-                Your private support details are only visible to you and the app owner when you need help with a trade.
+                <strong>How Your Data Is Protected:</strong> Your password, 6-digit safety PIN, and Backup Recovery Code
+                are locked with strong one-way scrambling so nobody can read them. Your sign-in session stays saved on
+                your own device so you do not get unexpectedly signed out, and every request is checked against the
+                server so resetting your password or moving phones signs out old devices immediately. Your private
+                support details are only visible to you and the app owner when you need help with a trade.
               </p>
               <p>
                 <strong>No Ad Tracking or Selling:</strong> Ethio-Escrow never sells your personal information or shares
@@ -184,8 +186,9 @@ export const LegalSupportModal: React.FC<LegalSupportModalProps> = ({
                 <li>Our support team reviews the saved record from both sides and sends the money fairly.</li>
               </ol>
               <p className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-[11px] dark:border-slate-700 dark:bg-slate-800/50">
-                Tip: Check the <strong>Help → Quick Fix &amp; Help</strong> tab first—most questions (like moving to a
-                new phone or checking a receipt) can be solved there in seconds.
+                Tip: Forgot your email or password? Open <strong>Sign In → Forgot email, phone, or password?</strong> to
+                recover automatically on this phone or with your Backup Recovery Code—no waiting needed. Most other
+                questions are answered in seconds inside <strong>Help → Quick Fix &amp; Help</strong>.
               </p>
             </>
           )}

@@ -208,6 +208,62 @@ function base64UrlDecode(input: string): string {
   return Buffer.from(normalized, 'base64').toString('utf8');
 }
 
+const RECOVERY_ALPHABET = '23456789ABCDEFGHJKLMNPQRSTUVWXYZ';
+
+export function generateUserRecoveryCode(): string {
+  const bytes = crypto.randomBytes(12);
+  let chars = '';
+  for (let i = 0; i < 12; i += 1) {
+    chars += RECOVERY_ALPHABET[bytes[i] % RECOVERY_ALPHABET.length];
+  }
+  return `EE-${chars.slice(0, 4)}-${chars.slice(4, 8)}-${chars.slice(8, 12)}`;
+}
+
+export function normalizeRecoveryCode(raw: string): string {
+  const cleaned = raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  if (cleaned.startsWith('EE') && cleaned.length === 14) {
+    return `EE-${cleaned.slice(2, 6)}-${cleaned.slice(6, 10)}-${cleaned.slice(10, 14)}`;
+  }
+  if (cleaned.length === 12) {
+    return `EE-${cleaned.slice(0, 4)}-${cleaned.slice(4, 8)}-${cleaned.slice(8, 12)}`;
+  }
+  return raw.trim().toUpperCase();
+}
+
+export function maskIdentifierHint(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (trimmed.includes('@')) {
+    const [local, domain] = trimmed.split('@');
+    if (!domain) return '***';
+    const visible = local.length <= 2 ? local.slice(0, 1) : local.slice(0, 2);
+    return `${visible}***@${domain}`;
+  }
+  const digits = trimmed.replace(/\s+/g, '');
+  if (digits.length <= 6) return '***';
+  return `${digits.slice(0, 5)}***${digits.slice(-3)}`;
+}
+
+export function maskNameHint(raw: string): string {
+  const parts = raw
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (parts.length === 0) return '';
+  return parts
+    .map((p) => (p.length <= 2 ? `${p[0]}*` : `${p.slice(0, 2)}***`))
+    .join(' ');
+}
+
+function getUserSessionTtlSeconds(): number {
+  const rawDays = Number(process.env.ETHIO_ESCROW_SESSION_TTL_DAYS);
+  const days =
+    Number.isFinite(rawDays) && rawDays >= 7 && rawDays <= 365
+      ? Math.floor(rawDays)
+      : 90; // Stay signed in for 90 days unless user signs out or security revokes
+  return 60 * 60 * 24 * days;
+}
+
 export function signAuthToken(user: UserRecord): string {
   const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
   const payloadObj: AuthTokenPayload = {
@@ -215,7 +271,7 @@ export function signAuthToken(user: UserRecord): string {
     role: user.role,
     kycTier: user.kycTier,
     tokenVersion: user.tokenVersion || 1,
-    exp: Math.floor(Date.now() / 1000) + 60 * 60 * 12, // 12h expiry
+    exp: Math.floor(Date.now() / 1000) + getUserSessionTtlSeconds(),
   };
   const payload = base64UrlEncode(JSON.stringify(payloadObj));
   const sig = base64UrlEncode(

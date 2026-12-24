@@ -1,5 +1,5 @@
 import { sha256, stringToBytes } from 'viem';
-import { detectClientRuntime, resolveApiUrl } from './appRuntime.ts';
+import { detectClientRuntime, getApiBaseUrl, resolveApiUrl } from './appRuntime.ts';
 import { getDeviceDnaHash, getDeviceFingerprint } from './deviceId.ts';
 import type {
   CounterpartySummary,
@@ -37,6 +37,27 @@ function createIdempotencyKey(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+export interface ApiErrorMeta {
+  recoverableEmptyAccount?: boolean;
+  canRecoverAccount?: boolean;
+  matchedAccountStage?: string;
+  maskedIdentifier?: string;
+  fullNameHint?: string;
+  reasonCode?: string;
+  onePersonLock?: boolean;
+}
+
+export class ApiError extends Error {
+  status?: number;
+  meta?: ApiErrorMeta;
+  constructor(message: string, status?: number, meta?: ApiErrorMeta) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = status;
+    this.meta = meta;
+  }
+}
+
 async function requestJson<T>(
   path: string,
   options: {
@@ -51,6 +72,22 @@ async function requestJson<T>(
   const isRetryableGet = method === 'GET';
   const maxAttempts = isRetryableGet ? 3 : 1;
   const timeoutMs = options.timeoutMs ?? 15000;
+
+  const runtime = detectClientRuntime();
+  const apiBase = getApiBaseUrl();
+  if (
+    runtime === 'native-mobile' &&
+    !apiBase &&
+    path.startsWith('/api/') &&
+    typeof window !== 'undefined' &&
+    (window.location.protocol === 'capacitor:' ||
+      window.location.protocol === 'ionic:' ||
+      (window.location.protocol === 'https:' && window.location.hostname === 'localhost'))
+  ) {
+    throw new Error(
+      'This app build has no server address set (VITE_API_BASE_URL is blank). Set VITE_API_BASE_URL in .env, rebuild, sync Capacitor, and reinstall the APK.'
+    );
+  }
 
   let lastError: Error = new Error('Network request failed.');
 
@@ -89,10 +126,10 @@ async function requestJson<T>(
 
       const contentType = res.headers.get('content-type') || '';
       const rawText = await res.text();
-      let parsed: (T & { error?: string }) | null = null;
+      let parsed: (T & ApiErrorMeta & { error?: string }) | null = null;
       if (rawText) {
         try {
-          parsed = JSON.parse(rawText) as T & { error?: string };
+          parsed = JSON.parse(rawText) as T & ApiErrorMeta & { error?: string };
         } catch {
           parsed = null;
         }
@@ -107,7 +144,21 @@ async function requestJson<T>(
             : res.status >= 500
             ? 'Our server is busy for a moment. Please try again in a few seconds.'
             : parsed?.error || 'Could not finish that step. Please check your details and try again.';
-        const err = new Error(friendlyStatusMsg);
+        const err = new ApiError(
+          friendlyStatusMsg,
+          res.status,
+          parsed
+            ? {
+                recoverableEmptyAccount: parsed.recoverableEmptyAccount,
+                canRecoverAccount: parsed.canRecoverAccount,
+                matchedAccountStage: parsed.matchedAccountStage,
+                maskedIdentifier: parsed.maskedIdentifier,
+                fullNameHint: parsed.fullNameHint,
+                reasonCode: parsed.reasonCode,
+                onePersonLock: parsed.onePersonLock,
+              }
+            : undefined
+        );
         if (isRetryableGet && res.status >= 500 && attempt < maxAttempts) {
           lastError = err;
           await new Promise((r) => setTimeout(r, 400 * attempt));
@@ -120,6 +171,9 @@ async function requestJson<T>(
       }
       return parsed;
     } catch (err) {
+      if (err instanceof ApiError) {
+        throw err;
+      }
       const offlineNow = typeof navigator !== 'undefined' && navigator.onLine === false;
       const msg = offlineNow
         ? 'No internet connection right now. Reconnect and try again.'
@@ -196,8 +250,9 @@ export const escrowApi = {
     role: Extract<UserRole, 'TRADER' | 'MERCHANT'>;
     kycTier: 0 | 1;
     supportProfile?: UserSupportProfile;
+    replaceAbandonedSetup?: boolean;
   }) =>
-    requestJson<{ token: string; user: UserProfile }>('/api/auth/register', {
+    requestJson<{ token: string; user: UserProfile; recoveryCode?: string }>('/api/auth/register', {
       method: 'POST',
       body: payload,
     }),
@@ -206,6 +261,105 @@ export const escrowApi = {
     requestJson<{ token: string; user: UserProfile }>('/api/auth/login', {
       method: 'POST',
       body: payload,
+    }),
+
+  logout: (token?: string | null) =>
+    requestJson<{ loggedOut: boolean }>('/api/auth/logout', {
+      method: 'POST',
+      token: token || undefined,
+    }),
+
+  lookupAccount: (identifier?: string) =>
+    requestJson<{
+      found: boolean;
+      matchedByDevice?: boolean;
+      maskedIdentifier?: string;
+      fullNameHint?: string;
+      hasRecoveryCode?: boolean;
+      hasTelegramLinked?: boolean;
+      hasPin?: boolean;
+      isIncompleteSetup?: boolean;
+      canResetOnThisDevice?: boolean;
+      canReleaseEmptySetup?: boolean;
+      message: string;
+    }>('/api/auth/lookup-account', {
+      method: 'POST',
+      body: { identifier: identifier?.trim() || undefined },
+    }),
+
+  resetPassword: (payload: {
+    identifier?: string;
+    fullName?: string;
+    recoveryCode?: string;
+    telegramOtp?: string;
+    pin?: string;
+    newPassword: string;
+  }) =>
+    requestJson<{
+      token: string;
+      user: UserProfile;
+      recoveryCode: string;
+      message: string;
+    }>('/api/auth/reset-password', {
+      method: 'POST',
+      body: payload,
+    }),
+
+  rotateRecoveryCode: (token: string) =>
+    requestJson<{
+      recoveryCode: string;
+      user: UserProfile;
+      message: string;
+    }>('/api/auth/recovery-code/rotate', {
+      method: 'POST',
+      token,
+    }),
+
+  getTelegramStatus: () =>
+    requestJson<{
+      enabled: boolean;
+      botUsername: string | null;
+    }>('/api/auth/telegram/status', {
+      method: 'GET',
+    }),
+
+  startTelegramLink: (token: string) =>
+    requestJson<{
+      linkUrl: string;
+      botUsername: string;
+      expiresAt: string;
+      alreadyLinked: boolean;
+    }>('/api/auth/telegram/link/start', {
+      method: 'POST',
+      token,
+    }),
+
+  unlinkTelegram: (token: string) =>
+    requestJson<{
+      unlinked: boolean;
+      user: UserProfile;
+      message: string;
+    }>('/api/auth/telegram/unlink', {
+      method: 'POST',
+      token,
+    }),
+
+  sendTelegramOtp: (identifier?: string) =>
+    requestJson<{
+      sent: boolean;
+      cooldownSeconds?: number;
+      message: string;
+    }>('/api/auth/telegram/send-otp', {
+      method: 'POST',
+      body: { identifier: identifier?.trim() || undefined },
+    }),
+
+  releaseAbandonedDevice: () =>
+    requestJson<{
+      released: boolean;
+      message: string;
+    }>('/api/auth/release-abandoned-device', {
+      method: 'POST',
     }),
 
   sandboxSignIn: (persona: 'CLIENT' | 'MERCHANT' | 'ARBITRATOR') =>
