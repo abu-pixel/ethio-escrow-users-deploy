@@ -532,6 +532,8 @@ export interface PlatformAdminSettings {
   platformFrozen?: boolean;
   platformFreezeReason?: string;
   allowSandboxDemo?: boolean;
+  sandboxDemoPolicyVersion?: number;
+  seedDataPurgedVersion?: number;
   activeHoldingAccountId?: string;
   holdingAccounts: OperatorHoldingAccount[];
   feeCollectionWallets?: FeeCollectionWallet[];
