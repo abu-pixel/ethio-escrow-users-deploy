@@ -34,6 +34,7 @@ import type {
   UserRecord,
   WithdrawalRecord,
 } from './types.ts';
+
 const rawDatabaseUrl = process.env.DATABASE_URL?.trim() || '';
 
 const pool = rawDatabaseUrl
