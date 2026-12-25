@@ -2,6 +2,7 @@ import crypto from 'crypto';
 import type { NextFunction, Request, Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import type { UserRecord, UserRole } from './types.ts';
+import { resolvePersistentSecret } from './runtimeSecrets.ts';
 import {
   findUserById,
   getAdminSettings,
@@ -11,16 +12,21 @@ import {
   recordAdminAuthStrike,
   recordSecurityEvent,
   saveIdempotencyRecord,
+  syncStateFromRemoteIfStale,
 } from './store.ts';
 
-// Ephemeral fallback in memory if ETHIO_ESCROW_JWT_SECRET is not provided in env
-const RUNTIME_JWT_SECRET =
-  process.env.ETHIO_ESCROW_JWT_SECRET && process.env.ETHIO_ESCROW_JWT_SECRET.length >= 32
-    ? process.env.ETHIO_ESCROW_JWT_SECRET
-    : crypto.randomBytes(32).toString('hex');
+// Persistent signing secret: uses env var first, then deterministic DATABASE_URL HMAC on Railway, then local data/.runtime-secrets.json
+const RUNTIME_JWT_SECRET = resolvePersistentSecret({
+  envKeys: ['ETHIO_ESCROW_JWT_SECRET'],
+  domain: 'jwt-secret',
+  minLength: 32,
+});
 
-const RUNTIME_WEBHOOK_SECRET =
-  process.env.ETHIO_ESCROW_WEBHOOK_SECRET || crypto.randomBytes(32).toString('hex');
+const RUNTIME_WEBHOOK_SECRET = resolvePersistentSecret({
+  envKeys: ['ETHIO_ESCROW_WEBHOOK_SECRET'],
+  domain: 'webhook-secret',
+  minLength: 8,
+});
 
 export interface AuthTokenPayload {
   userId: string;
@@ -447,24 +453,39 @@ export function resolveWebAuthnRp(req: Request): { rpID: string; expectedOrigin:
   return { rpID, expectedOrigin: Array.from(origins) };
 }
 
-export function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+export async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
   const ip = getRequestIp(req);
   const deviceHash = getDeviceFingerprintHash(req);
   const authHeader = req.headers.authorization;
   if (!authHeader?.startsWith('Bearer ')) {
-    return res.status(401).json({ error: 'Authentication required. Missing Bearer token.' });
+    return res.status(401).json({ error: 'Authentication required. Missing Bearer token.', code: 'MISSING_TOKEN' });
   }
   const token = authHeader.slice(7).trim();
   const payload = verifyAuthToken(token);
   if (!payload) {
-    return res.status(401).json({ error: 'Session expired or invalid token.' });
+    return res.status(401).json({ error: 'Session expired or invalid token.', code: 'SESSION_EXPIRED' });
   }
-  const user = findUserById(payload.userId);
+  let user = findUserById(payload.userId);
+  if (!user || (user.tokenVersion || 1) !== (payload.tokenVersion || 1)) {
+    // Force a fresh remote DB check before ever returning 401 (prevents false logouts on Railway cold starts)
+    try {
+      await syncStateFromRemoteIfStale(true);
+    } catch {
+      return res.status(503).json({
+        error: 'Database is waking up. Please try again in a second—you are still signed in.',
+        code: 'DB_RETRY',
+      });
+    }
+    user = findUserById(payload.userId);
+  }
   if (!user) {
-    return res.status(401).json({ error: 'Account no longer exists.' });
+    return res.status(401).json({ error: 'Account no longer exists.', code: 'ACCOUNT_NOT_FOUND' });
   }
   if ((user.tokenVersion || 1) !== (payload.tokenVersion || 1)) {
-    return res.status(401).json({ error: 'Session has been revoked by security control. Please sign in again.' });
+    return res.status(401).json({
+      error: 'Session has been revoked by security control. Please sign in again.',
+      code: 'TOKEN_REVOKED',
+    });
   }
   const ban = isEntityBanned({ ip, deviceHash, userId: user.id });
   if (ban || user.isBanned) {

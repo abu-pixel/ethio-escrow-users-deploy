@@ -60,15 +60,13 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
   onRequireAuth,
   onEscrowUpdated,
 }) => {
-  const [title, setTitle] = useState('Bole Logistics ERP — Milestone 2 Delivery');
+  const [title, setTitle] = useState('');
   const [niche, setNiche] = useState('FREELANCE_SOFTWARE');
   const [currency, setCurrency] = useState('ETB');
-  const [amount, setAmount] = useState('85000');
-  const [buyerId, setBuyerId] = useState('usr_client_selam');
-  const [sellerId, setSellerId] = useState('usr_dev_dawit');
-  const [deliverable, setDeliverable] = useState(
-    'Full-stack logistics portal milestone 2 with automated invoicing'
-  );
+  const [amount, setAmount] = useState('');
+  const [buyerId, setBuyerId] = useState('');
+  const [sellerId, setSellerId] = useState('');
+  const [deliverable, setDeliverable] = useState('');
   const [computedHash, setComputedHash] = useState<string>('');
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
@@ -145,7 +143,7 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
     if (rail === 'TELEBIRR') {
       setSimSender('Telebirr (127)');
       setSimSmsText(
-        `Dear Customer, you have received ETB ${expectedEtb.toFixed(2)} from Selam Tadesse. Memo: ${memo}. Your transaction number is TB${randomCode}91X.`
+        `Dear Customer, you have received ETB ${expectedEtb.toFixed(2)} from Sender Name. Memo: ${memo}. Your transaction number is TB${randomCode}91X.`
       );
     } else {
       setSimSender('CBE');

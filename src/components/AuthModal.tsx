@@ -1,6 +1,13 @@
 import React, { useState } from 'react';
-import { Check, CheckCircle2, Copy, Download, ExternalLink, KeyRound, LifeBuoy, RefreshCw, Send, ShieldCheck, Smartphone, UserPlus, Wallet, X } from 'lucide-react';
+import jsQR from 'jsqr';
+import { Check, CheckCircle2, Copy, Download, ExternalLink, KeyRound, LifeBuoy, QrCode, RefreshCw, Send, ShieldCheck, Smartphone, Trash2, UserPlus, Wallet, X } from 'lucide-react';
 import { ApiError, escrowApi } from '../lib/api.ts';
+import {
+  detectWalletPasteMistake,
+  extractCryptoPayloadFromScanOrPaste,
+  maskCryptoAddress,
+  validateAndNormalizeCryptoAddress,
+} from '../lib/cryptoAddress.ts';
 import {
   connectWalletProvider,
   getMobileWalletDeepLinks,
@@ -10,6 +17,7 @@ import {
   ETHIOPIAN_PAYMENT_RAILS,
   formatReceivingRailsEntries,
   PAYMENT_RAIL_LABELS,
+  type LinkedCryptoDestination,
   type PaymentRail,
   type ReceivingRails,
   type UserProfile,
@@ -110,6 +118,29 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [telegramOtpHint, setTelegramOtpHint] = useState<string | null>(null);
   const [telegramCooldown, setTelegramCooldown] = useState(0);
 
+  // Simple guided browser wallet-connect bridge state (no ERR_CONNECTION_REFUSED)
+  const [walletBridge, setWalletBridge] = useState<{
+    connectUrl: string;
+    isPublicHttps: boolean;
+    deepLinks: { metamask: string; trust: string; coinbase: string } | null;
+  } | null>(null);
+  const [walletBridgeLoading, setWalletBridgeLoading] = useState(false);
+  const [walletWaiting, setWalletWaiting] = useState(false);
+  const [copiedWalletLink, setCopiedWalletLink] = useState(false);
+  const [manualWalletInput, setManualWalletInput] = useState('');
+  const [selectedWalletApp, setSelectedWalletApp] = useState<
+    'BINANCE' | 'BYBIT' | 'OKX' | 'TRUST_WALLET' | 'METAMASK' | 'OTHER'
+  >('BINANCE');
+  const [walletSavedBanner, setWalletSavedBanner] = useState<string | null>(null);
+  const [copiedBuiltInWallet, setCopiedBuiltInWallet] = useState(false);
+  const [showBrowserVerify, setShowBrowserVerify] = useState(false);
+  const [boundDestinations, setBoundDestinations] = useState<LinkedCryptoDestination[]>([]);
+  const [confirmRemoveDestId, setConfirmRemoveDestId] = useState<string | null>(null);
+  const [removingDestId, setRemovingDestId] = useState<string | null>(null);
+  const walletQrInputRef = React.useRef<HTMLInputElement | null>(null);
+  const hasInjectedWallet =
+    typeof window !== 'undefined' && Boolean((window as unknown as { ethereum?: unknown }).ethereum);
+
   React.useEffect(() => {
     setTelebirr(currentUser?.receivingRails?.telebirr || '');
     setCbeAccount(currentUser?.receivingRails?.cbeAccount || '');
@@ -132,6 +163,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setTelegramLinkUrl(null);
       setTelegramOtpHint(null);
       setResetTelegramOtp('');
+      setWalletWaiting(false);
+      setCopiedWalletLink(false);
+      setWalletSavedBanner(null);
+      setShowBrowserVerify(false);
+      setConfirmRemoveDestId(null);
       return;
     }
     setError(null);
@@ -142,7 +178,72 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       .getTelegramStatus()
       .then((res) => setTelegramEnabled(Boolean(res?.enabled)))
       .catch(() => undefined);
-  }, [isOpen]);
+    if (token && currentUser) {
+      void escrowApi
+        .getTransfersOverview(token)
+        .then((res) => {
+          if (Array.isArray(res?.linkedDestinations)) {
+            setBoundDestinations(res.linkedDestinations);
+          }
+        })
+        .catch(() => undefined);
+    }
+  }, [isOpen, token, currentUser]);
+
+  // Only prepare browser wallet-connect bridge link when user opens the optional browser-verify section
+  React.useEffect(() => {
+    if (!isOpen || !showBrowserVerify || !token || !currentUser || currentUser.walletVerified || hasInjectedWallet) {
+      return;
+    }
+    let cancelled = false;
+    setWalletBridgeLoading(true);
+    void escrowApi
+      .startWalletLink(token)
+      .then((res) => {
+        if (!cancelled) {
+          setWalletBridge({
+            connectUrl: res.connectUrl,
+            isPublicHttps: res.isPublicHttps,
+            deepLinks: res.deepLinks,
+          });
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        if (!cancelled) setWalletBridgeLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, showBrowserVerify, token, currentUser, hasInjectedWallet]);
+
+  // Auto-detect completed wallet link when user returns from MetaMask / Trust / Coinbase
+  React.useEffect(() => {
+    if (!isOpen || !token || !currentUser || currentUser.walletVerified || !walletWaiting) {
+      return;
+    }
+    const checkStatus = () => {
+      void escrowApi
+        .getWalletLinkStatus(token)
+        .then((res) => {
+          if (res.walletVerified) {
+            setWalletWaiting(false);
+            onAuthenticated(token, res.user);
+            setNotice(`Wallet connected & verified automatically (${res.walletAddress.slice(0, 6)}...${res.walletAddress.slice(-4)}).`);
+          }
+        })
+        .catch(() => undefined);
+    };
+    const interval = setInterval(checkStatus, 2500);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') checkStatus();
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [isOpen, token, currentUser, walletWaiting, onAuthenticated]);
 
   React.useEffect(() => {
     if (telegramCooldown <= 0) return;
@@ -450,11 +551,241 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         signature: signed.signature,
       });
       onAuthenticated(token, res.user);
-      setNotice(`Cryptographically verified wallet ${res.user.walletAddress}.`);
+      setNotice(`Wallet connected & verified: ${res.user.walletAddress}.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to connect wallet');
     } finally {
       setLoading(false);
+    }
+  };
+
+  const walletAppLabelMap: Record<typeof selectedWalletApp, string> = {
+    BINANCE: 'Binance',
+    BYBIT: 'Bybit',
+    OKX: 'OKX',
+    TRUST_WALLET: 'Trust Wallet',
+    METAMASK: 'MetaMask',
+    OTHER: 'My Wallet',
+  };
+
+  const detectedWalletPreview = React.useMemo(() => {
+    const raw = manualWalletInput.trim();
+    if (!raw) return null;
+    const mistake = detectWalletPasteMistake(raw);
+    if (mistake) {
+      return { valid: false as const, danger: true as const, label: mistake.message };
+    }
+    const extracted = extractCryptoPayloadFromScanOrPaste(raw);
+    if (!extracted) return { valid: false as const, danger: false as const, label: 'That does not look like a wallet address yet.' };
+    if (/^0x[a-fA-F0-9]{40}$/.test(extracted.address)) {
+      const check = validateAndNormalizeCryptoAddress(extracted.address, 'ETHEREUM');
+      if (!check.valid) return { valid: false as const, danger: false as const, label: check.reason || 'Invalid 0x address checksum.' };
+      return { valid: true as const, kind: 'EVM' as const, address: check.normalizedAddress || extracted.address, label: 'Ready — valid 0x wallet detected.' };
+    }
+    if (
+      extracted.detectedNetwork === 'TRON_TRC20' ||
+      extracted.detectedNetwork === 'BITCOIN' ||
+      extracted.detectedNetwork === 'SOLANA' ||
+      extracted.detectedNetwork === 'TON'
+    ) {
+      const check = validateAndNormalizeCryptoAddress(extracted.address, extracted.detectedNetwork);
+      if (!check.valid) {
+        return { valid: false as const, danger: false as const, label: check.reason || 'Address checksum failed. Please copy it again.' };
+      }
+      const niceName =
+        extracted.detectedNetwork === 'TRON_TRC20'
+          ? 'TRC-20'
+          : extracted.detectedNetwork === 'BITCOIN'
+            ? 'Bitcoin'
+            : extracted.detectedNetwork === 'SOLANA'
+              ? 'Solana'
+              : 'TON';
+      return { valid: true as const, kind: extracted.detectedNetwork, address: check.normalizedAddress || extracted.address, label: `Ready — valid ${niceName} wallet detected${extracted.memoTag ? ` (memo: ${extracted.memoTag})` : ''}.` };
+    }
+    return { valid: false as const, danger: false as const, label: 'Copy just your wallet address and try again.' };
+  }, [manualWalletInput]);
+
+  const bindWalletValue = async (rawValue: string) => {
+    if (!token || loading) return;
+    const mistake = detectWalletPasteMistake(rawValue);
+    if (mistake) {
+      // Clear dangerous pastes immediately so secret words or private keys never linger or hit the network
+      setManualWalletInput('');
+      setWalletSavedBanner(null);
+      setNotice(null);
+      setError(mistake.message);
+      return;
+    }
+    const extracted = extractCryptoPayloadFromScanOrPaste(rawValue);
+    if (!extracted) {
+      setWalletSavedBanner(null);
+      setError('No wallet address found. Copy your Receive / Deposit address from Binance, Bybit, OKX, Trust, or MetaMask first.');
+      return;
+    }
+    const appLabel = walletAppLabelMap[selectedWalletApp];
+    const destAppId = selectedWalletApp === 'OTHER' ? 'OTHER_CRYPTO_APP' : selectedWalletApp;
+    setError(null);
+    setNotice(null);
+    setWalletSavedBanner(null);
+    setLoading(true);
+    try {
+      if (/^0x[a-fA-F0-9]{40}$/.test(extracted.address)) {
+        const evmCheck = validateAndNormalizeCryptoAddress(extracted.address, 'ETHEREUM');
+        if (!evmCheck.valid || !evmCheck.normalizedAddress) {
+          setError(evmCheck.reason || 'Invalid 0x address checksum. Please copy it again.');
+          return;
+        }
+        const res = await escrowApi.updateSecurity(token, { walletAddress: evmCheck.normalizedAddress });
+        onAuthenticated(token, res.user);
+        setManualWalletInput('');
+        setWalletSavedBanner(`${appLabel} · ${res.user.walletAddress}`);
+        setNotice(`Done! Your ${appLabel} wallet is now bound.`);
+      } else if (
+        extracted.detectedNetwork === 'TRON_TRC20' ||
+        extracted.detectedNetwork === 'BITCOIN' ||
+        extracted.detectedNetwork === 'SOLANA' ||
+        extracted.detectedNetwork === 'TON'
+      ) {
+        const net = extracted.detectedNetwork;
+        const netCheck = validateAndNormalizeCryptoAddress(extracted.address, net);
+        if (!netCheck.valid || !netCheck.normalizedAddress) {
+          setError(netCheck.reason || 'That wallet address failed checksum verification. Please copy it again.');
+          return;
+        }
+        const asset = net === 'BITCOIN' ? 'BTC' : 'USDT';
+        const res = await escrowApi.linkCryptoDestination(token, {
+          appId: destAppId,
+          label: `${appLabel} ${asset}`,
+          network: net,
+          asset,
+          rawScannedOrPasted: netCheck.normalizedAddress,
+          memoTag: extracted.memoTag,
+          verificationMethod: 'CLIPBOARD_VERIFIED',
+        });
+        setBoundDestinations(res.linkedDestinations || []);
+        setManualWalletInput('');
+        setWalletSavedBanner(`${appLabel} · ${netCheck.normalizedAddress}${extracted.memoTag ? ` (memo ${extracted.memoTag})` : ''}`);
+        setNotice(`Done! Your ${appLabel} wallet is now bound.`);
+      } else {
+        setError('Could not recognize that address. Copy a deposit address from Binance, Bybit, OKX, Trust, or MetaMask and tap Paste & Bind.');
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not bind that wallet address.');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRemoveBoundDestination = async (id: string) => {
+    if (!token || removingDestId) return;
+    setError(null);
+    setNotice(null);
+    setRemovingDestId(id);
+    try {
+      const res = await escrowApi.removeLinkedCryptoDestination(token, id);
+      setBoundDestinations(res.linkedDestinations || []);
+      setConfirmRemoveDestId(null);
+      setNotice('Saved wallet removed.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not remove that saved wallet.');
+    } finally {
+      setRemovingDestId(null);
+    }
+  };
+
+  const handleSaveManualWallet = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await bindWalletValue(manualWalletInput);
+  };
+
+  const handlePasteWalletFromClipboard = async () => {
+    setError(null);
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text && text.trim()) {
+        const trimmed = text.trim();
+        if (!detectWalletPasteMistake(trimmed)) {
+          setManualWalletInput(trimmed);
+        }
+        await bindWalletValue(trimmed);
+      } else {
+        setError('Your clipboard is empty. First tap Copy on your wallet address in Binance, Bybit, OKX, Trust, or MetaMask.');
+      }
+    } catch {
+      setError('Tap inside the white box below and press Paste — it binds automatically.');
+    }
+  };
+
+  const handleWalletQrUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setError(null);
+    if (!file.type.startsWith('image/')) {
+      setError('Please choose an image file (PNG or JPG screenshot of your deposit QR code).');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      setError('That image is too large (max 10 MB). Take a quick screenshot or tap Paste & Bind instead.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const maxDim = 1024;
+          const scale = Math.min(1, maxDim / Math.max(img.width, img.height, 1));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(img.width * scale));
+          canvas.height = Math.max(1, Math.round(img.height * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) throw new Error('Could not read image.');
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const imageData = ctx.getImageData(0, 0, canvas.width, canvas.height);
+          const code = jsQR(imageData.data, imageData.width, imageData.height);
+          if (!code?.data) {
+            setError('No QR square found in that photo. Crop closer to the QR square or tap Paste & Bind.');
+            return;
+          }
+          const scanned = code.data.trim();
+          if (!detectWalletPasteMistake(scanned)) {
+            setManualWalletInput(scanned);
+          }
+          void bindWalletValue(scanned);
+        } catch {
+          setError('Could not read that screenshot. Tap Paste & Bind instead.');
+        }
+      };
+      img.onerror = () => setError('Could not open that image file.');
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleRefreshWalletBridge = async () => {
+    if (!token) return;
+    setError(null);
+    setWalletBridgeLoading(true);
+    try {
+      const status = await escrowApi.getWalletLinkStatus(token);
+      if (status.walletVerified) {
+        setWalletWaiting(false);
+        onAuthenticated(token, status.user);
+        setNotice(`Wallet connected & verified: ${status.walletAddress}.`);
+        return;
+      }
+      const res = await escrowApi.startWalletLink(token);
+      setWalletBridge({
+        connectUrl: res.connectUrl,
+        isPublicHttps: res.isPublicHttps,
+        deepLinks: res.deepLinks,
+      });
+      setNotice('Fresh wallet connect link ready below.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not create wallet link right now.');
+    } finally {
+      setWalletBridgeLoading(false);
     }
   };
 
@@ -480,8 +811,15 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     }
   };
 
-  const mobileWalletLinks =
+  const fallbackMobileLinks =
     typeof window !== 'undefined' ? getMobileWalletDeepLinks(window.location.href) : [];
+  const activeWalletDeepLinks = walletBridge?.deepLinks
+    ? [
+        { label: 'MetaMask', href: walletBridge.deepLinks.metamask },
+        { label: 'Trust Wallet', href: walletBridge.deepLinks.trust },
+        { label: 'Coinbase Wallet', href: walletBridge.deepLinks.coinbase },
+      ]
+    : fallbackMobileLinks;
 
   return (
     <div
@@ -498,7 +836,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             </h2>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
               {currentUser
-                ? 'Manage your bank details and safety PIN for P2P trading.'
+                ? 'Manage your crypto wallet, bank details, and safety PIN.'
                 : 'Start buying and selling crypto with Telebirr and Ethiopian banks in seconds.'}
             </p>
           </div>
@@ -530,80 +868,362 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 {currentUser.fullName}
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400">
-                {currentUser.identifier} · Role: {currentUser.role} · KYC Tier {currentUser.kycTier}
+                {currentUser.identifier} · {currentUser.role === 'MERCHANT' ? 'Offer Poster' : currentUser.role === 'ARBITRATOR' ? 'Dispute Helper' : 'Buyer & Seller'} · Level {currentUser.kycTier}
               </div>
-              <div className="flex flex-wrap items-center gap-2 font-mono text-xs text-slate-600 dark:text-slate-300">
-                <span className="break-all">Vault Address: {currentUser.walletAddress}</span>
-                {currentUser.walletVerified && (
-                  <span className="inline-flex items-center gap-1 font-sans text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                    <CheckCircle2 className="h-3.5 w-3.5" />
-                    Verified Owner
-                  </span>
-                )}
+            </div>
+
+            {/* 1-Tap Zero-Jargon Wallet Binding Card */}
+            <div className="space-y-3 rounded-xl border border-emerald-200 bg-emerald-50/40 p-4 dark:border-emerald-900/60 dark:bg-emerald-950/20">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  <Wallet className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
+                  <span>My Crypto Wallet</span>
+                </div>
+                <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                  {currentUser.walletVerified ? 'Verified owner' : 'Ready to use'}
+                </span>
               </div>
-              <div className="pt-2 flex flex-wrap items-center gap-2">
+
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-white px-3 py-2.5 dark:border-emerald-900/50 dark:bg-slate-900">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
+                    Active wallet (no extra app needed)
+                  </div>
+                  <div className="truncate font-mono text-xs text-slate-800 dark:text-slate-200">
+                    {currentUser.walletAddress}
+                  </div>
+                </div>
                 <button
                   type="button"
-                  disabled={loading}
-                  onClick={handleConnectAndVerifyWallet}
-                  className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-emerald-700 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-600 dark:bg-emerald-950/40 dark:text-emerald-300 dark:hover:bg-emerald-950"
+                  onClick={() => {
+                    navigator.clipboard
+                      ?.writeText(currentUser.walletAddress)
+                      .then(() => {
+                        setCopiedBuiltInWallet(true);
+                        setTimeout(() => setCopiedBuiltInWallet(false), 1800);
+                      })
+                      .catch(() => undefined);
+                  }}
+                  className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 px-3 text-xs font-semibold text-slate-800 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100"
                 >
-                  <Wallet className="h-3.5 w-3.5" />
-                  Connect &amp; Verify Web3 Wallet
+                  {copiedBuiltInWallet ? <Check className="h-3.5 w-3.5 text-emerald-700" /> : <Copy className="h-3.5 w-3.5" />}
+                  {copiedBuiltInWallet ? 'Copied' : 'Copy'}
                 </button>
               </div>
-              {typeof window !== 'undefined' &&
-                !(window as unknown as { ethereum?: unknown }).ethereum && (
-                  <div className="pt-1.5 flex flex-wrap items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400">
-                    <span>On mobile without browser wallet?</span>
-                    {mobileWalletLinks.map((lnk) => (
-                      <a
-                        key={lnk.label}
-                        href={lnk.href}
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 font-medium text-emerald-700 hover:underline dark:text-emerald-400"
+
+              <div className="rounded-lg border border-slate-200 bg-white p-3.5 dark:border-slate-700 dark:bg-slate-900">
+                <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  Want to bind your own wallet? (1 tap)
+                </div>
+
+                <div className="mt-2 grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      { id: 'BINANCE', label: 'Binance' },
+                      { id: 'BYBIT', label: 'Bybit' },
+                      { id: 'OKX', label: 'OKX' },
+                      { id: 'TRUST_WALLET', label: 'Trust' },
+                      { id: 'METAMASK', label: 'MetaMask' },
+                      { id: 'OTHER', label: 'Other' },
+                    ] as const
+                  ).map((app) => (
+                    <button
+                      key={app.id}
+                      type="button"
+                      onClick={() => setSelectedWalletApp(app.id)}
+                      className={`min-h-[38px] rounded-lg border px-2 text-xs font-semibold transition-colors ${
+                        selectedWalletApp === app.id
+                          ? 'border-emerald-700 bg-emerald-700 text-white'
+                          : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                      }`}
+                    >
+                      {app.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="mt-2.5 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={handlePasteWalletFromClipboard}
+                    className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-700 px-3 text-xs font-bold text-white hover:bg-emerald-800 disabled:opacity-50"
+                  >
+                    <Copy className="h-4 w-4" />
+                    {loading ? 'Binding...' : 'Tap to Paste & Bind'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loading}
+                    onClick={() => walletQrInputRef.current?.click()}
+                    className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-lg border border-emerald-700 bg-white px-3 text-xs font-bold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50 dark:border-emerald-600 dark:bg-slate-900 dark:text-emerald-300"
+                  >
+                    <QrCode className="h-4 w-4" />
+                    Upload QR Photo
+                  </button>
+                  <input
+                    ref={walletQrInputRef}
+                    type="file"
+                    accept="image/*"
+                    onChange={handleWalletQrUpload}
+                    className="hidden"
+                  />
+                </div>
+
+                <form onSubmit={handleSaveManualWallet} className="mt-2.5 flex gap-2">
+                  <input
+                    type="text"
+                    value={manualWalletInput}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setWalletSavedBanner(null);
+                      const mistake = detectWalletPasteMistake(val);
+                      if (mistake && mistake.kind === 'SEED_PHRASE') {
+                        setManualWalletInput('');
+                        setError(mistake.message);
+                        return;
+                      }
+                      setManualWalletInput(val);
+                    }}
+                    onPaste={(e) => {
+                      const pasted = e.clipboardData?.getData('text');
+                      if (pasted && pasted.trim().length >= 20) {
+                        e.preventDefault();
+                        const trimmed = pasted.trim();
+                        if (!detectWalletPasteMistake(trimmed)) {
+                          setManualWalletInput(trimmed);
+                        }
+                        void bindWalletValue(trimmed);
+                      }
+                    }}
+                    placeholder="Or paste public address here (auto-binds)"
+                    className="min-w-0 flex-1 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-600 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                  <button
+                    type="submit"
+                    disabled={loading || !manualWalletInput.trim()}
+                    className="min-h-[38px] shrink-0 rounded-lg bg-slate-900 px-3 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
+                  >
+                    Bind
+                  </button>
+                </form>
+
+                <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  Safety rule: Only paste a public <strong>Receive / Deposit</strong> address — never your 12/24 secret words or private key.
+                </p>
+
+                {detectedWalletPreview && !walletSavedBanner && (
+                  <p
+                    className={`mt-1.5 text-[11px] font-medium ${
+                      detectedWalletPreview.valid
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : detectedWalletPreview.danger
+                          ? 'text-red-700 dark:text-red-400'
+                          : 'text-amber-700 dark:text-amber-400'
+                    }`}
+                  >
+                    {detectedWalletPreview.label}
+                  </p>
+                )}
+
+                {walletSavedBanner && (
+                  <div className="mt-2.5 flex items-start gap-2 rounded-lg border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/50 dark:text-emerald-200">
+                    <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700 dark:text-emerald-400" />
+                    <span className="break-all">Bound! {walletSavedBanner}</span>
+                  </div>
+                )}
+
+                {boundDestinations.length > 0 && (
+                  <div className="mt-2.5 space-y-1.5 border-t border-slate-100 pt-2 dark:border-slate-800">
+                    <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+                      Your saved TRC-20 / Bitcoin / exchange wallets:
+                    </div>
+                    {boundDestinations.map((dest) => (
+                      <div
+                        key={dest.id}
+                        className="flex flex-wrap items-center justify-between gap-2 rounded bg-slate-50 px-2.5 py-1.5 text-[11px] dark:bg-slate-950"
                       >
-                        {lnk.label}
-                        <ExternalLink className="h-3 w-3" />
-                      </a>
+                        <div className="min-w-0">
+                          <span className="font-medium text-slate-800 dark:text-slate-200">
+                            {dest.label || dest.appName} · {dest.asset} ({dest.network.replace('_', ' ')})
+                          </span>
+                          <div className="font-mono text-[10px] text-slate-600 dark:text-slate-400">
+                            {maskCryptoAddress(dest.address)}
+                            {dest.memoTag ? ` · Memo: ${dest.memoTag}` : ''}
+                          </div>
+                        </div>
+                        {confirmRemoveDestId === dest.id ? (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              disabled={removingDestId === dest.id}
+                              onClick={() => handleRemoveBoundDestination(dest.id)}
+                              className="rounded bg-red-600 px-2 py-1 text-[10px] font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                            >
+                              {removingDestId === dest.id ? 'Removing...' : 'Confirm'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmRemoveDestId(null)}
+                              className="rounded border border-slate-300 px-2 py-1 text-[10px] font-semibold text-slate-700 dark:border-slate-600 dark:text-slate-300"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmRemoveDestId(dest.id)}
+                            aria-label={`Remove ${dest.label || dest.appName}`}
+                            className="inline-flex min-h-[28px] items-center gap-1 rounded px-1.5 text-[10px] font-semibold text-slate-500 hover:bg-red-50 hover:text-red-700 dark:text-slate-400 dark:hover:bg-red-950/40 dark:hover:text-red-300"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            Remove
+                          </button>
+                        )}
+                      </div>
                     ))}
                   </div>
                 )}
+              </div>
+
+              {/* Optional advanced browser verification (hidden by default so beginners aren't pressured to install apps) */}
+              <div className="pt-0.5">
+                <button
+                  type="button"
+                  onClick={() => setShowBrowserVerify((v) => !v)}
+                  className="text-[11px] font-semibold text-slate-600 underline-offset-2 hover:text-emerald-800 hover:underline dark:text-slate-400 dark:hover:text-emerald-300"
+                >
+                  {showBrowserVerify
+                    ? 'Hide advanced browser verification'
+                    : 'Optional: Already have MetaMask / Trust / Coinbase? Verify signature'}
+                </button>
+
+                {showBrowserVerify && (
+                  <div className="mt-2 rounded-lg border border-slate-200 bg-white p-3 dark:border-slate-700 dark:bg-slate-900">
+                    {hasInjectedWallet ? (
+                      <button
+                        type="button"
+                        disabled={loading}
+                        onClick={handleConnectAndVerifyWallet}
+                        className="flex min-h-[42px] w-full items-center justify-center gap-2 rounded-lg border border-emerald-700 bg-white px-4 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50 dark:border-emerald-600 dark:bg-slate-900 dark:text-emerald-300"
+                      >
+                        <Wallet className="h-4 w-4" />
+                        {currentUser.walletVerified ? 'Re-Verify Wallet Automatically' : 'Verify Wallet Automatically'}
+                      </button>
+                    ) : (
+                      <div className="space-y-2">
+                        {activeWalletDeepLinks.length > 0 ? (
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+                            {activeWalletDeepLinks.map((lnk) => (
+                              <a
+                                key={lnk.label}
+                                href={lnk.href}
+                                rel="noopener noreferrer"
+                                onClick={() => setWalletWaiting(true)}
+                                className="inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-emerald-700 bg-white px-3 py-2 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 dark:border-emerald-600 dark:bg-slate-900 dark:text-emerald-300"
+                              >
+                                <span>{lnk.label}</span>
+                                <ExternalLink className="h-3.5 w-3.5 shrink-0" />
+                              </a>
+                            ))}
+                          </div>
+                        ) : (
+                          <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                            {walletBridgeLoading
+                              ? 'Preparing browser verify link...'
+                              : 'No extra app needed — your active wallet and 1-tap bind card above already work completely.'}
+                          </p>
+                        )}
+                        <div className="flex flex-wrap items-center gap-2">
+                          {walletBridge?.connectUrl && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard
+                                  ?.writeText(walletBridge.connectUrl)
+                                  .then(() => {
+                                    setCopiedWalletLink(true);
+                                    setWalletWaiting(true);
+                                    setTimeout(() => setCopiedWalletLink(false), 2000);
+                                  })
+                                  .catch(() => undefined);
+                              }}
+                              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1 text-xs font-semibold text-slate-800 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+                            >
+                              {copiedWalletLink ? <Check className="h-3.5 w-3.5 text-emerald-700" /> : <Copy className="h-3.5 w-3.5" />}
+                              {copiedWalletLink ? 'Link Copied' : 'Copy Browser Link'}
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={walletBridgeLoading}
+                            onClick={handleRefreshWalletBridge}
+                            className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 py-1 text-xs font-semibold text-emerald-800 hover:bg-emerald-50 disabled:opacity-50 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-300"
+                          >
+                            <RefreshCw className={`h-3.5 w-3.5 ${walletBridgeLoading ? 'animate-spin' : ''}`} />
+                            {walletBridge?.connectUrl ? 'Check Status' : 'Get Browser Link'}
+                          </button>
+                        </div>
+                        {walletWaiting && !currentUser.walletVerified && (
+                          <p className="rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-[11px] font-medium text-sky-900 dark:border-sky-800 dark:bg-sky-950/40 dark:text-sky-200">
+                            Waiting for your signature in the wallet browser — this screen updates automatically when you return.
+                          </p>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Verification Level (KYC Tier)
+              <label className="block text-xs font-semibold text-slate-800 dark:text-slate-200">
+                Your Account Level (KYC)
               </label>
+              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                Pick <strong>Ready to Trade</strong> to buy &amp; sell right away. You do not need to finish everything before starting.
+              </p>
               <div className="mt-2 grid grid-cols-3 gap-2">
-                {([0, 1] as const).map((tier) => (
+                {(
+                  [
+                    { tier: 0 as const, title: 'Basic', sub: 'Browse only' },
+                    { tier: 1 as const, title: 'Ready to Trade', sub: 'Buy & Sell' },
+                  ]
+                ).map((item) => (
                   <button
-                    key={tier}
+                    key={item.tier}
                     type="button"
                     disabled={loading}
-                    onClick={() => handleUpdateSecurity({ kycTier: tier })}
-                    className={`min-h-[44px] rounded-lg border px-3 py-2 text-xs font-medium transition-colors ${
-                      currentUser.kycTier === tier
+                    onClick={() => handleUpdateSecurity({ kycTier: item.tier })}
+                    className={`flex min-h-[54px] flex-col items-center justify-center rounded-lg border px-2 py-2 text-center transition-colors ${
+                      currentUser.kycTier === item.tier
                         ? 'border-emerald-700 bg-emerald-700 text-white'
                         : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
                     }`}
                   >
-                    Tier {tier}
+                    <span className="text-xs font-semibold leading-tight">{item.title}</span>
+                    <span className={`text-[10px] ${currentUser.kycTier === item.tier ? 'text-emerald-100' : 'text-slate-500 dark:text-slate-400'}`}>
+                      {item.sub}
+                    </span>
                   </button>
                 ))}
                 <div
-                  className={`flex min-h-[44px] items-center justify-center rounded-lg border px-3 py-2 text-xs font-medium ${
+                  className={`flex min-h-[54px] flex-col items-center justify-center rounded-lg border px-2 py-2 text-center ${
                     currentUser.kycTier === 2
                       ? 'border-emerald-700 bg-emerald-700 text-white'
                       : 'border-slate-200 bg-slate-100 text-slate-500 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-400'
                   }`}
                 >
-                  {currentUser.kycTier === 2 ? 'Tier 2 Verified' : 'Tier 2 (Admin Only)'}
+                  <span className="text-xs font-semibold leading-tight">
+                    {currentUser.kycTier === 2 ? 'Trusted Pro' : 'Trusted Pro'}
+                  </span>
+                  <span className={`text-[10px] ${currentUser.kycTier === 2 ? 'text-emerald-100' : 'text-slate-400'}`}>
+                    {currentUser.kycTier === 2 ? 'Verified' : 'Admin approves'}
+                  </span>
                 </div>
               </div>
-              <p className="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-                Level 1 unlocks Buy &amp; Sell right away. Level 2 merchant badges are approved by Admin.
-              </p>
             </div>
 
             <div className="rounded-lg border border-emerald-200 bg-emerald-50/60 p-3 text-xs text-emerald-950 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-200">
@@ -1237,9 +1857,24 @@ export const AuthModal: React.FC<AuthModalProps> = ({
             {tab === 'login' ? (
               <form onSubmit={handleLogin} className="mt-4 space-y-3">
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    Email or Ethiopian Phone (+251...)
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Email or Ethiopian Phone (+251...)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab('recover');
+                        setLookupInput(identifier);
+                        autoLookedUpRef.current = false;
+                        setError(null);
+                        setNotice(null);
+                      }}
+                      className="text-[11px] font-semibold text-emerald-700 hover:underline dark:text-emerald-400"
+                    >
+                      Forgot email / phone?
+                    </button>
+                  </div>
                   <input
                     type="text"
                     required
@@ -1250,9 +1885,24 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    Password
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Password
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab('recover');
+                        setLookupInput(identifier);
+                        autoLookedUpRef.current = false;
+                        setError(null);
+                        setNotice(null);
+                      }}
+                      className="text-[11px] font-semibold text-emerald-700 hover:underline dark:text-emerald-400"
+                    >
+                      Forgot password?
+                    </button>
+                  </div>
                   <input
                     type="password"
                     required
@@ -1269,23 +1919,37 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   <KeyRound className="h-4 w-4" />
                   {loading ? 'Verifying...' : 'Sign In Securely'}
                 </button>
-                <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+                <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2">
                   <button
                     type="button"
                     onClick={() => {
                       setTab('recover');
                       setLookupInput(identifier);
+                      autoLookedUpRef.current = false;
                       setError(null);
                       setNotice(null);
                     }}
-                    className="font-semibold text-emerald-700 hover:underline dark:text-emerald-400"
+                    className="inline-flex min-h-[38px] items-center justify-center rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-300"
                   >
-                    Forgot email, phone, or password?
+                    Forgot Email / Phone?
                   </button>
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                    You stay signed in until you sign out.
-                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTab('recover');
+                      setLookupInput(identifier);
+                      autoLookedUpRef.current = false;
+                      setError(null);
+                      setNotice(null);
+                    }}
+                    className="inline-flex min-h-[38px] items-center justify-center rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/50 dark:text-slate-200"
+                  >
+                    Forgot Password?
+                  </button>
                 </div>
+                <p className="text-center text-[11px] text-slate-500 dark:text-slate-400">
+                  You stay signed in permanently until you tap Sign Out.
+                </p>
               </form>
             ) : tab === 'recover' ? (
               <div className="mt-4 space-y-4">
@@ -1540,6 +2204,25 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   </div>
                 )}
 
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs dark:border-emerald-900/60 dark:bg-emerald-950/30">
+                  <span className="text-emerald-950 dark:text-emerald-100">
+                    Already registered before?
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTab('recover');
+                      setLookupInput(identifier);
+                      autoLookedUpRef.current = false;
+                      setError(null);
+                      setNotice(null);
+                    }}
+                    className="font-semibold text-emerald-800 underline underline-offset-2 hover:text-emerald-950 dark:text-emerald-300"
+                  >
+                    Forgot email or password?
+                  </button>
+                </div>
+
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
                     Your Name
@@ -1554,9 +2237,24 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    Phone Number or Email
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Phone Number or Email
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab('recover');
+                        setLookupInput(identifier);
+                        autoLookedUpRef.current = false;
+                        setError(null);
+                        setNotice(null);
+                      }}
+                      className="text-[11px] font-semibold text-emerald-700 hover:underline dark:text-emerald-400"
+                    >
+                      Forgot email / phone?
+                    </button>
+                  </div>
                   <input
                     type="text"
                     required
@@ -1567,9 +2265,24 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    Password (at least 8 characters)
-                  </label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Password (at least 8 characters)
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab('recover');
+                        setLookupInput(identifier);
+                        autoLookedUpRef.current = false;
+                        setError(null);
+                        setNotice(null);
+                      }}
+                      className="text-[11px] font-semibold text-emerald-700 hover:underline dark:text-emerald-400"
+                    >
+                      Forgot password?
+                    </button>
+                  </div>
                   <input
                     type="password"
                     required
@@ -1651,6 +2364,34 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   <UserPlus className="h-4 w-4" />
                   {loading ? 'Creating account...' : 'Create Free Account'}
                 </button>
+                <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTab('recover');
+                      setLookupInput(identifier);
+                      autoLookedUpRef.current = false;
+                      setError(null);
+                      setNotice(null);
+                    }}
+                    className="inline-flex min-h-[40px] items-center justify-center rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-1.5 text-xs font-semibold text-emerald-800 hover:bg-emerald-100 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-300"
+                  >
+                    Forgot Email / Phone?
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTab('recover');
+                      setLookupInput(identifier);
+                      autoLookedUpRef.current = false;
+                      setError(null);
+                      setNotice(null);
+                    }}
+                    className="inline-flex min-h-[40px] items-center justify-center rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800/50 dark:text-slate-200"
+                  >
+                    Forgot Password?
+                  </button>
+                </div>
               </form>
             )}
 

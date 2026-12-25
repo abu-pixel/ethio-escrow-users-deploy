@@ -38,6 +38,7 @@ function createIdempotencyKey(): string {
 }
 
 export interface ApiErrorMeta {
+  code?: string;
   recoverableEmptyAccount?: boolean;
   canRecoverAccount?: boolean;
   matchedAccountStage?: string;
@@ -49,11 +50,13 @@ export interface ApiErrorMeta {
 
 export class ApiError extends Error {
   status?: number;
+  code?: string;
   meta?: ApiErrorMeta;
   constructor(message: string, status?: number, meta?: ApiErrorMeta) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.code = meta?.code;
     this.meta = meta;
   }
 }
@@ -149,6 +152,7 @@ async function requestJson<T>(
           res.status,
           parsed
             ? {
+                code: parsed.code,
                 recoverableEmptyAccount: parsed.recoverableEmptyAccount,
                 canRecoverAccount: parsed.canRecoverAccount,
                 matchedAccountStage: parsed.matchedAccountStage,
@@ -373,6 +377,7 @@ export const escrowApi = {
       user: UserProfile;
       claimableBalances: Partial<Record<CurrencyCode, number>>;
       withdrawals: WithdrawalItem[];
+      refreshedToken?: string;
     }>('/api/auth/me', { token }),
 
   deleteAccount: (token: string) =>
@@ -716,6 +721,27 @@ export const escrowApi = {
       method: 'POST',
       token,
       body: payload,
+    }),
+
+  startWalletLink: (token: string) =>
+    requestJson<{
+      ticket: string;
+      connectUrl: string;
+      isPublicHttps: boolean;
+      expiresInSeconds: number;
+      deepLinks: { metamask: string; trust: string; coinbase: string } | null;
+    }>('/api/auth/wallet-link/start', {
+      method: 'POST',
+      token,
+    }),
+
+  getWalletLinkStatus: (token: string) =>
+    requestJson<{
+      walletVerified: boolean;
+      walletAddress: string;
+      user: UserProfile;
+    }>('/api/auth/wallet-link/status', {
+      token,
     }),
 
   submitSmsReceipt: (

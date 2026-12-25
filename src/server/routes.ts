@@ -64,6 +64,15 @@ import {
   verifyTelegramWebhookSecret,
 } from './telegram.ts';
 import {
+  buildWalletDeepLinks,
+  buildWalletLinkMessage,
+  createWalletLinkTicket,
+  isWalletTicketUsed,
+  markWalletTicketUsed,
+  resolvePublicServerOrigin,
+  verifyWalletLinkTicket,
+} from './walletBridge.ts';
+import {
   addLinkedDestination,
   adjustP2POfferLiquidity,
   allocateOnchainId,
@@ -131,6 +140,7 @@ import {
   recordSmsBridgeEvent,
   recordUserActivity,
   releaseAbandonedDeviceSetup,
+  reserveP2POfferLiquidity,
   removeAdminPasskey,
   removeLinkedDestination,
   revokeAdminSession,
@@ -149,6 +159,7 @@ import {
   withEscrowLock,
 } from './store.ts';
 import {
+  detectWalletPasteMistake,
   extractCryptoPayloadFromScanOrPaste,
   isAssetCompatibleWithNetwork,
   maskCryptoAddress,
@@ -1325,10 +1336,13 @@ apiRouter.post('/auth/sandbox', authRateLimiter, async (req, res) => {
 apiRouter.get('/auth/me', requireAuth, (req: AuthedRequest, res) => {
   const user = findUserById(req.user!.userId);
   if (!user) return res.status(404).json({ error: 'User not found' });
+  const remainingSeconds = (req.user?.exp || 0) - Math.floor(Date.now() / 1000);
+  const refreshedToken = remainingSeconds < 60 * 60 * 24 * 89 ? signAuthToken(user) : undefined;
   return res.json({
     user: sanitizeUser(user, true),
     claimableBalances: getClaimableBalances(user.id),
     withdrawals: listWithdrawals(user.id),
+    ...(refreshedToken ? { refreshedToken } : {}),
   });
 });
 
@@ -1372,7 +1386,7 @@ const KycPinSchema = z.object({
   kycTier: z.union([z.literal(0), z.literal(1)]).optional(),
   enablePin: z.string().regex(/^\d{6}$/).optional(),
   disablePin: z.boolean().optional(),
-  walletAddress: z.string().regex(/^0x[a-fA-F0-9]{40}$/).optional(),
+  walletAddress: z.string().min(10).max(300).optional(),
   receivingRails: z
     .object({
       telebirr: z.string().max(80).optional(),
@@ -1442,11 +1456,33 @@ apiRouter.post('/auth/security', requireAuth, async (req: AuthedRequest, res) =>
       }
     : user.supportProfile;
 
-  // Enforce global One-Person uniqueness on wallet, Telebirr/bank numbers, phone, and ID document
+  let normalizedEvmWallet: string | undefined;
+  if (parsed.data.walletAddress !== undefined) {
+    const mistake = detectWalletPasteMistake(parsed.data.walletAddress);
+    if (mistake) {
+      return res.status(400).json({ error: mistake.message });
+    }
+    const extracted = extractCryptoPayloadFromScanOrPaste(parsed.data.walletAddress);
+    if (!extracted || !/^0x[a-fA-F0-9]{40}$/.test(extracted.address)) {
+      return res.status(400).json({
+        error:
+          'We could not find a valid 0x wallet address in what you pasted. Copy just your 0x... address and try again (or use TRC-20 / Bitcoin directly from the Bind Wallet card).',
+      });
+    }
+    const evmCheck = validateAndNormalizeCryptoAddress(extracted.address, 'ETHEREUM');
+    if (!evmCheck.valid || !evmCheck.normalizedAddress) {
+      return res.status(400).json({
+        error: evmCheck.reason || 'That 0x wallet address is invalid. Please copy it again.',
+      });
+    }
+    normalizedEvmWallet = evmCheck.normalizedAddress;
+  }
+
+  // Enforce global One-Person uniqueness on wallet (primary + linkedDestinations), Telebirr/bank numbers, phone, and ID document
   const profileConflict = checkOnePersonConflict({
     users: listAllUsers(),
     excludeUserId: user.id,
-    walletAddress: parsed.data.walletAddress,
+    walletAddress: normalizedEvmWallet,
     receivingRails: parsed.data.receivingRails ? nextRails : undefined,
     phoneNumber: parsed.data.supportProfile?.phoneNumber,
     supportProfile: parsed.data.supportProfile ? nextSupportProfile : undefined,
@@ -1468,9 +1504,33 @@ apiRouter.post('/auth/security', requireAuth, async (req: AuthedRequest, res) =>
       onePersonLock: true,
     });
   }
+  if (normalizedEvmWallet) {
+    const crossOwner = findGlobalAddressOwner(normalizedEvmWallet, 'ETHEREUM');
+    if (crossOwner && crossOwner.ownerUserId !== user.id) {
+      await recordSecurityEvent({
+        severity: 'HIGH',
+        type: 'CROSS_USER_ADDRESS_COLLISION_BLOCKED',
+        ipAddress: getRequestIp(req),
+        userId: user.id,
+        deviceFingerprintHash: getDeviceFingerprintHash(req),
+        path: req.originalUrl,
+        details: `Blocked attempt by ${user.fullName} to bind an EVM address already linked to ${crossOwner.ownerName}.`,
+        actionTaken: 'BLOCKED',
+      });
+      return res.status(409).json({
+        error:
+          'This crypto wallet address is already linked to another Ethio-Escrow account. One person may only have one account.',
+        reasonCode: 'DUPLICATE_WALLET',
+        onePersonLock: true,
+      });
+    }
+  }
 
-  if (parsed.data.walletAddress) {
-    user.walletAddress = parsed.data.walletAddress;
+  if (normalizedEvmWallet) {
+    if (user.walletAddress?.toLowerCase() !== normalizedEvmWallet.toLowerCase()) {
+      user.walletVerified = false;
+    }
+    user.walletAddress = normalizedEvmWallet;
   }
   if (parsed.data.receivingRails) {
     user.receivingRails = nextRails;
@@ -1591,12 +1651,20 @@ const CreateOfferSchema = z.object({
   side: z.enum(['BUY_CRYPTO', 'SELL_CRYPTO']),
   cryptoAsset: z.enum(['USDT', 'USDC', 'ETH', 'BTC']),
   chain: z.enum(['Polygon', 'Arbitrum', 'Tron TRC-20', 'Ethereum', 'BSC']),
-  priceEtbPerUnit: z.number().finite().positive(),
-  minEtb: z.number().finite().positive(),
-  maxEtb: z.number().finite().positive(),
-  availableCrypto: z.number().finite().positive(),
+  priceEtbPerUnit: z.number().finite().positive().max(100_000_000),
+  minEtb: z.number().finite().positive().max(100_000_000_000),
+  maxEtb: z.number().finite().positive().max(100_000_000_000),
+  availableCrypto: z.number().finite().positive().max(100_000_000),
   paymentMethods: z.array(z.enum(PAYMENT_RAILS)).min(1).max(12),
 });
+
+function generateUniqueEscrowId(prefix: string): string {
+  for (let i = 0; i < 20; i += 1) {
+    const candidate = `${prefix}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    if (!findEscrowById(candidate)) return candidate;
+  }
+  return `${prefix}-${crypto.randomUUID().slice(0, 8).toUpperCase()}`;
+}
 
 apiRouter.post(
   '/p2p/offers',
@@ -1617,13 +1685,28 @@ apiRouter.post(
     if (parsed.data.minEtb > parsed.data.maxEtb) {
       return res.status(400).json({ error: 'Minimum ETB limit cannot exceed maximum ETB limit.' });
     }
+    const maxOfferEtb = parsed.data.availableCrypto * parsed.data.priceEtbPerUnit;
+    if (maxOfferEtb + 0.01 < parsed.data.minEtb) {
+      return res.status(400).json({
+        error: 'Total offer value must be at least as large as your Minimum ETB limit so buyers can actually place orders.',
+      });
+    }
+
+    const userTrades = listEscrowsForUser(user.id).filter(
+      (e) => e.status === 'COMPLETED' || e.status === 'REFUNDED' || e.status === 'CANCELLED'
+    );
+    const completedTradesCount = userTrades.filter((e) => e.status === 'COMPLETED').length;
+    const realCompletionRate =
+      userTrades.length > 0
+        ? Number(((completedTradesCount / userTrades.length) * 100).toFixed(1))
+        : 100;
 
     const offer = await createP2POffer({
-      id: 'p2p-offer-' + crypto.randomUUID().slice(0, 6),
+      id: 'p2p-offer-' + crypto.randomUUID().slice(0, 8),
       merchantId: user.id,
       merchantName: user.fullName,
-      completionRate: user.completedCount > 0 ? 99.5 : 100,
-      completedTrades: user.completedCount,
+      completionRate: realCompletionRate,
+      completedTrades: Math.max(user.completedCount, completedTradesCount),
       avgReleaseMinutes: 5,
       side: parsed.data.side,
       cryptoAsset: parsed.data.cryptoAsset,
@@ -1698,7 +1781,7 @@ apiRouter.delete(
 
 const CreateP2POrderSchema = z.object({
   offerId: z.string().min(3),
-  cryptoAmount: z.number().finite().positive(),
+  cryptoAmount: z.number().finite().positive().max(100_000_000),
   paymentRail: z.enum(PAYMENT_RAILS),
   settlementMode: z.enum(['DIRECT_P2P', 'OPERATOR_HOLDING']).optional(),
 });
@@ -1791,7 +1874,7 @@ apiRouter.post(
     });
 
     const now = new Date().toISOString();
-    const escrowId = 'ESC-P2P-' + crypto.randomInt(1000, 9999);
+    const escrowId = generateUniqueEscrowId('ESC-P2P');
     const etbPaymentMemo = buildEtbPaymentMemo(escrowId);
 
     const sellerUser = findUserById(sellerId);
@@ -1855,15 +1938,23 @@ apiRouter.post(
       ],
     };
 
-    await adjustP2POfferLiquidity(offer.id, -parsed.data.cryptoAmount);
-    recordUserActivity(
-      actor,
-      'P2P_ORDER_CREATED',
-      `Started ${offer.side === 'SELL_CRYPTO' ? 'Buy' : 'Sell'} trade: ${parsed.data.cryptoAmount} ${offer.cryptoAsset} (${fiatEtb.toLocaleString()} ETB)`,
-      getRequestIp(req)
-    );
-    await updateUser(actor);
-    await saveEscrow(order);
+    const reserved = await reserveP2POfferLiquidity(offer.id, parsed.data.cryptoAmount);
+    if (!reserved.ok) {
+      return res.status(409).json({ error: 'Requested amount exceeds available merchant liquidity right now.' });
+    }
+    try {
+      await saveEscrow(order);
+      recordUserActivity(
+        actor,
+        'P2P_ORDER_CREATED',
+        `Started ${offer.side === 'SELL_CRYPTO' ? 'Buy' : 'Sell'} trade: ${parsed.data.cryptoAmount} ${offer.cryptoAsset} (${fiatEtb.toLocaleString()} ETB)`,
+        getRequestIp(req)
+      );
+      await updateUser(actor);
+    } catch (err) {
+      await adjustP2POfferLiquidity(offer.id, parsed.data.cryptoAmount);
+      throw err;
+    }
 
     return res.status(201).json({ escrow: order });
   }
@@ -1893,7 +1984,7 @@ const CreateEscrowSchema = z.object({
   title: z.string().min(4).max(120),
   terms: z.record(z.string(), z.string().max(500)),
   currency: z.enum(CURRENCIES),
-  amount: z.number().finite().positive(),
+  amount: z.number().finite().positive().max(100_000_000),
   paymentRail: z.enum(PAYMENT_RAILS).default('TELEBIRR'),
   settlementMode: z.enum(['DIRECT_P2P', 'OPERATOR_HOLDING']).optional(),
   expiresInHours: z.number().int().min(1).max(2160).default(72),
@@ -1919,6 +2010,18 @@ apiRouter.post(
     }
     if (actor.id === counterparty.id) {
       return res.status(400).json({ error: 'Self-escrow is prohibited.' });
+    }
+    if (
+      areLikelySamePerson(
+        actor,
+        counterparty,
+        getDeviceFingerprintHash(req),
+        getDeviceDnaHashFromRequest(req)
+      )
+    ) {
+      return res.status(403).json({
+        error: 'Trade blocked: Both accounts appear to belong to the same person or device.',
+      });
     }
     if (counterparty.isBanned) {
       return res.status(403).json({ error: 'Cannot create an escrow with a banned account.' });
@@ -1956,7 +2059,7 @@ apiRouter.post(
     });
 
     const now = new Date().toISOString();
-    const escrowId = 'ESC-' + new Date().getFullYear() + '-' + crypto.randomInt(1000, 9999);
+    const escrowId = generateUniqueEscrowId(`ESC-${new Date().getFullYear()}`);
     const canImmediatelyFund =
       parsed.data.fundImmediately &&
       ((parsed.data.nicheCategory !== 'P2P_CRYPTO_EXCHANGE' && actor.id === buyer.id) ||
@@ -2088,12 +2191,15 @@ apiRouter.post(
           if (actor.id !== requiredProver) {
             throw new Error(isP2P ? 'ONLY_BUYER_MARKS_FIAT_PAID' : 'ONLY_SELLER_SUBMITS_WORK_PROOF');
           }
-          if (!proofReference || proofReference.trim().length < 3) {
+          if (!proofReference || proofReference.trim().length < 4) {
             throw new Error('PROOF_REF_REQUIRED');
           }
           const parsedSms = extractReferenceFromEthiopianSms(proofReference);
-          const cleanRef = parsedSms.reference || proofReference.trim();
-          if (isP2P && isProofReferenceUsedElsewhere(cleanRef, current.id)) {
+          const cleanRef = (parsedSms.reference || proofReference).replace(/[\r\n\t\x00-\x1f]/g, ' ').trim();
+          if (cleanRef.length < 4) {
+            throw new Error('PROOF_REF_REQUIRED');
+          }
+          if ((isP2P || current.currency === 'ETB') && isProofReferenceUsedElsewhere(cleanRef, current.id)) {
             throw new Error('DUPLICATE_REFERENCE');
           }
           current.status = 'PROOF_SUBMITTED';
@@ -2180,7 +2286,8 @@ apiRouter.post(
             }
             if (
               current.settlementMode === 'OPERATOR_HOLDING' &&
-              current.operatorHoldingStage === 'HELD_BY_OPERATOR'
+              (current.operatorHoldingStage === 'HELD_BY_OPERATOR' ||
+                current.operatorHoldingStage === 'DISPATCHED_TO_RECIPIENT')
             ) {
               throw new Error('HOLDING_REQUIRES_ADMIN_REFUND');
             }
@@ -2398,6 +2505,14 @@ apiRouter.post(
         const current = findEscrowById(req.params.id);
         if (!current) throw new Error('NOT_FOUND');
         if (current.buyerId === arbitrator.id || current.sellerId === arbitrator.id) {
+          throw new Error('CONFLICT_OF_INTEREST');
+        }
+        const buyerProfile = findUserById(current.buyerId);
+        const sellerProfile = findUserById(current.sellerId);
+        if (
+          areLikelySamePerson(arbitrator, buyerProfile) ||
+          areLikelySamePerson(arbitrator, sellerProfile)
+        ) {
           throw new Error('CONFLICT_OF_INTEREST');
         }
         if (current.status !== 'DISPUTED') throw new Error('INVALID_STATE');
@@ -2674,10 +2789,27 @@ apiRouter.post(
       });
     }
 
+    const mistake = detectWalletPasteMistake(rawScannedOrPasted);
+    if (mistake) {
+      return res.status(400).json({ error: mistake.message });
+    }
+
     const extracted = extractCryptoPayloadFromScanOrPaste(rawScannedOrPasted);
     if (!extracted) {
       return res.status(400).json({
         error: 'Could not extract a valid crypto receiver address from the scanned QR code or pasted payload.',
+      });
+    }
+    if (
+      extracted.detectedNetwork &&
+      extracted.detectedNetwork !== network &&
+      !(
+        CRYPTO_NETWORK_CATALOG.find((n) => n.id === extracted.detectedNetwork)?.isEvm &&
+        CRYPTO_NETWORK_CATALOG.find((n) => n.id === network)?.isEvm
+      )
+    ) {
+      return res.status(400).json({
+        error: `This address looks like ${extracted.detectedNetwork.replace('_', ' ')}, not ${network.replace('_', ' ')}. Choose the matching network to avoid losing funds.`,
       });
     }
     const validation = validateAndNormalizeCryptoAddress(extracted.address, network);
@@ -2696,6 +2828,15 @@ apiRouter.post(
       if (!isEvmNetwork || !parsed.data.signature || !parsed.data.challengeMessage) {
         return res.status(400).json({
           error: 'Web3 wallet cryptographic signature and challenge message are required.',
+        });
+      }
+      const lowerChallenge = parsed.data.challengeMessage.toLowerCase();
+      if (
+        !parsed.data.challengeMessage.includes(actor.id) ||
+        !lowerChallenge.includes(normalizedAddress.toLowerCase())
+      ) {
+        return res.status(400).json({
+          error: 'Signature challenge message does not match your account and wallet address.',
         });
       }
       try {
@@ -2732,6 +2873,11 @@ apiRouter.post(
       });
     }
 
+    const safeMemo = (memoTag?.trim() || extracted.memoTag || '')
+      .replace(/[\r\n\t\x00-\x1f]/g, '')
+      .trim()
+      .slice(0, 120);
+
     const record: LinkedCryptoDestinationRecord = {
       id: 'dst_' + crypto.randomUUID().slice(0, 10),
       userId: actor.id,
@@ -2742,7 +2888,7 @@ apiRouter.post(
       asset,
       address: normalizedAddress,
       maskedAddress: maskCryptoAddress(normalizedAddress),
-      memoTag: memoTag?.trim() || extracted.memoTag || undefined,
+      memoTag: safeMemo || undefined,
       verificationMethod,
       createdAt: new Date().toISOString(),
     };
@@ -3119,6 +3265,10 @@ apiRouter.post(
         const isArbOnDispute = actor.role === 'ARBITRATOR' && current.status === 'DISPUTED';
         if (!isParty && !isArbOnDispute) throw new Error('FORBIDDEN');
 
+        if ((current.messages || []).length >= 500) {
+          throw new Error('MESSAGE_LIMIT');
+        }
+        const scamWarning = detectScamChatWarning(parsed.data.body) || undefined;
         const msg = {
           id: 'msg-' + crypto.randomUUID().slice(0, 8),
           escrowId: current.id,
@@ -3126,6 +3276,7 @@ apiRouter.post(
           senderName: actor.fullName,
           senderRole: actor.role,
           body: parsed.data.body.trim(),
+          scamWarning,
           createdAt: new Date().toISOString(),
         };
         current.messages = [...(current.messages || []), msg];
@@ -3139,6 +3290,7 @@ apiRouter.post(
       const code = err instanceof Error ? err.message : 'UNKNOWN';
       if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });
       if (code === 'FORBIDDEN') return res.status(403).json({ error: 'Not authorized to message in this escrow.' });
+      if (code === 'MESSAGE_LIMIT') return res.status(429).json({ error: 'Message limit reached for this trade. Contact Support if needed.' });
       return res.status(500).json({ error: 'Unable to send message.' });
     }
   }
@@ -3232,6 +3384,10 @@ apiRouter.post(
         }
 
         const targetUserId = actor.id === current.buyerId ? current.sellerId : current.buyerId;
+        const targetUser = findUserById(targetUserId);
+        if (areLikelySamePerson(actor, targetUser)) {
+          throw new Error('SELF_RATING_BLOCKED');
+        }
         const now = new Date().toISOString();
         current.ratings = [
           ...(current.ratings || []),
@@ -3255,6 +3411,7 @@ apiRouter.post(
       if (code === 'FORBIDDEN') return res.status(403).json({ error: 'Not a party to this escrow.' });
       if (code === 'INVALID_STATE') return res.status(409).json({ error: 'Ratings are enabled only after COMPLETED.' });
       if (code === 'ALREADY_RATED') return res.status(409).json({ error: 'You have already rated this trade.' });
+      if (code === 'SELF_RATING_BLOCKED') return res.status(403).json({ error: 'Ratings between linked accounts are blocked to keep reviews fair.' });
       return res.status(500).json({ error: 'Unable to submit rating.' });
     }
   }
@@ -3283,23 +3440,61 @@ apiRouter.post(
     }
     const user = findUserById(req.user!.userId);
     if (!user) return res.status(404).json({ error: 'User not found.' });
+    if (user.isBanned) return res.status(403).json({ error: 'Account is suspended.' });
 
-    const checksummed = getAddress(parsed.data.walletAddress);
+    const evmCheck = validateAndNormalizeCryptoAddress(parsed.data.walletAddress, 'ETHEREUM');
+    if (!evmCheck.valid || !evmCheck.normalizedAddress) {
+      return res.status(400).json({ error: evmCheck.reason || 'Invalid wallet address.' });
+    }
+    const checksummed = evmCheck.normalizedAddress;
     if (!parsed.data.message.includes(user.id) || !parsed.data.message.toLowerCase().includes(checksummed.toLowerCase())) {
       return res.status(400).json({ error: 'Wallet challenge message does not match your account.' });
+    }
+    const tsMatch = parsed.data.message.match(/Timestamp:\s*([^\n\r]+)/);
+    if (tsMatch) {
+      const parsedTs = Date.parse(tsMatch[1].trim());
+      if (!Number.isFinite(parsedTs) || Date.now() - parsedTs > 15 * 60 * 1000 || parsedTs - Date.now() > 5 * 60 * 1000) {
+        return res.status(400).json({ error: 'Wallet verification challenge expired. Please try again.' });
+      }
     }
 
     try {
       const valid = await verifyMessage({
-        address: checksummed,
+        address: checksummed as `0x${string}`,
         message: parsed.data.message,
         signature: parsed.data.signature as `0x${string}`,
       });
       if (!valid) {
         return res.status(401).json({ error: 'Wallet cryptographic signature check failed.' });
       }
+      const conflict = checkOnePersonConflict({
+        users: listAllUsers(),
+        excludeUserId: user.id,
+        walletAddress: checksummed,
+      });
+      const crossOwner = findGlobalAddressOwner(checksummed, 'ETHEREUM');
+      if (conflict || (crossOwner && crossOwner.ownerUserId !== user.id)) {
+        await recordSecurityEvent({
+          severity: 'HIGH',
+          type: 'CROSS_USER_ADDRESS_COLLISION_BLOCKED',
+          ipAddress: getRequestIp(req),
+          userId: user.id,
+          deviceFingerprintHash: getDeviceFingerprintHash(req),
+          path: req.originalUrl,
+          details: `Blocked attempt by ${user.fullName} to verify a wallet already linked to another account.`,
+          actionTaken: 'BLOCKED',
+        });
+        return res.status(409).json({
+          error:
+            conflict?.message ||
+            'This crypto wallet address is already linked to another Ethio-Escrow account. One person may only have one account.',
+          reasonCode: 'DUPLICATE_WALLET',
+          onePersonLock: true,
+        });
+      }
       user.walletAddress = checksummed;
       user.walletVerified = true;
+      recordUserActivity(user, 'WALLET_VERIFIED_BROWSER', `Verified wallet ${checksummed.slice(0, 6)}...${checksummed.slice(-4)}`, getRequestIp(req));
       await updateUser(user);
       return res.json({ user: sanitizeUser(user, true) });
     } catch {
@@ -3307,6 +3502,145 @@ apiRouter.post(
     }
   }
 );
+
+// --- Browser Wallet-Connect Bridge (fixes MetaMask ERR_CONNECTION_REFUSED in APK) ---
+apiRouter.post('/auth/wallet-link/start', requireAuth, (req: AuthedRequest, res: Response) => {
+  const user = findUserById(req.user!.userId);
+  if (!user) return res.status(404).json({ error: 'User not found.' });
+  if (user.isBanned) return res.status(403).json({ error: 'Account is suspended.' });
+
+  const { ticket, expiresInSeconds } = createWalletLinkTicket(user.id);
+  const { origin, isPublicHttps } = resolvePublicServerOrigin(req);
+  const connectUrl = origin ? `${origin}/connect-wallet?ticket=${encodeURIComponent(ticket)}` : '';
+
+  return res.json({
+    ticket,
+    connectUrl,
+    isPublicHttps,
+    expiresInSeconds,
+    deepLinks: connectUrl ? buildWalletDeepLinks(connectUrl) : null,
+  });
+});
+
+apiRouter.post('/auth/wallet-link/challenge', authRateLimiter, (req: Request, res: Response) => {
+  const schema = z.object({
+    ticket: z.string().min(20).max(500),
+    walletAddress: z.string().regex(/^0x[a-fA-F0-9]{40}$/),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid wallet connection link or address.' });
+  }
+  const payload = verifyWalletLinkTicket(parsed.data.ticket);
+  if (!payload || isWalletTicketUsed(payload.nonce)) {
+    return res.status(401).json({
+      error: 'This wallet link expired or was already used. Return to the app to get a fresh link.',
+    });
+  }
+  const evmCheck = validateAndNormalizeCryptoAddress(parsed.data.walletAddress, 'ETHEREUM');
+  if (!evmCheck.valid || !evmCheck.normalizedAddress) {
+    return res.status(400).json({ error: evmCheck.reason || 'Invalid wallet address.' });
+  }
+  const checksummed = evmCheck.normalizedAddress;
+  const message = buildWalletLinkMessage({
+    userId: payload.userId,
+    walletAddress: checksummed,
+    nonce: payload.nonce,
+  });
+  return res.json({ message, walletAddress: checksummed });
+});
+
+apiRouter.post('/auth/wallet-link/complete', authRateLimiter, async (req: Request, res: Response) => {
+  const schema = z.object({
+    ticket: z.string().min(20).max(500),
+    walletAddress: z.string().regex(/^0x[a-fA-F0-9]{40}$/),
+    signature: z.string().regex(/^0x[a-fA-F0-9]+$/),
+  });
+  const parsed = schema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Invalid wallet verification payload.' });
+  }
+  const payload = verifyWalletLinkTicket(parsed.data.ticket);
+  if (!payload || isWalletTicketUsed(payload.nonce)) {
+    return res.status(401).json({
+      error: 'This wallet link expired or was already used. Return to the app to get a fresh link.',
+    });
+  }
+
+  await syncStateFromRemoteIfStale(true);
+  const user = findUserById(payload.userId);
+  if (!user) return res.status(404).json({ error: 'Account not found.' });
+  if (user.isBanned) return res.status(403).json({ error: 'Account is suspended.' });
+
+  const evmCheck = validateAndNormalizeCryptoAddress(parsed.data.walletAddress, 'ETHEREUM');
+  if (!evmCheck.valid || !evmCheck.normalizedAddress) {
+    return res.status(400).json({ error: evmCheck.reason || 'Invalid wallet address.' });
+  }
+  const checksummed = evmCheck.normalizedAddress;
+  const message = buildWalletLinkMessage({
+    userId: payload.userId,
+    walletAddress: checksummed,
+    nonce: payload.nonce,
+  });
+
+  try {
+    const valid = await verifyMessage({
+      address: checksummed as `0x${string}`,
+      message,
+      signature: parsed.data.signature as `0x${string}`,
+    });
+    if (!valid) {
+      return res.status(401).json({ error: 'Wallet signature check failed. Please try signing again.' });
+    }
+  } catch {
+    return res.status(400).json({ error: 'Malformed wallet signature.' });
+  }
+
+  const conflict = checkOnePersonConflict({
+    users: listAllUsers(),
+    excludeUserId: user.id,
+    walletAddress: checksummed,
+  });
+  const crossOwner = findGlobalAddressOwner(checksummed, 'ETHEREUM');
+  if (conflict || (crossOwner && crossOwner.ownerUserId !== user.id)) {
+    await recordSecurityEvent({
+      severity: 'HIGH',
+      type: 'CROSS_USER_ADDRESS_COLLISION_BLOCKED',
+      ipAddress: getRequestIp(req),
+      userId: user.id,
+      deviceFingerprintHash: getDeviceFingerprintHash(req),
+      path: req.originalUrl,
+      details: `Blocked browser wallet-link attempt by ${user.fullName} on an address already owned by another account.`,
+      actionTaken: 'BLOCKED',
+    });
+    return res.status(409).json({
+      error:
+        conflict?.message ||
+        'This crypto wallet address is already linked to another Ethio-Escrow account. One person may only have one account.',
+      reasonCode: 'DUPLICATE_WALLET',
+      onePersonLock: true,
+    });
+  }
+
+  user.walletAddress = checksummed;
+  user.walletVerified = true;
+  recordUserActivity(user, 'WALLET_VERIFIED_BROWSER', `Verified wallet ${checksummed.slice(0, 6)}...${checksummed.slice(-4)} via browser`, getRequestIp(req));
+  await updateUser(user);
+  markWalletTicketUsed(payload.nonce, payload.exp);
+
+  return res.json({ verified: true, walletAddress: checksummed });
+});
+
+apiRouter.get('/auth/wallet-link/status', requireAuth, async (req: AuthedRequest, res: Response) => {
+  await syncStateFromRemoteIfStale(true);
+  const user = findUserById(req.user!.userId);
+  if (!user) return res.status(404).json({ error: 'User not found.' });
+  return res.json({
+    walletVerified: Boolean(user.walletVerified),
+    walletAddress: user.walletAddress,
+    user: sanitizeUser(user, true),
+  });
+});
 
 const SubmitSmsReceiptSchema = z.object({
   smsOrReference: z.string().min(6).max(1200),
@@ -3722,6 +4056,11 @@ apiRouter.post(
   requireAuth,
   financialRateLimiter,
   async (req: AuthedRequest, res: Response) => {
+    if (!getAdminSettings().allowSandboxDemo) {
+      return res.status(403).json({
+        error: 'Simulated SMS testing is turned off in live mode to protect real trades.',
+      });
+    }
     const user = findUserById(req.user!.userId);
     if (!user) return res.status(404).json({ error: 'User not found.' });
 

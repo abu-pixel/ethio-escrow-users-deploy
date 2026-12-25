@@ -34,7 +34,6 @@ import type {
   UserRecord,
   WithdrawalRecord,
 } from './types.ts';
-
 const rawDatabaseUrl = process.env.DATABASE_URL?.trim() || '';
 
 const pool = rawDatabaseUrl
@@ -53,7 +52,6 @@ const sqlClient = pool
         (await pool.query(text, params)).rows,
     }
   : null;
-
 const dataDir = process.env.ETHIO_ESCROW_DATA_DIR?.trim() || path.resolve(process.cwd(), 'data');
 const jsonDbPath = path.join(dataDir, 'ethio-escrow-db.json');
 const sqliteDbPath = path.join(dataDir, 'ethio-escrow.db');
@@ -708,12 +706,30 @@ export async function deleteP2POffer(offerId: string): Promise<void> {
 }
 
 export async function adjustP2POfferLiquidity(offerId: string, delta: number): Promise<void> {
-  await ensureInit();
-  const offer = state.p2pOffers.find((o) => o.id === offerId);
-  if (offer) {
-    offer.availableCrypto = Math.max(0, Number((offer.availableCrypto + delta).toFixed(8)));
+  await withEscrowLock(`offer:${offerId}`, async () => {
+    await ensureInit();
+    const offer = state.p2pOffers.find((o) => o.id === offerId);
+    if (offer) {
+      offer.availableCrypto = Math.max(0, Number((offer.availableCrypto + delta).toFixed(8)));
+      await persistState();
+    }
+  });
+}
+
+export async function reserveP2POfferLiquidity(
+  offerId: string,
+  amount: number
+): Promise<{ ok: boolean; remaining: number }> {
+  return withEscrowLock(`offer:${offerId}`, async () => {
+    await ensureInit();
+    const offer = state.p2pOffers.find((o) => o.id === offerId && o.isActive);
+    if (!offer || !Number.isFinite(amount) || amount <= 0 || amount > offer.availableCrypto + 1e-12) {
+      return { ok: false, remaining: offer?.availableCrypto ?? 0 };
+    }
+    offer.availableCrypto = Math.max(0, Number((offer.availableCrypto - amount).toFixed(8)));
     await persistState();
-  }
+    return { ok: true, remaining: offer.availableCrypto };
+  });
 }
 
 export async function applyUserRating(targetUserId: string, score: number): Promise<void> {

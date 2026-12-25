@@ -17,6 +17,7 @@
     "@neondatabase/serverless": "^1.2.2",
     "@simplewebauthn/server": "^14.2.0",
     "@tailwindcss/vite": "^4.3.3",
+    "@types/pg": "^8.23.1",
     "@vitejs/plugin-react": "^6.1.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",

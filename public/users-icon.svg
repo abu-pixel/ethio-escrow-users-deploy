@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="512" y2="512" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#059669" />
+      <stop offset="100%" stop-color="#064E3B" />
+    </linearGradient>
+    <linearGradient id="gold" x1="120" y1="120" x2="392" y2="392" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="55%" stop-color="#FBBF24" />
+      <stop offset="100%" stop-color="#F59E0B" />
+    </linearGradient>
+  </defs>
+  <!-- Solid emerald rounded square -->
+  <rect width="512" height="512" rx="116" fill="url(#bg)" />
+  <!-- One bold, unmistakable Gold Key rotated -45° (instant 2-word icon: "gold key") -->
+  <g transform="translate(256 256) rotate(-45) translate(-256 -256)">
+    <!-- Key head (chunky outer ring) -->
+    <circle cx="174" cy="256" r="88" fill="url(#gold)" />
+    <!-- Shaft pointing right -->
+    <rect x="234" y="226" width="184" height="60" rx="30" fill="url(#gold)" />
+    <!-- Two bold classic key teeth pointing down -->
+    <rect x="312" y="266" width="34" height="66" rx="12" fill="url(#gold)" />
+    <rect x="364" y="266" width="34" height="50" rx="12" fill="url(#gold)" />
+    <!-- Clean emerald hole inside key head -->
+    <circle cx="174" cy="256" r="34" fill="#057A55" />
+  </g>
+</svg>

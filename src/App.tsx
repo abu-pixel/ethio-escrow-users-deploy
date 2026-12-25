@@ -11,10 +11,17 @@ import {
 } from 'lucide-react';
 import { DownloadAppGate } from './components/DownloadAppGate.tsx';
 import { P2PDeskView } from './components/P2PDeskView.tsx';
+import { UsersBrandMark } from './components/UsersBrandMark.tsx';
 import type { LegalSectionTab } from './components/LegalSupportModal.tsx';
 import { APP_FEATURES, type AppFeatureId } from './features/registry.ts';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall.ts';
 import { ApiError, escrowApi } from './lib/api.ts';
+import {
+  readPersistedSessionSync,
+  requestPersistentAppStorage,
+  restoreSessionFromBackup,
+  writePersistedSession,
+} from './lib/sessionStorage.ts';
 import type {
   CounterpartySummary,
   CurrencyCode,
@@ -52,48 +59,14 @@ const LegalSupportModal = lazy(() =>
 
 type AppTab = AppFeatureId;
 type HelpSubTab = 'selfhelp' | 'disputes' | 'safety';
-const PUBLIC_CACHE_KEY = 'ethio-escrow-public-cache-v1';
-const USER_SESSION_KEY = 'ethio-escrow-session-v1';
-
-function readPersistedSession(): { token: string | null; user: UserProfile | null } {
-  try {
-    const raw = localStorage.getItem(USER_SESSION_KEY);
-    if (!raw) return { token: null, user: null };
-    const parsed = JSON.parse(raw) as { token?: unknown; user?: unknown };
-    if (
-      parsed &&
-      typeof parsed === 'object' &&
-      typeof parsed.token === 'string' &&
-      parsed.token.length > 20 &&
-      parsed.user &&
-      typeof parsed.user === 'object' &&
-      'id' in parsed.user
-    ) {
-      return { token: parsed.token, user: parsed.user as UserProfile };
-    }
-    return { token: null, user: null };
-  } catch {
-    return { token: null, user: null };
-  }
-}
-
-function writePersistedSession(token: string | null, user: UserProfile | null) {
-  try {
-    if (!token || !user) {
-      localStorage.removeItem(USER_SESSION_KEY);
-      return;
-    }
-    localStorage.setItem(USER_SESSION_KEY, JSON.stringify({ token, user }));
-  } catch {
-    // Ignore storage quota errors cleanly
-  }
-}
+const PUBLIC_CACHE_KEY = 'ethio-escrow-public-cache-v2';
 
 function readCachedPublicSnapshot(): {
   offers?: P2POffer[];
   paymentConfig?: PaymentCapabilities | null;
 } {
   try {
+    localStorage.removeItem('ethio-escrow-public-cache-v1');
     const raw = localStorage.getItem(PUBLIC_CACHE_KEY);
     if (!raw) return {};
     const parsed = JSON.parse(raw) as {
@@ -113,7 +86,7 @@ function readCachedPublicSnapshot(): {
       : undefined;
     const safePaymentConfig =
       parsed.paymentConfig && typeof parsed.paymentConfig === 'object'
-        ? (parsed.paymentConfig as PaymentCapabilities)
+        ? { ...(parsed.paymentConfig as PaymentCapabilities), allowSandboxDemo: false }
         : null;
     return {
       offers: safeOffers,
@@ -126,7 +99,7 @@ function readCachedPublicSnapshot(): {
 
 export default function App() {
   const cached = React.useMemo(() => readCachedPublicSnapshot(), []);
-  const initialSession = React.useMemo(() => readPersistedSession(), []);
+  const initialSession = React.useMemo(() => readPersistedSessionSync(), []);
 
   const [activeTab, setActiveTab] = useState<AppTab>('p2p');
   const [helpSubTab, setHelpSubTab] = useState<HelpSubTab>('selfhelp');
@@ -138,6 +111,7 @@ export default function App() {
   // Persistent session hydrated immediately on boot; never cleared unless user signs out or server returns 401
   const [token, setToken] = useState<string | null>(initialSession.token);
   const [user, setUser] = useState<UserProfile | null>(initialSession.user);
+  const [sessionNeedsReauth, setSessionNeedsReauth] = useState(false);
   const [pendingRecoveryCode, setPendingRecoveryCode] = useState<string | null>(null);
   const [copiedRecoveryCode, setCopiedRecoveryCode] = useState(false);
 
@@ -160,6 +134,19 @@ export default function App() {
   useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
   }, [darkMode]);
+
+  // Request persistent storage & restore session from IndexedDB if Android ever cleared localStorage
+  useEffect(() => {
+    requestPersistentAppStorage();
+    if (!initialSession.token) {
+      void restoreSessionFromBackup().then((recovered) => {
+        if (recovered.token && recovered.user) {
+          setToken((prev) => prev || recovered.token);
+          setUser((prev) => prev || recovered.user);
+        }
+      });
+    }
+  }, [initialSession.token]);
 
   useEffect(() => {
     if (!isInstalled || typeof window === 'undefined') return;
@@ -226,23 +213,35 @@ export default function App() {
         escrowApi.getEscrows(authToken),
         escrowApi.getArbitrationCases(authToken),
       ]);
+      const activeToken = profileRes.refreshedToken || authToken;
+      if (profileRes.refreshedToken) {
+        setToken(profileRes.refreshedToken);
+      }
       setUser(profileRes.user);
-      writePersistedSession(authToken, profileRes.user);
+      setSessionNeedsReauth(false);
+      writePersistedSession(activeToken, profileRes.user);
       setClaimableBalances(escrowsRes?.claimableBalances || {});
       setWithdrawals(Array.isArray(profileRes?.withdrawals) ? profileRes.withdrawals : []);
       setEscrows(Array.isArray(escrowsRes?.escrows) ? escrowsRes.escrows : []);
       setArbitrationCases(Array.isArray(arbRes?.cases) ? arbRes.cases : []);
     } catch (err) {
-      // ONLY clear session when the server explicitly confirms HTTP 401 (revoked or expired).
-      // Transient offline / timeout / 5xx network blips NEVER sign the user out!
+      // ONLY clear the saved session automatically when the server explicitly confirms the token was revoked
+      // (explicit sign-out, password reset, lost-phone move, admin reset) or the account was deleted.
+      // Transient offline / timeout / 5xx errors or server key restarts NEVER silently wipe your login!
       if (err instanceof ApiError && err.status === 401) {
-        writePersistedSession(null, null);
-        setToken(null);
-        setUser(null);
-        setEscrows([]);
-        setArbitrationCases([]);
-        setClaimableBalances({});
-        setWithdrawals([]);
+        if (err.code === 'TOKEN_REVOKED' || err.code === 'ACCOUNT_NOT_FOUND') {
+          writePersistedSession(null, null);
+          setToken(null);
+          setUser(null);
+          setSessionNeedsReauth(false);
+          setEscrows([]);
+          setArbitrationCases([]);
+          setClaimableBalances({});
+          setWithdrawals([]);
+        } else {
+          // Keep the user's profile visible and ask gently to confirm password instead of pretending they never signed up.
+          setSessionNeedsReauth(true);
+        }
       }
     }
   }, []);
@@ -256,18 +255,31 @@ export default function App() {
     }
   }, [isInstalled, token, loadPublicData, loadAuthenticatedData]);
 
-  // Quietly refresh when returning to the app from background so balances stay live without logging out
+  // Persist session synchronously whenever app is backgrounded/closed, and quietly refresh on return
   useEffect(() => {
     if (!isInstalled) return;
     const handleResume = () => {
+      if (document.visibilityState === 'hidden' && token && user) {
+        writePersistedSession(token, user);
+        return;
+      }
       if (document.visibilityState === 'visible') {
         loadPublicData();
         if (token) loadAuthenticatedData(token);
       }
     };
+    const handlePageHide = () => {
+      if (token && user) {
+        writePersistedSession(token, user);
+      }
+    };
     document.addEventListener('visibilitychange', handleResume);
-    return () => document.removeEventListener('visibilitychange', handleResume);
-  }, [isInstalled, token, loadPublicData, loadAuthenticatedData]);
+    window.addEventListener('pagehide', handlePageHide);
+    return () => {
+      document.removeEventListener('visibilitychange', handleResume);
+      window.removeEventListener('pagehide', handlePageHide);
+    };
+  }, [isInstalled, token, user, loadPublicData, loadAuthenticatedData]);
 
   // Smoothly refresh once when internet reconnects after being offline
   useEffect(() => {
@@ -287,6 +299,7 @@ export default function App() {
     writePersistedSession(newToken, newUser);
     setToken(newToken);
     setUser(newUser);
+    setSessionNeedsReauth(false);
     if (newRecoveryCode) {
       setPendingRecoveryCode(newRecoveryCode);
       setCopiedRecoveryCode(false);
@@ -302,6 +315,7 @@ export default function App() {
     writePersistedSession(null, null);
     setToken(null);
     setUser(null);
+    setSessionNeedsReauth(false);
     setPendingRecoveryCode(null);
     setEscrows([]);
     setArbitrationCases([]);
@@ -359,6 +373,7 @@ export default function App() {
         appName="Ethio-Escrow"
         shortName="EthioEscrow"
         subtitle="Safe P2P crypto buy & sell with Telebirr, CBE, and 32 more Ethiopian banks"
+        brandMark={<UsersBrandMark className="h-7 w-7" />}
         isInstallable={isInstallable}
         isIOS={isIOS}
         darkMode={darkMode}
@@ -376,9 +391,10 @@ export default function App() {
           <button
             type="button"
             onClick={() => setActiveTab('p2p')}
-            className="font-display shrink-0 whitespace-nowrap text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 sm:text-lg"
+            className="font-display flex shrink-0 items-center gap-2 whitespace-nowrap text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 sm:text-lg"
           >
-            Ethio-Escrow
+            <UsersBrandMark className="h-7 w-7" />
+            <span>Ethio-Escrow</span>
           </button>
 
           <nav aria-label="Primary navigation" className="hidden min-w-0 items-center gap-3 md:flex lg:gap-6">
@@ -460,6 +476,28 @@ export default function App() {
         <div className="border-b border-amber-300 bg-amber-50 px-4 py-2 text-center text-xs font-medium text-amber-900 dark:border-amber-900/60 dark:bg-amber-950/50 dark:text-amber-200">
           <strong>Your Account Is Paused:</strong>{' '}
           {user.frozenReason || 'Please contact support to unlock your account.'}
+        </div>
+      )}
+      {sessionNeedsReauth && user && (
+        <div className="border-b border-amber-300 bg-amber-50 px-4 py-2.5 dark:border-amber-900/60 dark:bg-amber-950/60">
+          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 text-xs text-amber-950 dark:text-amber-100">
+            <span>
+              Your account <strong>{user.identifier}</strong> is still saved. Tap to confirm your password and keep going.
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                setSessionNeedsReauth(false);
+                writePersistedSession(null, null);
+                setToken(null);
+                setUser(null);
+                setAuthModalOpen(true);
+              }}
+              className="min-h-[34px] rounded-lg bg-emerald-700 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-800"
+            >
+              Confirm Password
+            </button>
+          </div>
         </div>
       )}
       {pendingRecoveryCode && (

@@ -240,6 +240,86 @@ export interface ParsedCryptoPayload {
   detectedNetwork?: CryptoTransferNetwork;
 }
 
+const BLOCKED_EVM_ADDRESSES = new Set([
+  '0x0000000000000000000000000000000000000000',
+  '0x000000000000000000000000000000000000dead',
+  '0xffffffffffffffffffffffffffffffffffffffff',
+]);
+
+export function isBlockedSpecialEvmAddress(address: string): boolean {
+  const lower = address.trim().toLowerCase();
+  if (BLOCKED_EVM_ADDRESSES.has(lower)) return true;
+  // Block Ethereum precompile addresses (0x000...0001 through 0x000...000a)
+  if (/^0x0{39}[0-9a-f]$/.test(lower)) return true;
+  return false;
+}
+
+export type WalletPasteMistake =
+  | { kind: 'SEED_PHRASE'; message: string }
+  | { kind: 'TX_OR_PRIVATE_KEY'; message: string }
+  | { kind: 'ZERO_OR_BURN'; message: string };
+
+/**
+ * Detects dangerous or common beginner paste mistakes BEFORE sending anything
+ * to the server (e.g. secret recovery phrases, private keys, transaction hashes,
+ * or zero/burn addresses).
+ */
+export function detectWalletPasteMistake(raw: string): WalletPasteMistake | null {
+  const cleaned = raw.trim();
+  if (!cleaned) return null;
+
+  const compactHex = cleaned.replace(/^0x/i, '');
+  // 64 hex chars (with or without 0x) is a private key or transaction ID — never a wallet address.
+  if (/^[a-fA-F0-9]{64}$/.test(compactHex)) {
+    return {
+      kind: 'TX_OR_PRIVATE_KEY',
+      message:
+        'STOP — that looks like a transaction ID or private key, not your wallet address. Never share a private key. Copy only your public Receive / Deposit address.',
+    };
+  }
+
+  // Embedded 66-char 0x tx hash (0x + 64 hex) with no standalone 40-hex address.
+  if (/(?<![a-fA-F0-9])0x[a-fA-F0-9]{64}(?![a-fA-F0-9])/.test(cleaned)) {
+    return {
+      kind: 'TX_OR_PRIVATE_KEY',
+      message:
+        'That looks like a transaction ID (hash), not a wallet address. Open your wallet and copy your Receive / Deposit address instead.',
+    };
+  }
+
+  // 12, 15, 18, 21, or 24 plain alphabetic words -> likely a secret recovery / seed phrase!
+  const normalizedWords = cleaned
+    .replace(/^\d+[.)]\s+/gm, '')
+    .split(/[\s,;\n]+/)
+    .filter(Boolean);
+  if (
+    (normalizedWords.length === 12 ||
+      normalizedWords.length === 15 ||
+      normalizedWords.length === 18 ||
+      normalizedWords.length === 21 ||
+      normalizedWords.length === 24) &&
+    normalizedWords.every((w) => /^[a-z]{3,12}$/i.test(w))
+  ) {
+    return {
+      kind: 'SEED_PHRASE',
+      message:
+        'STOP — never paste your 12 or 24 secret recovery words anywhere! We cleared it immediately for your safety. Only paste your public Receive / Deposit address.',
+    };
+  }
+
+  // Known zero / burn / precompile EVM address
+  const standaloneEvm = cleaned.match(/(?<![a-fA-F0-9])0x[a-fA-F0-9]{40}(?![a-fA-F0-9])/);
+  if (standaloneEvm && isBlockedSpecialEvmAddress(standaloneEvm[0])) {
+    return {
+      kind: 'ZERO_OR_BURN',
+      message:
+        'That is a zero/burn address where funds would be lost forever. Copy your real personal Receive / Deposit address instead.',
+    };
+  }
+
+  return null;
+}
+
 export function extractCryptoPayloadFromScanOrPaste(raw: string): ParsedCryptoPayload | null {
   const cleaned = raw.trim();
   if (!cleaned) return null;
@@ -250,7 +330,7 @@ export function extractCryptoPayloadFromScanOrPaste(raw: string): ParsedCryptoPa
 
   // Handle common wallet/exchange URI schemes (e.g. ethereum:0x...@137, tron:T..., bitcoin:bc1..., ton://transfer/UQ...?text=...)
   const schemeMatch = working.match(
-    /^(ethereum|tron|bitcoin|solana|ton):(?:\/\/transfer\/)?([^?]+)(?:\?(.*))?$/i
+    /^(ethereum|eth|bnb|bsc|polygon|matic|arbitrum|base|tron|trc20|bitcoin|btc|solana|sol|ton|usdt):(?:\/\/transfer\/)?([^?]+)(?:\?(.*))?$/i
   );
   if (schemeMatch) {
     const scheme = schemeMatch[1].toLowerCase();
@@ -258,33 +338,43 @@ export function extractCryptoPayloadFromScanOrPaste(raw: string): ParsedCryptoPa
     const query = schemeMatch[3];
     if (query) {
       const params = new URLSearchParams(query);
-      memoTag =
+      const rawMemo =
         params.get('memo') ||
         params.get('tag') ||
         params.get('dt') ||
         params.get('text') ||
         undefined;
+      if (rawMemo) {
+        const safeMemo = rawMemo.replace(/[\r\n\t\x00-\x1f]/g, '').trim().slice(0, 120);
+        if (safeMemo) memoTag = safeMemo;
+      }
     }
-    if (scheme === 'tron') detectedNetwork = 'TRON_TRC20';
-    else if (scheme === 'bitcoin') detectedNetwork = 'BITCOIN';
-    else if (scheme === 'solana') detectedNetwork = 'SOLANA';
+    if (scheme === 'tron' || scheme === 'trc20') detectedNetwork = 'TRON_TRC20';
+    else if (scheme === 'bitcoin' || scheme === 'btc') detectedNetwork = 'BITCOIN';
+    else if (scheme === 'solana' || scheme === 'sol') detectedNetwork = 'SOLANA';
     else if (scheme === 'ton') detectedNetwork = 'TON';
+    else if (scheme === 'polygon' || scheme === 'matic') detectedNetwork = 'POLYGON';
+    else if (scheme === 'arbitrum') detectedNetwork = 'ARBITRUM';
+    else if (scheme === 'base') detectedNetwork = 'BASE';
+    else if (scheme === 'bnb' || scheme === 'bsc') detectedNetwork = 'BSC';
+    else if (scheme === 'ethereum' || scheme === 'eth') detectedNetwork = 'ETHEREUM';
   }
 
-  // Extract address token if user copied a full exchange deposit notice block
-  const evmMatch = working.match(/0x[a-fA-F0-9]{40}/);
+  // Extract standalone address token if user copied a full exchange deposit notice block.
+  // Strict lookaround boundaries prevent silently slicing a 64-hex tx hash into a fake 40-hex address!
+  const evmMatch = working.match(/(?<![a-fA-F0-9])0x[a-fA-F0-9]{40}(?![a-fA-F0-9])/);
   if (evmMatch) {
     return { address: evmMatch[0], memoTag, detectedNetwork };
   }
-  const tronMatch = working.match(/\bT[1-9A-HJ-NP-Za-km-z]{33}\b/);
+  const tronMatch = working.match(/(?<![1-9A-HJ-NP-Za-km-z])T[1-9A-HJ-NP-Za-km-z]{33}(?![1-9A-HJ-NP-Za-km-z])/);
   if (tronMatch) {
     return { address: tronMatch[0], memoTag, detectedNetwork: 'TRON_TRC20' };
   }
-  const btcBechMatch = working.match(/\bbc1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{11,87}\b/i);
+  const btcBechMatch = working.match(/(?<![a-zA-Z0-9])bc1[qpzry9x8gf2tvdw0s3jn54khce6mua7l]{11,87}(?![a-zA-Z0-9])/i);
   if (btcBechMatch) {
     return { address: btcBechMatch[0].toLowerCase(), memoTag, detectedNetwork: 'BITCOIN' };
   }
-  const btcLegacyMatch = working.match(/\b[13][1-9A-HJ-NP-Za-km-z]{25,34}\b/);
+  const btcLegacyMatch = working.match(/(?<![1-9A-HJ-NP-Za-km-z])[13][1-9A-HJ-NP-Za-km-z]{25,34}(?![1-9A-HJ-NP-Za-km-z])/);
   if (btcLegacyMatch) {
     return { address: btcLegacyMatch[0], memoTag, detectedNetwork: 'BITCOIN' };
   }
@@ -292,9 +382,12 @@ export function extractCryptoPayloadFromScanOrPaste(raw: string): ParsedCryptoPa
   if (tonMatch) {
     return { address: tonMatch[1], memoTag, detectedNetwork: 'TON' };
   }
-  const solMatch = working.match(/\b[1-9A-HJ-NP-Za-km-z]{32,44}\b/);
-  if (solMatch) {
-    return { address: solMatch[0], memoTag, detectedNetwork: 'SOLANA' };
+  // Do not match a substring inside a 64-char hex tx hash / private key as a Solana address
+  if (!/^[a-fA-F0-9]{45,}$/.test(working.replace(/^0x/i, ''))) {
+    const solMatch = working.match(/(?<![1-9A-HJ-NP-Za-km-z])[1-9A-HJ-NP-Za-km-z]{32,44}(?![1-9A-HJ-NP-Za-km-z])/);
+    if (solMatch && !/^0x/i.test(solMatch[0])) {
+      return { address: solMatch[0], memoTag, detectedNetwork: 'SOLANA' };
+    }
   }
 
   return null;
@@ -315,6 +408,12 @@ export function validateAndNormalizeCryptoAddress(
       return {
         valid: false,
         reason: `${netInfo.label} requires a valid 42-character 0x EVM address.`,
+      };
+    }
+    if (isBlockedSpecialEvmAddress(trimmed)) {
+      return {
+        valid: false,
+        reason: 'Zero, burn, and system contract addresses cannot be bound to your account.',
       };
     }
     const isAllLower = trimmed === trimmed.toLowerCase();

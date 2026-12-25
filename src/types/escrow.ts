@@ -210,6 +210,7 @@ export interface EscrowMessage {
   senderName: string;
   senderRole: UserRole;
   body: string;
+  scamWarning?: string;
   createdAt: string;
 }
 

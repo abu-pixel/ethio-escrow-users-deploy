@@ -440,10 +440,12 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
         <div className="rounded-xl border border-slate-200 bg-white p-8 text-center dark:border-slate-800 dark:bg-slate-900">
           <ArrowRightLeft className="mx-auto h-6 w-6 text-slate-400" />
           <p className="mt-2 text-sm font-medium text-slate-900 dark:text-slate-100">
-            No offers match this filter
+            {offers.length === 0 ? 'No live offers posted yet' : 'No offers match this filter'}
           </p>
           <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-            Try picking All Coins, All Banks, or post a new offer.
+            {offers.length === 0
+              ? 'Only real verified user offers appear here. Use Post Offer above to list the first live offer.'
+              : 'Try picking All Coins, All Banks, or post a new offer.'}
           </p>
         </div>
       ) : (

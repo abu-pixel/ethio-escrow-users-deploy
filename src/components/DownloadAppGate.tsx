@@ -18,6 +18,7 @@ interface DownloadAppGateProps {
   darkMode: boolean;
   onToggleDarkMode: () => void;
   onInstall: () => Promise<boolean>;
+  brandMark?: React.ReactNode;
 }
 
 export const DownloadAppGate: React.FC<DownloadAppGateProps> = ({
@@ -29,6 +30,7 @@ export const DownloadAppGate: React.FC<DownloadAppGateProps> = ({
   darkMode,
   onToggleDarkMode,
   onInstall,
+  brandMark,
 }) => {
   const [platformTab, setPlatformTab] = useState<'android' | 'ios' | 'laptop'>(
     isIOS ? 'ios' : 'android'
@@ -59,8 +61,9 @@ export const DownloadAppGate: React.FC<DownloadAppGateProps> = ({
     <div className="flex min-h-dvh flex-col overflow-x-clip bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
       <header className="border-b border-slate-200 bg-white/95 pt-safe backdrop-blur-md dark:border-slate-800 dark:bg-slate-900/95">
         <div className="px-safe mx-auto flex h-14 max-w-5xl items-center justify-between gap-2 px-3 sm:h-16 sm:gap-4 sm:px-6">
-          <div className="truncate font-display text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 sm:text-lg">
-            {appName}
+          <div className="flex min-w-0 items-center gap-2.5 truncate font-display text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 sm:text-lg">
+            {brandMark}
+            <span className="truncate">{appName}</span>
           </div>
 
           <button

@@ -398,7 +398,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
     if (!activeEscrow || !token) return;
     const chainCap = paymentConfig?.chains.find((c) => c.name === selectedChain);
     if (!chainCap) {
-      setActionError('Selected EVM chain configuration unavailable.');
+      setActionError('Selected chain is not available right now.');
       return;
     }
     const cleanCustomVault = /^0x[a-fA-F0-9]{40}$/.test(customVaultAddr.trim())
@@ -471,7 +471,14 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
           : `On-chain ${depositRes.mode === 'VAULT_CONTRACT' ? 'vault deposit' : 'direct transfer'} verified on ${selectedChain} (Block #${verified.receipt.blockNumber}).`
       );
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : 'Wallet signing or on-chain transaction failed');
+      const msg = err instanceof Error ? err.message : '';
+      if (/no web3 wallet|no injected|ethereum.*not found|install metamask/i.test(msg)) {
+        setActionError(
+          'No browser wallet is open right now — and you do not need to download one. You can send from Binance, Bybit, OKX, Trust, or any wallet you already use, then paste the transaction ID below.'
+        );
+      } else {
+        setActionError(msg || 'Could not complete that wallet step. Please try again.');
+      }
     } finally {
       setBusyAction(false);
     }
@@ -1509,9 +1516,14 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
 
               {/* In-Escrow Counterparty Chat */}
               <div className="border-t border-slate-200 pt-4 dark:border-slate-800">
-                <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
-                  <MessageSquare className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
-                  <span>Escrow Parties Chat Thread</span>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200">
+                    <MessageSquare className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
+                    <span>Trade Chat (Protected)</span>
+                  </div>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Keep all messages here so disputes are resolved fairly.
+                  </span>
                 </div>
                 <div className="mt-2 max-h-48 space-y-2 overflow-y-auto rounded-lg bg-slate-50 p-3 text-xs dark:bg-slate-950/60">
                   {(activeEscrow.messages || []).length === 0 ? (
@@ -1530,6 +1542,11 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                           </span>
                         </div>
                         <p className="mt-0.5 text-slate-700 dark:text-slate-300">{msg.body}</p>
+                        {msg.scamWarning && (
+                          <div className="mt-1.5 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-900 dark:border-amber-800 dark:bg-amber-950/50 dark:text-amber-200">
+                            {msg.scamWarning}
+                          </div>
+                        )}
                       </div>
                     ))
                   )}

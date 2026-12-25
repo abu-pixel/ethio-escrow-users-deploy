@@ -83,20 +83,57 @@ export const ERC20_ABI = [
   },
 ] as const;
 
+function isLocalOrPrivateUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return true;
+    const h = parsed.hostname.toLowerCase();
+    return (
+      h === 'localhost' ||
+      h === '127.0.0.1' ||
+      h === '0.0.0.0' ||
+      h.endsWith('.local') ||
+      /^192\.168\.\d+\.\d+$/.test(h) ||
+      /^10\.\d+\.\d+\.\d+$/.test(h)
+    );
+  } catch {
+    return true;
+  }
+}
+
+export function getPublicWalletTargetUrl(currentUrl: string): string | null {
+  if (currentUrl && !isLocalOrPrivateUrl(currentUrl)) {
+    return currentUrl;
+  }
+  try {
+    const envBase = (import.meta as unknown as { env?: { VITE_API_BASE_URL?: string } }).env
+      ?.VITE_API_BASE_URL?.trim()
+      .replace(/\/+$/, '');
+    if (envBase && !isLocalOrPrivateUrl(envBase)) {
+      return envBase;
+    }
+  } catch {
+    // Ignore when import.meta.env is absent
+  }
+  return null;
+}
+
 export function getMobileWalletDeepLinks(currentUrl: string) {
-  const clean = currentUrl.replace(/^https?:\/\//i, '');
+  const safeTarget = getPublicWalletTargetUrl(currentUrl);
+  if (!safeTarget) return [];
+  const clean = safeTarget.replace(/^https?:\/\//i, '');
   return [
     {
-      label: 'Open in MetaMask Mobile',
+      label: 'MetaMask',
       href: `https://metamask.app.link/dapp/${clean}`,
     },
     {
-      label: 'Open in Trust Wallet',
-      href: `https://link.trustwallet.com/open_url?coin_id=60&url=${encodeURIComponent(currentUrl)}`,
+      label: 'Trust Wallet',
+      href: `https://link.trustwallet.com/open_url?coin_id=60&url=${encodeURIComponent(safeTarget)}`,
     },
     {
-      label: 'Open in Coinbase Wallet',
-      href: `https://go.cb-w.com/dapp?cb_url=${encodeURIComponent(currentUrl)}`,
+      label: 'Coinbase Wallet',
+      href: `https://go.cb-w.com/dapp?cb_url=${encodeURIComponent(safeTarget)}`,
     },
   ];
 }
@@ -204,10 +241,22 @@ export async function signOwnershipChallenge(
 ): Promise<{ message: string; signature: string }> {
   const timestamp = new Date().toISOString();
   const message = `Ethio-Escrow Wallet Binding\nAccount: ${userId}\nWallet: ${address}\nTimestamp: ${timestamp}`;
-  const signature = (await provider.request({
-    method: 'personal_sign',
-    params: [message, address],
-  })) as string;
+  const hexMessage =
+    '0x' +
+    Array.from(new TextEncoder().encode(message), (b) => b.toString(16).padStart(2, '0')).join('');
+  let signature: string;
+  try {
+    signature = (await provider.request({
+      method: 'personal_sign',
+      params: [hexMessage, address],
+    })) as string;
+  } catch (err) {
+    if ((err as { code?: number })?.code === 4001) throw err;
+    signature = (await provider.request({
+      method: 'personal_sign',
+      params: [message, address],
+    })) as string;
+  }
   return { message, signature };
 }
 

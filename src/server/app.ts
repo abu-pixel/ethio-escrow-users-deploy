@@ -3,6 +3,7 @@ import helmet from 'helmet';
 import { apiRouter } from './routes.ts';
 import { globalApiLimiter, securityFirewallMiddleware } from './security.ts';
 import { syncStateFromRemoteIfStale, syncStoreFromDisk } from './store.ts';
+import { isWalletTicketUsed, renderWalletConnectHtml, verifyWalletLinkTicket } from './walletBridge.ts';
 
 export interface ExpressAppOptions {
   adminOnly?: boolean;
@@ -181,13 +182,42 @@ export function createExpressApp(options: ExpressAppOptions = {}) {
 
   const INSTALLED_APP_RUNTIMES = new Set(['installed-pwa', 'native-mobile', 'desktop-app']);
 
+  // Browser-accessible wallet connection page (opened inside MetaMask / Trust Wallet / Coinbase Wallet / Chrome)
+  if (!options.adminOnly) {
+    app.get('/connect-wallet', (req, res) => {
+      const ticket = typeof req.query.ticket === 'string' ? req.query.ticket.trim() : '';
+      const payload = verifyWalletLinkTicket(ticket);
+      const alreadyUsed = Boolean(payload && isWalletTicketUsed(payload.nonce));
+      const isValid = Boolean(payload && !alreadyUsed);
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+      res.setHeader('Referrer-Policy', 'no-referrer');
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      return res.status(isValid ? 200 : 400).send(
+        renderWalletConnectHtml({
+          ticket,
+          valid: isValid,
+          expiredOrInvalidReason: alreadyUsed
+            ? 'This one-time wallet link was already used. Go back to the Ethio-Escrow app to get a fresh link if you need to change wallets.'
+            : undefined,
+        })
+      );
+    });
+  }
+
   app.use(
     '/api',
     async (req, res, next) => {
       syncStoreFromDisk();
       await syncStateFromRemoteIfStale();
 
-      if (req.path === '/health' || req.path === '/webhooks/etb-sms' || req.path === '/webhooks/telegram') {
+      if (
+        req.path === '/health' ||
+        req.path === '/webhooks/etb-sms' ||
+        req.path === '/webhooks/telegram' ||
+        req.path === '/auth/wallet-link/challenge' ||
+        req.path === '/auth/wallet-link/complete'
+      ) {
         return next();
       }
 
