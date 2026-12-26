@@ -251,6 +251,35 @@ export type CustodyVerificationType =
   | 'ETB_SMS_VERIFIED'
   | 'OPERATOR_BANK_HELD';
 
+export type ReceiptVerificationStatus =
+  | 'VERIFIED'
+  | 'MISMATCH'
+  | 'UNREACHABLE'
+  | 'MANUAL_REQUIRED'
+  | 'BLOCKED_DOMAIN';
+
+export interface ReceiptVerificationResult {
+  status: ReceiptVerificationStatus;
+  source: 'TELEBIRR_PORTAL' | 'CBE_PDF' | 'DOMAIN_GUARD' | 'MANUAL_FALLBACK';
+  checkedAt: string;
+  officialUrl?: string;
+  parsedReference?: string;
+  parsedAmountEtb?: number;
+  parsedReceiver?: string;
+  parsedSenderName?: string;
+  parsedTimestamp?: string;
+  checks: {
+    domainAllowlisted: boolean;
+    referenceMatched: boolean | null;
+    amountMatched: boolean | null;
+    receiverMatched: boolean | null;
+    senderNameMatched: boolean | null;
+    timestampAfterOrder: boolean | null;
+  };
+  summary: string;
+  mismatchReasons: string[];
+}
+
 export interface EscrowOrderRecord {
   id: string;
   onchainEscrowId: number;
@@ -287,7 +316,10 @@ export interface EscrowOrderRecord {
   proofNotes?: string;
   etbPaymentMemo?: string;
   receiptVerificationUrl?: string;
+  receiptVerification?: ReceiptVerificationResult;
   smsVerified?: boolean;
+  smsSender?: string;
+  smsSenderVerified?: boolean;
   buyerNameMatchConfirmed?: boolean;
   fundingSource?: 'OFFER_LOCKED' | 'DIRECT_LEDGER' | 'ONCHAIN';
   offerSide?: 'BUY_CRYPTO' | 'SELL_CRYPTO';

@@ -478,7 +478,7 @@ export function buildReceiptVerificationUrl(
   const cleanRef = reference.trim().replace(/[^A-Za-z0-9_-]/g, '');
   if (cleanRef.length < 6) return undefined;
 
-  if (rail === 'TELEBIRR' || rail === 'CBE_BIRR') {
+  if (rail === 'TELEBIRR') {
     return `https://transactioninfo.ethiotelecom.et/receipt/${encodeURIComponent(cleanRef)}`;
   }
 
@@ -488,5 +488,74 @@ export function buildReceiptVerificationUrl(
     return `https://apps.cbe.com.et:100/?id=${encodeURIComponent(cleanRef + suffix)}`;
   }
 
+  // CBE_BIRR and other banks without verified public receipt URLs intentionally return undefined
+  // so users are never redirected to the wrong bank's verification portal.
   return undefined;
 }
+
+const TRUSTED_ETHIOPIAN_SMS_SENDERS = new Set([
+  '127',
+  'TELEBIRR',
+  'ETHIOTELECOM',
+  'ETHIO-TELECOM',
+  'CBE',
+  'CBEBIRR',
+  'CBE-BIRR',
+  'COMMBANK',
+  'MPESA',
+  'M-PESA',
+  'SAFARICOM',
+  'ABYSSINIA',
+  'BOA',
+  'BANKOFABYSSINIA',
+  'DASHEN',
+  'DASHENBANK',
+  'AMOLE',
+  'AWASH',
+  'AWASHBANK',
+  'AWASHBIRR',
+  'COOPBANK',
+  'COOP',
+  'OROMIABANK',
+  'WEGAGEN',
+  'HIBRET',
+  'UNITEDBANK',
+  'NIB',
+  'ZEMEN',
+  'BUNNA',
+  'BERHAN',
+  'ABAY',
+  'ENAT',
+  'LION',
+  'ANBESA',
+  'SINQEE',
+  'SIINQEE',
+  'AHADU',
+  'AMHARA',
+  'TSIDEY',
+  'TSEDEY',
+  'ZAMZAM',
+  'HIJRA',
+  'KACHA',
+  'HELLOCASH',
+]);
+
+/**
+ * Checks whether an incoming Android SMS Bridge sender ID matches an official Ethiopian bank
+ * or mobile-money shortcode rather than a personal phone number or unknown spoofed sender.
+ */
+export function isTrustedEthiopianBankSmsSender(sender?: string): boolean {
+  if (!sender) return false;
+  const trimmed = sender.trim();
+  if (!trimmed) return false;
+  // Reject standard personal mobile numbers (+2519..., 09..., 07..., +2517...)
+  if (/^(?:\+?251|0)?[79]\d{8}$/.test(trimmed.replace(/[\s\-]/g, ''))) {
+    return false;
+  }
+  const normalized = trimmed.toUpperCase().replace(/[^A-Z0-9-]/g, '');
+  if (TRUSTED_ETHIOPIAN_SMS_SENDERS.has(normalized)) return true;
+  // Allow alphanumeric official sender tags containing exact bank prefix (e.g. CBE-ALERT, TELEBIRR_ET)
+  const stripped = normalized.replace(/-/g, '');
+  return TRUSTED_ETHIOPIAN_SMS_SENDERS.has(stripped);
+}
+

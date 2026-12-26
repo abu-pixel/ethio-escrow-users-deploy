@@ -788,12 +788,25 @@ export const escrowApi = {
     escrowId: string,
     payload: { smsOrReference: string; notes?: string }
   ) =>
-    requestJson<{ escrow: EscrowOrder }>(`/api/escrows/${escrowId}/submit-sms-receipt`, {
-      method: 'POST',
-      token,
-      body: payload,
-      idempotent: true,
-    }),
+    requestJson<{ escrow: EscrowOrder; receiptVerification?: EscrowOrder['receiptVerification'] }>(
+      `/api/escrows/${escrowId}/submit-sms-receipt`,
+      {
+        method: 'POST',
+        token,
+        body: payload,
+        idempotent: true,
+      }
+    ),
+
+  verifyEscrowReceipt: (token: string, escrowId: string) =>
+    requestJson<{ escrow: EscrowOrder; receiptVerification: NonNullable<EscrowOrder['receiptVerification']> }>(
+      `/api/escrows/${escrowId}/verify-receipt`,
+      {
+        method: 'POST',
+        token,
+        body: {},
+      }
+    ),
 
   verifyOnchainEscrowReceipt: (
     token: string,

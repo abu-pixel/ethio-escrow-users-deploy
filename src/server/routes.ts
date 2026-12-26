@@ -52,9 +52,14 @@ import {
   extractReferenceFromEthiopianSms,
   getPlatformDepositAddress,
   getPublicPaymentCapabilities,
+  isTrustedEthiopianBankSmsSender,
   verifyOnchainEscrowTx,
   verifyOnchainWalletBalance,
 } from './payments.ts';
+import {
+  detectSuspiciousReceiptUrl,
+  verifyOfficialReceiptForEscrow,
+} from './receiptVerifier.ts';
 import {
   generateTelegramLinkToken,
   generateTelegramOtp,
@@ -2518,6 +2523,12 @@ apiRouter.post(
           if (!proofReference || proofReference.trim().length < 4) {
             throw new Error('PROOF_REF_REQUIRED');
           }
+          if (isP2P) {
+            const urlScan = detectSuspiciousReceiptUrl(proofReference);
+            if (urlScan.suspicious) {
+              throw new Error('UNOFFICIAL_RECEIPT_URL');
+            }
+          }
           const parsedSms = extractReferenceFromEthiopianSms(proofReference);
           const cleanRef = (parsedSms.reference || proofReference).replace(/[\r\n\t\x00-\x1f]/g, ' ').trim();
           if (cleanRef.length < 4) {
@@ -2727,6 +2738,78 @@ apiRouter.post(
         return current;
       });
 
+      if (
+        parsed.data.action === 'SUBMIT_PROOF' &&
+        updated.nicheCategory === 'P2P_CRYPTO_EXCHANGE' &&
+        updated.proofReference
+      ) {
+        const expectedEtb = Number((updated.fiatEquivalentEtb || 0).toFixed(2));
+        const receiptVerification = await verifyOfficialReceiptForEscrow({
+          rail: updated.paymentRail,
+          reference: updated.proofReference,
+          rawReceiptUrl: updated.receiptVerificationUrl,
+          expectedAmountEtb: expectedEtb,
+          expectedReceiverAccount:
+            updated.settlementMode === 'OPERATOR_HOLDING'
+              ? updated.operatorHoldingAccountSnapshot?.accountNumber
+              : updated.paymentRail === 'TELEBIRR'
+              ? updated.sellerReceivingRails?.telebirr
+              : updated.sellerReceivingRails?.cbeAccount,
+          expectedReceiverName:
+            updated.settlementMode === 'OPERATOR_HOLDING'
+              ? updated.operatorHoldingAccountSnapshot?.accountName
+              : updated.sellerName,
+          expectedSenderName: updated.buyerName,
+          orderCreatedAtIso: updated.createdAt,
+        });
+        const withReceipt = await withEscrowLock(updated.id, async () => {
+          const cur = findEscrowById(updated.id);
+          if (!cur) return updated;
+          cur.receiptVerification = receiptVerification;
+          cur.updatedAt = new Date().toISOString();
+          cur.auditLogs.unshift({
+            id: crypto.randomUUID(),
+            escrowId: cur.id,
+            actorId: 'system_receipt_verifier',
+            actorName: 'Official Bank Receipt Guard',
+            action:
+              receiptVerification.status === 'VERIFIED'
+                ? 'ETB_RECEIPT_PORTAL_VERIFIED'
+                : receiptVerification.status === 'MISMATCH'
+                ? 'ETB_RECEIPT_PORTAL_MISMATCH'
+                : 'ETB_RECEIPT_PORTAL_CHECKED',
+            ipAddress: req.ip || '127.0.0.1',
+            metadata: {
+              status: receiptVerification.status,
+              source: receiptVerification.source,
+              checks: receiptVerification.checks,
+              mismatchReasons: receiptVerification.mismatchReasons,
+            },
+            createdAt: cur.updatedAt,
+          });
+          await saveEscrow(cur);
+          return cur;
+        });
+        if (receiptVerification.status === 'MISMATCH') {
+          notifyUserTelegram(
+            withReceipt.sellerId,
+            `Ethio-Escrow WARNING on ${withReceipt.id}: Official bank receipt check found a mismatch!\n${receiptVerification.mismatchReasons.join(' ')}\nDo NOT release crypto until checked manually.`
+          );
+        } else if (receiptVerification.status === 'VERIFIED') {
+          notifyUserTelegram(
+            withReceipt.sellerId,
+            `Ethio-Escrow Info on ${withReceipt.id}: Official bank receipt matched online. Still open your own bank app to confirm funds arrived before releasing.`
+          );
+        }
+        return res.json({
+          escrow: withReceipt,
+          claimableBalances: getClaimableBalances(actor.id),
+          lockedBalances: getLockedBalances(actor.id),
+          balanceBreakdown: getUserBalanceBreakdown(actor.id),
+          ...(strikeNotice ? { strikeNotice } : {}),
+        });
+      }
+
       return res.json({
         escrow: updated,
         claimableBalances: getClaimableBalances(actor.id),
@@ -2745,6 +2828,7 @@ apiRouter.post(
         ONLY_BUYER_MARKS_FIAT_PAID: [403, 'Only the ETB buyer can submit fiat payment proof.'],
         ONLY_SELLER_SUBMITS_WORK_PROOF: [403, 'Only the seller/provider can submit delivery proof.'],
         PROOF_REF_REQUIRED: [400, 'Provide a payment reference or delivery link/notes.'],
+        UNOFFICIAL_RECEIPT_URL: [400, 'Unofficial or lookalike receipt link blocked. Use only official Telebirr (transactioninfo.ethiotelecom.et) or CBE (apps.cbe.com.et) receipt links.'],
         DUPLICATE_REFERENCE: [409, 'This payment reference has already been used on another escrow.'],
         TERMS_INTEGRITY_MISMATCH: [409, 'Escrow contract terms integrity check failed. Freeze & contact Admin.'],
         HOLDING_CONFIRMATION_REQUIRED: [409, 'Operator Admin must confirm holding in bank before payout release.'],
@@ -4062,6 +4146,15 @@ apiRouter.post(
     const actor = findUserById(req.user!.userId);
     if (!actor) return res.status(404).json({ error: 'User not found.' });
 
+    const urlScan = detectSuspiciousReceiptUrl(parsed.data.smsOrReference);
+    if (urlScan.suspicious) {
+      return res.status(400).json({
+        error:
+          urlScan.reason ||
+          'Unofficial or lookalike receipt link blocked. Use only official Telebirr or CBE links.',
+      });
+    }
+
     const extracted = extractReferenceFromEthiopianSms(parsed.data.smsOrReference);
     if (!extracted.reference) {
       return res.status(400).json({
@@ -4089,11 +4182,13 @@ apiRouter.post(
         }
 
         const railUsed = extracted.detectedRail || current.paymentRail;
-        const verificationUrl = buildReceiptVerificationUrl(
-          railUsed,
-          extracted.reference!,
-          current.sellerReceivingRails?.cbeAccount
-        );
+        const verificationUrl =
+          urlScan.officialUrl ||
+          buildReceiptVerificationUrl(
+            railUsed,
+            extracted.reference!,
+            current.sellerReceivingRails?.cbeAccount
+          );
         const now = new Date().toISOString();
 
         if (isP2P) {
@@ -4103,7 +4198,7 @@ apiRouter.post(
           current.receiptVerificationUrl = verificationUrl;
           current.proofNotes =
             parsed.data.notes?.trim() ||
-            `Direct ${railUsed} receipt attached (${extracted.amountEtb ? `${extracted.amountEtb.toLocaleString()} ETB` : 'reference verified'}).`;
+            `Direct ${railUsed} receipt attached (${extracted.amountEtb ? `${extracted.amountEtb.toLocaleString()} ETB` : 'awaiting bank-portal check'}).`;
           current.inspectionDeadline = new Date(Date.now() + 48 * 3600 * 1000).toISOString();
         } else {
           if (current.currency !== 'ETB' || current.status !== 'CREATED') {
@@ -4128,6 +4223,7 @@ apiRouter.post(
             reference: extracted.reference,
             detectedAmountEtb: extracted.amountEtb,
             verificationUrl,
+            fromOfficialQrOrUrl: Boolean(urlScan.officialUrl),
           },
           createdAt: now,
         });
@@ -4135,7 +4231,79 @@ apiRouter.post(
         return current;
       });
 
-      return res.json({ escrow: updated });
+      const isP2POrder = updated.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+      const expectedEtbTotal = isP2POrder
+        ? Number((updated.fiatEquivalentEtb || 0).toFixed(2))
+        : Number((updated.amount + updated.feeAmount).toFixed(2));
+      const railForCheck = extracted.detectedRail || updated.paymentRail;
+      const receiptVerification = await verifyOfficialReceiptForEscrow({
+        rail: railForCheck,
+        reference: extracted.reference!,
+        rawReceiptUrl: updated.receiptVerificationUrl,
+        expectedAmountEtb: expectedEtbTotal,
+        expectedReceiverAccount:
+          updated.settlementMode === 'OPERATOR_HOLDING'
+            ? updated.operatorHoldingAccountSnapshot?.accountNumber
+            : railForCheck === 'TELEBIRR'
+            ? updated.sellerReceivingRails?.telebirr
+            : updated.sellerReceivingRails?.cbeAccount,
+        expectedReceiverName:
+          updated.settlementMode === 'OPERATOR_HOLDING'
+            ? updated.operatorHoldingAccountSnapshot?.accountName
+            : updated.sellerName,
+        expectedSenderName: updated.buyerName,
+        orderCreatedAtIso: updated.createdAt,
+      });
+
+      const finalEscrow = await withEscrowLock(updated.id, async () => {
+        const cur = findEscrowById(updated.id);
+        if (!cur) return updated;
+        cur.receiptVerification = receiptVerification;
+        cur.updatedAt = new Date().toISOString();
+        cur.auditLogs.unshift({
+          id: crypto.randomUUID(),
+          escrowId: cur.id,
+          actorId: 'system_receipt_verifier',
+          actorName: 'Official Bank Receipt Guard',
+          action:
+            receiptVerification.status === 'VERIFIED'
+              ? 'ETB_RECEIPT_PORTAL_VERIFIED'
+              : receiptVerification.status === 'MISMATCH'
+              ? 'ETB_RECEIPT_PORTAL_MISMATCH'
+              : 'ETB_RECEIPT_PORTAL_CHECKED',
+          ipAddress: req.ip || '127.0.0.1',
+          metadata: {
+            status: receiptVerification.status,
+            source: receiptVerification.source,
+            checks: receiptVerification.checks,
+            mismatchReasons: receiptVerification.mismatchReasons,
+          },
+          createdAt: cur.updatedAt,
+        });
+        await saveEscrow(cur);
+        return cur;
+      });
+
+      if (isP2POrder) {
+        if (receiptVerification.status === 'MISMATCH') {
+          notifyUserTelegram(
+            finalEscrow.sellerId,
+            `Ethio-Escrow WARNING on ${finalEscrow.id}: Buyer submitted receipt ${extracted.reference}, but the official bank check found a mismatch!\n${receiptVerification.mismatchReasons.join(' ')}\nDo NOT release crypto until checked manually.`
+          );
+        } else if (receiptVerification.status === 'VERIFIED') {
+          notifyUserTelegram(
+            finalEscrow.sellerId,
+            `Ethio-Escrow Alert on ${finalEscrow.id}: Buyer receipt ${extracted.reference} was verified directly on the official bank portal. Still open your own bank app to confirm funds arrived before releasing.`
+          );
+        } else {
+          notifyUserTelegram(
+            finalEscrow.sellerId,
+            `Ethio-Escrow Alert on ${finalEscrow.id}: Buyer attached payment reference ${extracted.reference}. Official portal check needs manual confirmation — open your own bank app before releasing.`
+          );
+        }
+      }
+
+      return res.json({ escrow: finalEscrow, receiptVerification });
     } catch (err) {
       const code = err instanceof Error ? err.message : 'UNKNOWN';
       if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });
@@ -4151,6 +4319,85 @@ apiRouter.post(
       }
       return res.status(500).json({ error: 'Unable to attach ETB receipt.' });
     }
+  }
+);
+
+apiRouter.post(
+  '/escrows/:id/verify-receipt',
+  requireAuth,
+  requireActivePlatformAndUser,
+  financialRateLimiter,
+  async (req: AuthedRequest, res: Response) => {
+    const actor = findUserById(req.user!.userId);
+    if (!actor) return res.status(404).json({ error: 'User not found.' });
+    const escrow = findEscrowById(req.params.id);
+    if (!escrow) return res.status(404).json({ error: 'Escrow not found.' });
+    if (escrow.buyerId !== actor.id && escrow.sellerId !== actor.id && actor.role !== 'ARBITRATOR') {
+      return res.status(403).json({ error: 'Only parties to this escrow can re-verify its receipt.' });
+    }
+    if (!escrow.proofReference) {
+      return res.status(400).json({ error: 'No payment reference has been submitted yet for this escrow.' });
+    }
+    const isP2POrder = escrow.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+    const expectedEtbTotal = isP2POrder
+      ? Number((escrow.fiatEquivalentEtb || 0).toFixed(2))
+      : Number((escrow.amount + escrow.feeAmount).toFixed(2));
+    const urlToCheck =
+      escrow.receiptVerificationUrl ||
+      buildReceiptVerificationUrl(
+        escrow.paymentRail,
+        escrow.proofReference,
+        escrow.sellerReceivingRails?.cbeAccount
+      );
+    const receiptVerification = await verifyOfficialReceiptForEscrow({
+      rail: escrow.paymentRail,
+      reference: escrow.proofReference,
+      rawReceiptUrl: urlToCheck,
+      expectedAmountEtb: expectedEtbTotal,
+      expectedReceiverAccount:
+        escrow.settlementMode === 'OPERATOR_HOLDING'
+          ? escrow.operatorHoldingAccountSnapshot?.accountNumber
+          : escrow.paymentRail === 'TELEBIRR'
+          ? escrow.sellerReceivingRails?.telebirr
+          : escrow.sellerReceivingRails?.cbeAccount,
+      expectedReceiverName:
+        escrow.settlementMode === 'OPERATOR_HOLDING'
+          ? escrow.operatorHoldingAccountSnapshot?.accountName
+          : escrow.sellerName,
+      expectedSenderName: escrow.buyerName,
+      orderCreatedAtIso: escrow.createdAt,
+    });
+    const updated = await withEscrowLock(escrow.id, async () => {
+      const cur = findEscrowById(escrow.id);
+      if (!cur) return escrow;
+      cur.receiptVerificationUrl = urlToCheck;
+      cur.receiptVerification = receiptVerification;
+      cur.updatedAt = new Date().toISOString();
+      cur.auditLogs.unshift({
+        id: crypto.randomUUID(),
+        escrowId: cur.id,
+        actorId: actor.id,
+        actorName: actor.fullName,
+        action:
+          receiptVerification.status === 'VERIFIED'
+            ? 'ETB_RECEIPT_PORTAL_VERIFIED'
+            : receiptVerification.status === 'MISMATCH'
+            ? 'ETB_RECEIPT_PORTAL_MISMATCH'
+            : 'ETB_RECEIPT_PORTAL_CHECKED',
+        ipAddress: req.ip || '127.0.0.1',
+        metadata: {
+          status: receiptVerification.status,
+          source: receiptVerification.source,
+          checks: receiptVerification.checks,
+          mismatchReasons: receiptVerification.mismatchReasons,
+          manualRecheck: true,
+        },
+        createdAt: cur.updatedAt,
+      });
+      await saveEscrow(cur);
+      return cur;
+    });
+    return res.json({ escrow: updated, receiptVerification });
   }
 );
 
@@ -4190,6 +4437,52 @@ async function processIncomingEtbSms(input: {
 
   const extracted = extractReferenceFromEthiopianSms(input.smsText);
   const now = new Date().toISOString();
+
+  // Reject spoofed/unofficial SMS sender IDs on live Android SMS Bridge webhooks
+  const senderTrusted = isTrustedEthiopianBankSmsSender(input.sender);
+  if (input.source === 'ANDROID_WEBHOOK' && !senderTrusted) {
+    await recordSmsBridgeEvent({
+      id: crypto.randomUUID(),
+      escrowId: escrow?.id || input.escrowId || 'UNMATCHED',
+      etbPaymentMemo: escrow?.etbPaymentMemo,
+      sender: input.sender,
+      detectedRail: extracted.detectedRail || escrow?.paymentRail,
+      reference: extracted.reference || undefined,
+      amountEtb: extracted.amountEtb,
+      status: 'REJECTED',
+      reason: 'Untrusted SMS sender ID — only official Ethiopian bank shortcodes (e.g. 127, CBE, MPESA) are accepted.',
+      source: input.source,
+      createdAt: now,
+    });
+    return {
+      ok: false,
+      statusCode: 403,
+      error: 'Untrusted SMS sender ID. Forwarded SMS must come from an official Ethiopian bank shortcode.',
+    };
+  }
+
+  // Block phishing / unofficial URLs embedded in forwarded SMS text
+  const smsUrlScan = detectSuspiciousReceiptUrl(input.smsText);
+  if (smsUrlScan.suspicious) {
+    await recordSmsBridgeEvent({
+      id: crypto.randomUUID(),
+      escrowId: escrow?.id || input.escrowId || 'UNMATCHED',
+      etbPaymentMemo: escrow?.etbPaymentMemo,
+      sender: input.sender,
+      detectedRail: extracted.detectedRail || escrow?.paymentRail,
+      reference: extracted.reference || undefined,
+      amountEtb: extracted.amountEtb,
+      status: 'REJECTED',
+      reason: smsUrlScan.reason || 'Unofficial or lookalike receipt link blocked in SMS.',
+      source: input.source,
+      createdAt: now,
+    });
+    return {
+      ok: false,
+      statusCode: 400,
+      error: smsUrlScan.reason || 'Unofficial or lookalike receipt link blocked in SMS.',
+    };
+  }
 
   if (!escrow) {
     await recordSmsBridgeEvent({
@@ -4310,9 +4603,11 @@ async function processIncomingEtbSms(input: {
       }
 
       current.smsVerified = true;
+      current.smsSender = input.sender;
+      current.smsSenderVerified = senderTrusted;
       current.proofReference = extracted.reference!;
-      current.receiptVerificationUrl = verificationUrl;
-      current.proofNotes = `Auto-verified via ${input.source === 'SIMULATOR' ? 'SMS Bridge Simulator' : 'Android SMS Bridge'}${input.sender ? ` [${input.sender}]` : ''} (${extracted.amountEtb!.toLocaleString()} ETB)`;
+      current.receiptVerificationUrl = smsUrlScan.officialUrl || verificationUrl;
+      current.proofNotes = `Auto-verified via ${input.source === 'SIMULATOR' ? 'SMS Bridge Simulator' : 'Android SMS Bridge'}${input.sender ? ` [${input.sender}${senderTrusted ? ' · official shortcode' : ''}]` : ''} (${extracted.amountEtb!.toLocaleString()} ETB). Seller must still confirm funds in bank app before releasing.`;
       current.updatedAt = now;
       current.auditLogs.unshift({
         id: crypto.randomUUID(),
@@ -4326,8 +4621,9 @@ async function processIncomingEtbSms(input: {
           reference: extracted.reference,
           amountEtb: extracted.amountEtb,
           sender: input.sender,
+          senderTrusted,
           memo: current.etbPaymentMemo,
-          verificationUrl,
+          verificationUrl: current.receiptVerificationUrl,
         },
         createdAt: now,
       });
@@ -4341,18 +4637,45 @@ async function processIncomingEtbSms(input: {
         detectedRail: railUsed,
         reference: extracted.reference!,
         amountEtb: extracted.amountEtb!,
-        verificationUrl,
+        verificationUrl: current.receiptVerificationUrl,
         status: 'VERIFIED',
-        reason: `Auto-verified ${extracted.amountEtb!.toLocaleString()} ETB via ${railUsed}`,
+        reason: `Verified shortcode SMS ${extracted.amountEtb!.toLocaleString()} ETB via ${railUsed}`,
         source: input.source,
         createdAt: now,
       });
       return current;
     });
 
+    const portalVerification = await verifyOfficialReceiptForEscrow({
+      rail: extracted.detectedRail || updated.paymentRail,
+      reference: extracted.reference!,
+      rawReceiptUrl: updated.receiptVerificationUrl,
+      expectedAmountEtb: expectedEtb,
+      expectedReceiverAccount:
+        updated.settlementMode === 'OPERATOR_HOLDING'
+          ? updated.operatorHoldingAccountSnapshot?.accountNumber
+          : updated.paymentRail === 'TELEBIRR'
+          ? updated.sellerReceivingRails?.telebirr
+          : updated.sellerReceivingRails?.cbeAccount,
+      expectedReceiverName:
+        updated.settlementMode === 'OPERATOR_HOLDING'
+          ? updated.operatorHoldingAccountSnapshot?.accountName
+          : updated.sellerName,
+      expectedSenderName: updated.buyerName,
+      orderCreatedAtIso: updated.createdAt,
+    });
+    const finalSmsEscrow = await withEscrowLock(updated.id, async () => {
+      const cur = findEscrowById(updated.id);
+      if (!cur) return updated;
+      cur.receiptVerification = portalVerification;
+      cur.updatedAt = new Date().toISOString();
+      await saveEscrow(cur);
+      return cur;
+    });
+
     return {
       ok: true,
-      escrow: updated,
+      escrow: finalSmsEscrow,
       reference: extracted.reference!,
       amountEtb: extracted.amountEtb!,
     };
@@ -6669,6 +6992,74 @@ const AdminForceActionSchema = z.object({
     'FORCE_RELEASE_PAYOUT',
   ]),
   notes: z.string().max(400).optional(),
+});
+
+apiRouter.post('/admin/escrows/:id/verify-receipt', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  const escrow = findEscrowById(req.params.id);
+  if (!escrow) return res.status(404).json({ error: 'Escrow not found.' });
+  if (!escrow.proofReference) {
+    return res.status(400).json({ error: 'No payment reference submitted for this escrow yet.' });
+  }
+  const isP2POrder = escrow.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+  const expectedEtbTotal = isP2POrder
+    ? Number((escrow.fiatEquivalentEtb || 0).toFixed(2))
+    : Number((escrow.amount + escrow.feeAmount).toFixed(2));
+  const urlToCheck =
+    escrow.receiptVerificationUrl ||
+    buildReceiptVerificationUrl(
+      escrow.paymentRail,
+      escrow.proofReference,
+      escrow.sellerReceivingRails?.cbeAccount
+    );
+  const receiptVerification = await verifyOfficialReceiptForEscrow({
+    rail: escrow.paymentRail,
+    reference: escrow.proofReference,
+    rawReceiptUrl: urlToCheck,
+    expectedAmountEtb: expectedEtbTotal,
+    expectedReceiverAccount:
+      escrow.settlementMode === 'OPERATOR_HOLDING'
+        ? escrow.operatorHoldingAccountSnapshot?.accountNumber
+        : escrow.paymentRail === 'TELEBIRR'
+        ? escrow.sellerReceivingRails?.telebirr
+        : escrow.sellerReceivingRails?.cbeAccount,
+    expectedReceiverName:
+      escrow.settlementMode === 'OPERATOR_HOLDING'
+        ? escrow.operatorHoldingAccountSnapshot?.accountName
+        : escrow.sellerName,
+    expectedSenderName: escrow.buyerName,
+    orderCreatedAtIso: escrow.createdAt,
+  });
+  const updated = await withEscrowLock(escrow.id, async () => {
+    const cur = findEscrowById(escrow.id);
+    if (!cur) return escrow;
+    cur.receiptVerificationUrl = urlToCheck;
+    cur.receiptVerification = receiptVerification;
+    cur.updatedAt = new Date().toISOString();
+    cur.auditLogs.unshift({
+      id: crypto.randomUUID(),
+      escrowId: cur.id,
+      actorId: 'admin_operator',
+      actorName: 'Admin Receipt Verification',
+      action:
+        receiptVerification.status === 'VERIFIED'
+          ? 'ETB_RECEIPT_PORTAL_VERIFIED'
+          : receiptVerification.status === 'MISMATCH'
+          ? 'ETB_RECEIPT_PORTAL_MISMATCH'
+          : 'ETB_RECEIPT_PORTAL_CHECKED',
+      ipAddress: getRequestIp(req),
+      metadata: {
+        status: receiptVerification.status,
+        source: receiptVerification.source,
+        checks: receiptVerification.checks,
+        mismatchReasons: receiptVerification.mismatchReasons,
+        adminInitiated: true,
+      },
+      createdAt: cur.updatedAt,
+    });
+    await saveEscrow(cur);
+    return cur;
+  });
+  return res.json({ escrow: updated, receiptVerification });
 });
 
 apiRouter.post('/admin/escrows/:id/force-action', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {

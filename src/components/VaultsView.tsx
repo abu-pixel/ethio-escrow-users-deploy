@@ -1,21 +1,26 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import jsQR from 'jsqr';
 import {
   AlertTriangle,
   ArrowDownToLine,
+  Camera,
   CheckCircle2,
   Clock,
   CreditCard,
   Download,
   ExternalLink,
   FileCheck2,
+  ImageUp,
   Lock,
   MessageSquare,
+  RefreshCw,
   Search,
   Send,
   ShieldAlert,
   ShieldCheck,
   Star,
   Wallet,
+  XCircle,
 } from 'lucide-react';
 import { computeTermsSha256, escrowApi } from '../lib/api.ts';
 import {
@@ -170,6 +175,33 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
 
   const [p2pReleaseChecked, setP2pReleaseChecked] = useState(false);
   const [buyerNameMatchChecked, setBuyerNameMatchChecked] = useState(false);
+  const [qrScannerOpen, setQrScannerOpen] = useState(false);
+  const [qrScanStatus, setQrScanStatus] = useState<string | null>(null);
+  const [recheckingReceipt, setRecheckingReceipt] = useState(false);
+  const qrVideoRef = useRef<HTMLVideoElement | null>(null);
+  const qrCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const qrStreamRef = useRef<MediaStream | null>(null);
+  const qrTimerRef = useRef<number | null>(null);
+  const qrFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const stopReceiptQrCamera = () => {
+    if (qrTimerRef.current !== null) {
+      window.clearInterval(qrTimerRef.current);
+      qrTimerRef.current = null;
+    }
+    if (qrStreamRef.current) {
+      qrStreamRef.current.getTracks().forEach((t) => t.stop());
+      qrStreamRef.current = null;
+    }
+    setQrScannerOpen(false);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (qrTimerRef.current !== null) window.clearInterval(qrTimerRef.current);
+      if (qrStreamRef.current) qrStreamRef.current.getTracks().forEach((t) => t.stop());
+    };
+  }, []);
 
   useEffect(() => {
     const id = setInterval(() => setNowMs(Date.now()), 30000);
@@ -381,6 +413,104 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
     }
   };
 
+  const applyScannedReceiptQr = (raw: string) => {
+    const cleaned = raw.trim();
+    if (!cleaned) return;
+    setSmsOrRefInput(cleaned);
+    setQrScanStatus('QR code scanned! Review it and tap Verify & Attach ETB Receipt.');
+    setActionError(null);
+    stopReceiptQrCamera();
+  };
+
+  const startReceiptQrCamera = async () => {
+    setQrScanStatus(null);
+    setActionError(null);
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setActionError('Camera is not available here. Upload a photo of the receipt QR instead.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'environment' },
+      });
+      qrStreamRef.current = stream;
+      setQrScannerOpen(true);
+      window.setTimeout(() => {
+        const video = qrVideoRef.current;
+        if (video) {
+          video.srcObject = stream;
+          video.play().catch(() => undefined);
+        }
+        qrTimerRef.current = window.setInterval(() => {
+          const v = qrVideoRef.current;
+          const c = qrCanvasRef.current;
+          if (!v || !c || v.readyState < 2) return;
+          c.width = v.videoWidth || 320;
+          c.height = v.videoHeight || 240;
+          const ctx = c.getContext('2d');
+          if (!ctx) return;
+          ctx.drawImage(v, 0, 0, c.width, c.height);
+          const img = ctx.getImageData(0, 0, c.width, c.height);
+          const code = jsQR(img.data, img.width, img.height);
+          if (code?.data) {
+            applyScannedReceiptQr(code.data);
+          }
+        }, 300);
+      }, 80);
+    } catch {
+      setActionError('Camera permission was denied. You can still upload a QR photo or paste the official link.');
+    }
+  };
+
+  const handleReceiptQrFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setQrScanStatus(null);
+    setActionError(null);
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = img.width;
+        canvas.height = img.height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          setActionError('Could not read the selected image.');
+          return;
+        }
+        ctx.drawImage(img, 0, 0);
+        const data = ctx.getImageData(0, 0, canvas.width, canvas.height);
+        const code = jsQR(data.data, data.width, data.height);
+        if (!code?.data) {
+          setActionError('No readable QR code found in that image. Make sure the Telebirr/CBE QR is sharp and cropped.');
+          return;
+        }
+        applyScannedReceiptQr(code.data);
+      };
+      img.onerror = () => setActionError('Could not decode the selected image.');
+      img.src = String(reader.result || '');
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleRecheckReceipt = async () => {
+    if (!activeEscrow || !token) return;
+    setRecheckingReceipt(true);
+    setActionError(null);
+    setActionSuccess(null);
+    try {
+      const res = await escrowApi.verifyEscrowReceipt(token, activeEscrow.id);
+      onEscrowUpdated(res.escrow);
+      setActionSuccess(res.receiptVerification.summary);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to re-check bank receipt right now.');
+    } finally {
+      setRecheckingReceipt(false);
+    }
+  };
+
   const handleSubmitSmsReceipt = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeEscrow || !token || !smsOrRefInput.trim()) return;
@@ -393,8 +523,10 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
       });
       onEscrowUpdated(res.escrow);
       setSmsOrRefInput('');
+      setQrScanStatus(null);
       setActionSuccess(
-        `Extracted reference ${res.escrow.proofReference || ''} and updated escrow ${res.escrow.id}.`
+        res.receiptVerification?.summary ||
+          `Extracted reference ${res.escrow.proofReference || ''} and updated escrow ${res.escrow.id}.`
       );
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Unable to parse Ethiopian bank receipt');
@@ -1051,33 +1183,115 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
               </div>
 
               {activeEscrow.proofReference && (
-                <div className="border-t border-slate-200 pt-4 text-xs dark:border-slate-800">
+                <div className="space-y-2.5 border-t border-slate-200 pt-4 text-xs dark:border-slate-800">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="font-semibold text-slate-800 dark:text-slate-200">
                       Payment Reference Number
                       {activeEscrow.smsVerified && (
                         <span className="ml-2 font-medium text-emerald-700 dark:text-emerald-400">
-                          · Auto-checked by SMS
+                          · {activeEscrow.smsSenderVerified ? `Verified SMS shortcode (${activeEscrow.smsSender || 'Bank'})` : 'Auto-checked by SMS'}
                         </span>
                       )}
                     </div>
-                    {activeEscrow.receiptVerificationUrl && (
-                      <a
-                        href={activeEscrow.receiptVerificationUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 font-medium text-emerald-700 hover:underline dark:text-emerald-400"
-                      >
-                        Verify Official Telebirr / CBE Receipt
-                        <ExternalLink className="h-3 w-3" />
-                      </a>
-                    )}
+                    <div className="flex flex-wrap items-center gap-3">
+                      {activeEscrow.receiptVerificationUrl && (
+                        <a
+                          href={activeEscrow.receiptVerificationUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 font-medium text-emerald-700 hover:underline dark:text-emerald-400"
+                        >
+                          Open Official Receipt
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      )}
+                      {isP2P && (
+                        <button
+                          type="button"
+                          onClick={handleRecheckReceipt}
+                          disabled={recheckingReceipt}
+                          className="inline-flex items-center gap-1 font-semibold text-slate-700 hover:text-emerald-700 disabled:opacity-50 dark:text-slate-300 dark:hover:text-emerald-400"
+                        >
+                          <RefreshCw className={`h-3 w-3 ${recheckingReceipt ? 'animate-spin' : ''}`} />
+                          {recheckingReceipt ? 'Checking...' : 'Re-check Receipt'}
+                        </button>
+                      )}
+                    </div>
                   </div>
-                  <div className="mt-1 font-mono text-slate-900 dark:text-slate-100">
+                  <div className="font-mono text-slate-900 dark:text-slate-100">
                     {activeEscrow.proofReference}
                   </div>
                   {activeEscrow.proofNotes && (
-                    <p className="mt-1 text-slate-600 dark:text-slate-400">{activeEscrow.proofNotes}</p>
+                    <p className="text-slate-600 dark:text-slate-400">{activeEscrow.proofNotes}</p>
+                  )}
+                  {activeEscrow.receiptVerification && (
+                    <div
+                      className={`space-y-2 rounded-lg border p-3 text-[11px] ${
+                        activeEscrow.receiptVerification.status === 'VERIFIED'
+                          ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-200'
+                          : activeEscrow.receiptVerification.status === 'MISMATCH' ||
+                            activeEscrow.receiptVerification.status === 'BLOCKED_DOMAIN'
+                          ? 'border-red-300 bg-red-50 text-red-950 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200'
+                          : 'border-amber-200 bg-amber-50/80 text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/30 dark:text-amber-200'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 font-semibold">
+                        <span className="inline-flex items-center gap-1.5">
+                          {activeEscrow.receiptVerification.status === 'VERIFIED' ? (
+                            <ShieldCheck className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
+                          ) : activeEscrow.receiptVerification.status === 'MISMATCH' ||
+                            activeEscrow.receiptVerification.status === 'BLOCKED_DOMAIN' ? (
+                            <XCircle className="h-3.5 w-3.5 text-red-700 dark:text-red-400" />
+                          ) : (
+                            <AlertTriangle className="h-3.5 w-3.5 text-amber-700 dark:text-amber-400" />
+                          )}
+                          {activeEscrow.receiptVerification.status === 'VERIFIED'
+                            ? 'Official Bank Portal Verified'
+                            : activeEscrow.receiptVerification.status === 'MISMATCH'
+                            ? 'Receipt Mismatch Warning'
+                            : activeEscrow.receiptVerification.status === 'BLOCKED_DOMAIN'
+                            ? 'Unofficial Link Blocked'
+                            : activeEscrow.receiptVerification.status === 'MANUAL_REQUIRED'
+                            ? 'No Public Bank Portal — Confirm in Bank App'
+                            : 'Portal Check Pending — Confirm in Bank App'}
+                        </span>
+                        <span className="font-normal opacity-80">
+                          {new Date(activeEscrow.receiptVerification.checkedAt).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </span>
+                      </div>
+                      <p className="leading-relaxed">{activeEscrow.receiptVerification.summary}</p>
+                      <div className="grid grid-cols-2 gap-x-3 gap-y-1 pt-0.5 sm:grid-cols-3">
+                        {[
+                          ['Official Domain', activeEscrow.receiptVerification.checks.domainAllowlisted],
+                          ['Reference', activeEscrow.receiptVerification.checks.referenceMatched],
+                          ['ETB Amount', activeEscrow.receiptVerification.checks.amountMatched],
+                          ['Receiver', activeEscrow.receiptVerification.checks.receiverMatched],
+                          ['Sender Name', activeEscrow.receiptVerification.checks.senderNameMatched],
+                          ['After Order Time', activeEscrow.receiptVerification.checks.timestampAfterOrder],
+                        ].map(([label, val]) => (
+                          <div key={String(label)} className="inline-flex items-center gap-1">
+                            {val === true ? (
+                              <CheckCircle2 className="h-3 w-3 text-emerald-700 dark:text-emerald-400" />
+                            ) : val === false ? (
+                              <XCircle className="h-3 w-3 text-red-700 dark:text-red-400" />
+                            ) : (
+                              <Clock className="h-3 w-3 opacity-60" />
+                            )}
+                            <span>{label}</span>
+                          </div>
+                        ))}
+                      </div>
+                      {activeEscrow.receiptVerification.mismatchReasons.length > 0 && (
+                        <ul className="list-disc space-y-0.5 pl-4 font-medium">
+                          {activeEscrow.receiptVerification.mismatchReasons.map((r, i) => (
+                            <li key={i}>{r}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
                   )}
                 </div>
               )}
@@ -1132,15 +1346,51 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                     <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
                       {activeEscrow.etbPaymentMemo || activeEscrow.id}
                     </span>
-                    , then paste the Telebirr / CBE confirmation SMS or transaction ID below to generate a verifiable
-                    receipt link.
+                    . Scan the official Telebirr / CBE receipt QR code or paste the official link/SMS below.
+                    Screenshots or uploaded PDF files alone are never accepted.
                   </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => (qrScannerOpen ? stopReceiptQrCamera() : startReceiptQrCamera())}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-50 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-300"
+                    >
+                      <Camera className="h-3.5 w-3.5" />
+                      {qrScannerOpen ? 'Close Camera' : 'Scan Receipt QR'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => qrFileInputRef.current?.click()}
+                      className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                    >
+                      <ImageUp className="h-3.5 w-3.5" />
+                      Read QR from Photo
+                    </button>
+                    <input
+                      ref={qrFileInputRef}
+                      type="file"
+                      accept="image/*"
+                      onChange={handleReceiptQrFileUpload}
+                      className="hidden"
+                    />
+                  </div>
+                  {qrScannerOpen && (
+                    <div className="overflow-hidden rounded-lg border border-emerald-300 bg-black">
+                      <video ref={qrVideoRef} playsInline muted className="max-h-56 w-full object-cover" />
+                      <canvas ref={qrCanvasRef} className="hidden" />
+                    </div>
+                  )}
+                  {qrScanStatus && (
+                    <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                      {qrScanStatus}
+                    </p>
+                  )}
                   <textarea
                     rows={2}
                     required
                     value={smsOrRefInput}
                     onChange={(e) => setSmsOrRefInput(e.target.value)}
-                    placeholder="Paste Telebirr/CBE SMS or TX reference (e.g., https://transactioninfo.ethiotelecom.et/receipt/BCH4920X1A or FT26340ABC12)..."
+                    placeholder="Scan official QR or paste Telebirr/CBE link or SMS (e.g., https://transactioninfo.ethiotelecom.et/receipt/BCH4920X1A or FT26340ABC12)..."
                     className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                   <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1153,7 +1403,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                     </button>
                     {paymentConfig?.smsWebhookConfigured && (
                       <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Signed SMS Auto-Verify Bridge Active
+                        Shortcode SMS Bridge Active
                       </span>
                     )}
                   </div>
