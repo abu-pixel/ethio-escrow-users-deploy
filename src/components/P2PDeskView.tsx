@@ -4,6 +4,8 @@ import { escrowApi } from '../lib/api.ts';
 import {
   ETHIOPIAN_PAYMENT_RAILS,
   PAYMENT_RAIL_LABELS,
+  type BalanceBreakdown,
+  type CurrencyCode,
   type EscrowOrder,
   type P2POffer,
   type PaymentCapabilities,
@@ -17,9 +19,15 @@ interface P2PDeskViewProps {
   user: UserProfile | null;
   token: string | null;
   paymentConfig?: PaymentCapabilities | null;
+  claimableBalances?: Partial<Record<CurrencyCode, number>>;
+  balanceBreakdown?: BalanceBreakdown | null;
   onRequireAuth: () => void;
   onOrderCreated: (order: EscrowOrder) => void;
-  onOfferCreated: (offer: P2POffer) => void;
+  onOfferCreated: (
+    offer: P2POffer,
+    breakdown?: BalanceBreakdown,
+    balances?: Partial<Record<CurrencyCode, number>>
+  ) => void;
   onOffersRefresh: () => void;
 }
 
@@ -28,6 +36,8 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
   user,
   token,
   paymentConfig,
+  claimableBalances = {},
+  balanceBreakdown = null,
   onRequireAuth,
   onOrderCreated,
   onOfferCreated,
@@ -57,12 +67,15 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
   const [newAvail, setNewAvail] = useState('2500');
   const [newRails, setNewRails] = useState<PaymentRail[]>(['TELEBIRR', 'CBE_BIRR']);
   const [publishError, setPublishError] = useState<string | null>(null);
+  const [needsPriceConfirm, setNeedsPriceConfirm] = useState(false);
+  const [confirmExtremePrice, setConfirmExtremePrice] = useState(false);
 
   const [myOffers, setMyOffers] = useState<P2POffer[]>([]);
   const [showMyOffers, setShowMyOffers] = useState(false);
+  const [offerActionNotice, setOfferActionNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    if (token && user && user.kycTier >= 2) {
+    if (token && user) {
       escrowApi
         .getMyP2POffers(token)
         .then((res) => setMyOffers(Array.isArray(res?.offers) ? res.offers : []))
@@ -71,6 +84,33 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
       setMyOffers([]);
     }
   }, [token, user, safeOffers]);
+
+  const activeTradeCooldownMins = useMemo(() => {
+    if (!user?.tradeCooldownUntil) return 0;
+    const ms = Date.parse(user.tradeCooldownUntil) - Date.now();
+    return Number.isFinite(ms) && ms > 0 ? Math.ceil(ms / 60000) : 0;
+  }, [user?.tradeCooldownUntil]);
+
+  const activeWithdrawCooldownHrs = useMemo(() => {
+    if (!user?.withdrawCooldownUntil) return 0;
+    const ms = Date.parse(user.withdrawCooldownUntil) - Date.now();
+    return Number.isFinite(ms) && ms > 0 ? Math.ceil(ms / 3600000) : 0;
+  }, [user?.withdrawCooldownUntil]);
+
+  const balanceSummaryAssets = useMemo(() => {
+    const assets: CurrencyCode[] = ['USDT', 'USDC', 'ETH', 'BTC'];
+    return assets
+      .map((asset) => {
+        const available = balanceBreakdown?.available?.[asset] ?? claimableBalances[asset] ?? 0;
+        const lockedAds = balanceBreakdown?.lockedInOffers?.[asset] ?? 0;
+        const lockedTrades = balanceBreakdown?.lockedInEscrows?.[asset] ?? 0;
+        return { asset, available, lockedAds, lockedTrades };
+      })
+      .filter((row) => row.available > 0 || row.lockedAds > 0 || row.lockedTrades > 0);
+  }, [balanceBreakdown, claimableBalances]);
+
+  const selectedAssetAvailable =
+    balanceBreakdown?.available?.[newAsset] ?? claimableBalances[newAsset] ?? 0;
 
   const marketBenchmarks = useMemo(() => {
     const usdtSell = safeOffers.filter((o) => o.cryptoAsset === 'USDT' && o.side === 'SELL_CRYPTO');
@@ -192,11 +232,21 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
         maxEtb: Number(newMaxEtb),
         availableCrypto: Number(newAvail),
         paymentMethods: newRails,
+        confirmExtremePrice: confirmExtremePrice || undefined,
       });
       setShowPublishModal(false);
-      onOfferCreated(res.offer);
+      setNeedsPriceConfirm(false);
+      setConfirmExtremePrice(false);
+      setOfferActionNotice(
+        res.offer.side === 'SELL_CRYPTO'
+          ? `Offer live! ${res.offer.availableCrypto} ${res.offer.cryptoAsset} is safely locked while this ad is listed. Remove the offer anytime to unlock unused funds.`
+          : `Buy offer published! Complete trades promptly to keep your account in good standing.`
+      );
+      onOfferCreated(res.offer, res.balanceBreakdown, res.claimableBalances);
     } catch (err) {
-      setPublishError(err instanceof Error ? err.message : 'Unable to publish offer');
+      const msg = err instanceof Error ? err.message : 'Unable to publish offer';
+      setPublishError(msg);
+      setNeedsPriceConfirm(msg.includes('Confirm unusual price'));
     } finally {
       setSubmitting(false);
     }
@@ -204,14 +254,31 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
 
   const handleToggleOffer = async (offer: P2POffer) => {
     if (!token) return;
-    await escrowApi.updateP2POffer(token, offer.id, { isActive: !offer.isActive });
-    onOffersRefresh();
+    setOfferActionNotice(null);
+    try {
+      await escrowApi.updateP2POffer(token, offer.id, { isActive: !offer.isActive });
+      onOffersRefresh();
+    } catch (err) {
+      setOfferActionNotice(err instanceof Error ? err.message : 'Unable to update offer right now.');
+    }
   };
 
   const handleDeleteOffer = async (offerId: string) => {
     if (!token) return;
-    await escrowApi.deleteP2POffer(token, offerId);
-    onOffersRefresh();
+    setOfferActionNotice(null);
+    try {
+      const res = await escrowApi.deleteP2POffer(token, offerId);
+      if (res.unlockedCrypto && res.unlockedCrypto > 0) {
+        setOfferActionNotice(
+          `Offer removed. ${res.unlockedCrypto} ${res.asset || ''} returned straight to your Available balance.`
+        );
+      } else {
+        setOfferActionNotice('Offer removed.');
+      }
+      onOffersRefresh();
+    } catch (err) {
+      setOfferActionNotice(err instanceof Error ? err.message : 'Unable to remove offer right now.');
+    }
   };
 
   return (
@@ -256,6 +323,73 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
           </button>
         </div>
       </section>
+
+      {/* Active Safety Cooldown / Balance Status Banners */}
+      {user && activeTradeCooldownMins > 0 && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+          <span className="font-semibold">Temporary Trading Pause:</span> New orders and Buy ads are paused for about{' '}
+          <span className="font-mono font-semibold">{activeTradeCooldownMins} min</span> due to recent unpaid order cancellations.
+          You can still finish open trades or view your balances.
+        </div>
+      )}
+      {user && activeWithdrawCooldownHrs > 0 && (
+        <div className="rounded-xl border border-slate-300 bg-slate-50 px-4 py-3 text-xs text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200">
+          <span className="font-semibold">Security Hold on Withdrawals:</span> External withdrawals and transfers are paused for{' '}
+          <span className="font-mono font-semibold">{activeWithdrawCooldownHrs} hr</span> ({user.withdrawCooldownReason || 'recent security change'}).
+          Trading and deposits work normally.
+        </div>
+      )}
+      {offerActionNotice && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200">
+          <span>{offerActionNotice}</span>
+          <button
+            type="button"
+            onClick={() => setOfferActionNotice(null)}
+            aria-label="Dismiss notice"
+            className="shrink-0 text-emerald-800 hover:text-emerald-950 dark:text-emerald-300"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Available vs Locked Balance Strip */}
+      {user && balanceSummaryAssets.length > 0 && (
+        <section className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+          <div className="mb-2.5 flex items-center justify-between">
+            <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+              Your Trading Balances (Available vs. Locked)
+            </h2>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              Locked funds cannot be withdrawn or double-spent
+            </span>
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            {balanceSummaryAssets.map((row) => (
+              <div
+                key={row.asset}
+                className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950"
+              >
+                <div className="font-semibold text-slate-900 dark:text-slate-100">{row.asset}</div>
+                <div className="mt-1 flex items-center justify-between font-mono tabular-nums text-[11px]">
+                  <span className="text-slate-500 dark:text-slate-400">Available</span>
+                  <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                    {row.available}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between font-mono tabular-nums text-[11px]">
+                  <span className="text-slate-500 dark:text-slate-400">Locked in Ads</span>
+                  <span className="text-slate-700 dark:text-slate-300">{row.lockedAds}</span>
+                </div>
+                <div className="flex items-center justify-between font-mono tabular-nums text-[11px]">
+                  <span className="text-slate-500 dark:text-slate-400">Locked in Trades</span>
+                  <span className="text-amber-700 dark:text-amber-400">{row.lockedTrades}</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Simple 3-Step Safe Trading Strip */}
       <section className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-white p-4 text-xs dark:border-slate-800 dark:bg-slate-900 sm:grid-cols-3">
@@ -340,9 +474,15 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
                   </span>
                   <span className="text-slate-500 dark:text-slate-400 font-mono tabular-nums">
                     {' '}
-                    · {offer.priceEtbPerUnit} ETB · Avail: {offer.availableCrypto} {offer.cryptoAsset} ·{' '}
+                    · {offer.priceEtbPerUnit} ETB · {offer.availableCrypto} {offer.cryptoAsset}{' '}
+                    {offer.side === 'SELL_CRYPTO' && offer.lockedByOffer ? '(locked safely)' : 'avail'} ·{' '}
                     {offer.isActive ? 'Active' : 'Paused'}
                   </span>
+                  {offer.side === 'SELL_CRYPTO' && offer.lockedByOffer && offer.availableCrypto > 0 && (
+                    <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      Remove this offer anytime to return {offer.availableCrypto} {offer.cryptoAsset} straight to Available.
+                    </div>
+                  )}
                 </div>
                 <div className="flex items-center gap-2">
                   <button
@@ -769,7 +909,9 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
                   Publish P2P Liquidity Offer
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-                  Requires KYC Tier 2 verification. Orders settle through EthioEscrowVault.
+                  {newSide === 'SELL_CRYPTO'
+                    ? `Your deposited ${newAsset} locks safely while this offer is live and unlocks immediately if removed.`
+                    : 'Level 1 accounts can post Buy offers up to 250,000 ETB. Unpaid spam cancellations trigger warnings and pauses.'}
                 </p>
               </div>
               <button
@@ -784,8 +926,19 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
 
             <form onSubmit={handlePublishOffer} className="mt-4 space-y-3">
               {publishError && (
-                <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300">
-                  {publishError}
+                <div className="space-y-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300">
+                  <div>{publishError}</div>
+                  {needsPriceConfirm && (
+                    <label className="flex cursor-pointer items-center gap-2 font-medium text-red-900 dark:text-red-200">
+                      <input
+                        type="checkbox"
+                        checked={confirmExtremePrice}
+                        onChange={(e) => setConfirmExtremePrice(e.target.checked)}
+                        className="h-4 w-4 rounded border-red-400 text-emerald-700"
+                      />
+                      Confirm unusual price (I double-checked for typos)
+                    </label>
+                  )}
                 </div>
               )}
 
@@ -895,6 +1048,21 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
                   />
                 </div>
               </div>
+
+              {newSide === 'SELL_CRYPTO' && (
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200">
+                  Your available <span className="font-semibold">{newAsset}</span>:{' '}
+                  <span className="font-mono font-semibold tabular-nums">{selectedAssetAvailable}</span>.{' '}
+                  {selectedAssetAvailable > 0
+                    ? `Only the amount you offer gets locked — the rest stays free to trade or withdraw.`
+                    : `Deposit ${newAsset} first in Crypto Apps before posting a Sell offer.`}
+                </div>
+              )}
+              {newSide === 'BUY_CRYPTO' && (
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-700 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300">
+                  Buyers have <span className="font-semibold">30 minutes</span> to pay from a Telebirr or bank account in their own name. Repeated unpaid cancellations in 24h trigger pauses (15m → 1h → 24h) and repeat abuse results in a permanent ban.
+                </div>
+              )}
 
               <div>
                 <div className="flex items-center justify-between">

@@ -160,6 +160,11 @@ export interface UserRecord {
   lastLoginIp?: string;
   loginCount?: number;
   deviceResetCount?: number;
+  spamStrikeTimestamps?: string[];
+  strikeCycleHits?: string[];
+  tradeCooldownUntil?: string;
+  withdrawCooldownUntil?: string;
+  withdrawCooldownReason?: string;
   activityLog?: UserActivityEntry[];
   createdAt: string;
 }
@@ -178,6 +183,8 @@ export interface P2POfferRecord {
   minEtb: number;
   maxEtb: number;
   availableCrypto: number;
+  lockedByOffer?: boolean;
+  lockedCryptoAmount?: number;
   paymentMethods: PaymentRail[];
   isActive: boolean;
   createdAt: string;
@@ -281,6 +288,9 @@ export interface EscrowOrderRecord {
   etbPaymentMemo?: string;
   receiptVerificationUrl?: string;
   smsVerified?: boolean;
+  buyerNameMatchConfirmed?: boolean;
+  fundingSource?: 'OFFER_LOCKED' | 'DIRECT_LEDGER' | 'ONCHAIN';
+  offerSide?: 'BUY_CRYPTO' | 'SELL_CRYPTO';
   custodyVerification?: CustodyVerificationType;
   onchainTxHash?: string;
   onchainChain?: EvmChainName;
@@ -554,6 +564,7 @@ export interface DatabaseState {
   p2pOffers: P2POfferRecord[];
   escrows: Record<string, EscrowOrderRecord>;
   claimableBalances: Record<string, Partial<Record<CurrencyCode, number>>>;
+  lockedBalances?: Record<string, Partial<Record<CurrencyCode, number>>>;
   withdrawals: WithdrawalRecord[];
   idempotency: Record<string, IdempotencyRecord>;
   smsBridgeEvents?: SmsBridgeEventRecord[];

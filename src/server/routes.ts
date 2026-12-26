@@ -81,6 +81,7 @@ import {
   banUserAccount,
   clearAdminAuthStrikes,
   completeDepositIntent,
+  consumeLockedOfferBalance,
   createDepositIntent,
   createP2POffer,
   createUser,
@@ -104,7 +105,9 @@ import {
   getAdminPasskeys,
   getAdminSettings,
   getClaimableBalances,
+  getLockedBalances,
   getPublicStats,
+  getUserBalanceBreakdown,
   getUserFullDossierForAdmin,
   isAccountIncompleteAndEmpty,
   isDepositTxHashUsedGlobally,
@@ -134,7 +137,9 @@ import {
   listSmsBridgeEventsForAdmin,
   listSmsBridgeEventsForUser,
   listWithdrawals,
+  lockBalanceForOffer,
   recordAdminAuthStrike,
+  recordBuyerSpamStrike,
   recordFeeRevenue,
   recordSecurityEvent,
   recordSmsBridgeEvent,
@@ -151,6 +156,7 @@ import {
   syncStoreFromDisk,
   toggleP2POfferByAdmin,
   unbanEntity,
+  unlockBalanceFromOffer,
   updateAdminSettings,
   updateP2POffer,
   updateUser,
@@ -272,6 +278,12 @@ function sanitizeUser(u: UserRecord, includeSupportProfile = false) {
     isBanned: Boolean(u.isBanned),
     bannedReason: u.bannedReason,
     bannedAt: u.bannedAt,
+    spamStrikes24h: (u.spamStrikeTimestamps || []).filter(
+      (ts) => Number.isFinite(Date.parse(ts)) && Date.parse(ts) > Date.now() - 24 * 3600 * 1000
+    ).length,
+    tradeCooldownUntil: u.tradeCooldownUntil,
+    withdrawCooldownUntil: u.withdrawCooldownUntil,
+    withdrawCooldownReason: u.withdrawCooldownReason,
     createdAt: u.createdAt,
   };
   if (!includeSupportProfile) {
@@ -880,6 +892,8 @@ apiRouter.post('/auth/reset-password', authRateLimiter, async (req, res) => {
   target.telegramOtpAttempts = 0;
   target.tokenVersion = (target.tokenVersion || 1) + 1;
   target.passwordResetCount = (target.passwordResetCount || 0) + 1;
+  target.withdrawCooldownUntil = new Date(Date.now() + 12 * 3600 * 1000).toISOString();
+  target.withdrawCooldownReason = 'Password was recently reset (12-hour safety hold on withdrawals).';
   target.lastLoginAt = now;
   target.lastSeenAt = now;
   target.lastLoginIp = ip;
@@ -1341,6 +1355,8 @@ apiRouter.get('/auth/me', requireAuth, (req: AuthedRequest, res) => {
   return res.json({
     user: sanitizeUser(user, true),
     claimableBalances: getClaimableBalances(user.id),
+    lockedBalances: getLockedBalances(user.id),
+    balanceBreakdown: getUserBalanceBreakdown(user.id),
     withdrawals: listWithdrawals(user.id),
     ...(refreshedToken ? { refreshedToken } : {}),
   });
@@ -1617,6 +1633,8 @@ apiRouter.post('/auth/move-device', requireAuth, authRateLimiter, async (req: Au
   if (newDeviceHash && !newDeviceHash.startsWith('bypass_')) user.registeredDeviceHash = newDeviceHash;
   if (newDeviceDna && !newDeviceDna.startsWith('bypass_')) user.deviceDnaHash = newDeviceDna;
   user.deviceResetCount = (user.deviceResetCount || 0) + 1;
+  user.withdrawCooldownUntil = new Date(Date.now() + 12 * 3600 * 1000).toISOString();
+  user.withdrawCooldownReason = 'Account was recently moved to a new phone (12-hour safety hold on withdrawals).';
   user.lastLoginAt = now;
   user.lastSeenAt = now;
   user.lastLoginIp = ip;
@@ -1656,7 +1674,99 @@ const CreateOfferSchema = z.object({
   maxEtb: z.number().finite().positive().max(100_000_000_000),
   availableCrypto: z.number().finite().positive().max(100_000_000),
   paymentMethods: z.array(z.enum(PAYMENT_RAILS)).min(1).max(12),
+  confirmExtremePrice: z.boolean().optional(),
 });
+
+const DEFAULT_PRICE_BOUNDS_ETB: Record<'USDT' | 'USDC' | 'ETH' | 'BTC', [number, number]> = {
+  USDT: [50, 400],
+  USDC: [50, 400],
+  ETH: [50_000, 2_500_000],
+  BTC: [2_000_000, 50_000_000],
+};
+
+function notifyUserTelegram(userId: string, text: string): void {
+  if (!isTelegramConfigured()) return;
+  const target = findUserById(userId);
+  if (!target?.telegramChatId) return;
+  void sendTelegramMessage(target.telegramChatId, text).catch(() => {});
+}
+
+function checkOfferPriceSanity(
+  cryptoAsset: 'USDT' | 'USDC' | 'ETH' | 'BTC',
+  priceEtbPerUnit: number,
+  excludeOfferId?: string
+): { ok: true } | { ok: false; hardBlock: boolean; message: string; referencePrice?: number } {
+  const peers = listP2POffers()
+    .filter((o) => o.cryptoAsset === cryptoAsset && o.id !== excludeOfferId && o.priceEtbPerUnit > 0)
+    .map((o) => o.priceEtbPerUnit)
+    .sort((a, b) => a - b);
+
+  if (peers.length > 0) {
+    const mid = Math.floor(peers.length / 2);
+    const median = peers.length % 2 === 1 ? peers[mid] : (peers[mid - 1] + peers[mid]) / 2;
+    const minHard = Number((median * 0.25).toFixed(2));
+    const maxHard = Number((median * 1.75).toFixed(2));
+    if (priceEtbPerUnit < minHard || priceEtbPerUnit > maxHard) {
+      return {
+        ok: false,
+        hardBlock: true,
+        referencePrice: median,
+        message: `Price looks like a typo (${priceEtbPerUnit.toLocaleString()} ETB vs. current ${median.toLocaleString()} ETB median for ${cryptoAsset}). Enter a price between ${minHard.toLocaleString()} and ${maxHard.toLocaleString()} ETB.`,
+      };
+    }
+    const minSoft = Number((median * 0.6).toFixed(2));
+    const maxSoft = Number((median * 1.4).toFixed(2));
+    if (priceEtbPerUnit < minSoft || priceEtbPerUnit > maxSoft) {
+      return {
+        ok: false,
+        hardBlock: false,
+        referencePrice: median,
+        message: `Heads up: ${priceEtbPerUnit.toLocaleString()} ETB is far from the current ${median.toLocaleString()} ETB median for ${cryptoAsset}. Double-check for a typo, or tick "Confirm unusual price" to post anyway.`,
+      };
+    }
+    return { ok: true };
+  }
+
+  const [floor, ceil] = DEFAULT_PRICE_BOUNDS_ETB[cryptoAsset];
+  if (priceEtbPerUnit < floor || priceEtbPerUnit > ceil) {
+    return {
+      ok: false,
+      hardBlock: true,
+      message: `Price looks like a typo for ${cryptoAsset}. Enter a realistic price between ${floor.toLocaleString()} and ${ceil.toLocaleString()} ETB.`,
+    };
+  }
+  return { ok: true };
+}
+
+async function releaseLockedOrderFundsOnCancel(current: EscrowOrderRecord): Promise<void> {
+  const isP2P = current.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+  if (current.fundingSource === 'OFFER_LOCKED') {
+    if (current.offerSide === 'BUY_CRYPTO') {
+      // On a BUY_CRYPTO offer order, the SELLER locked their own crypto directly, separate from the buyer's ad quota.
+      await unlockBalanceFromOffer(current.sellerId, current.currency, current.amount);
+      if (isP2P && current.terms?.offerId && findAnyP2POfferById(current.terms.offerId)) {
+        await adjustP2POfferLiquidity(current.terms.offerId, current.amount);
+      }
+    } else if (isP2P && current.terms?.offerId && findAnyP2POfferById(current.terms.offerId)) {
+      // On a SELL_CRYPTO offer order, returning to the live offer keeps it locked in the seller's ad.
+      await adjustP2POfferLiquidity(current.terms.offerId, current.amount);
+    } else {
+      // Original SELL_CRYPTO offer was deleted — return straight to seller's Available balance.
+      await unlockBalanceFromOffer(current.sellerId, current.currency, current.amount);
+    }
+  } else {
+    const funderId = isP2P ? current.sellerId : current.buyerId;
+    const isAdditiveLegacyEtb =
+      current.currency === 'ETB' &&
+      current.sellerServiceFeeAmount === undefined &&
+      current.netRecipientAmount === current.amount;
+    const refundAmt = isAdditiveLegacyEtb ? current.amount + current.feeAmount : current.amount;
+    await creditClaimableBalance(funderId, current.currency, refundAmt);
+    if (isP2P && current.terms?.offerId) {
+      await adjustP2POfferLiquidity(current.terms.offerId, current.amount);
+    }
+  }
+}
 
 function generateUniqueEscrowId(prefix: string): string {
   for (let i = 0; i < 20; i += 1) {
@@ -1679,17 +1789,64 @@ apiRouter.post(
     }
     const user = findUserById(req.user!.userId);
     if (!user) return res.status(404).json({ error: 'User not found' });
-    if (user.kycTier < 2) {
-      return res.status(403).json({ error: 'KYC Tier 2 verification required to publish P2P liquidity.' });
+    if (user.kycTier < 1) {
+      return res.status(403).json({ error: 'Complete basic account verification (Level 1) before posting offers.' });
+    }
+    const cooldownMs = user.tradeCooldownUntil ? Date.parse(user.tradeCooldownUntil) : 0;
+    if (Number.isFinite(cooldownMs) && cooldownMs > Date.now()) {
+      const minsLeft = Math.max(1, Math.ceil((cooldownMs - Date.now()) / 60000));
+      return res.status(429).json({
+        error: `Trading is paused for ${minsLeft} more minute(s) due to recent unpaid order cancellations.`,
+      });
+    }
+    if (parsed.data.minEtb < 100) {
+      return res.status(400).json({ error: 'Minimum order amount must be at least 100 ETB.' });
     }
     if (parsed.data.minEtb > parsed.data.maxEtb) {
       return res.status(400).json({ error: 'Minimum ETB limit cannot exceed maximum ETB limit.' });
+    }
+    if (parsed.data.side === 'BUY_CRYPTO' && user.kycTier < 2 && parsed.data.maxEtb > 250_000) {
+      return res.status(400).json({
+        error: 'New accounts (Level 1) can post Buy offers up to 250,000 ETB max per trade. Lower Max ETB or request Level 2 verification.',
+      });
+    }
+    const maxActiveOffers = user.kycTier >= 2 ? 15 : 5;
+    const activeOffersCount = listMerchantP2POffers(user.id).filter((o) => o.isActive).length;
+    if (activeOffersCount >= maxActiveOffers) {
+      return res.status(400).json({
+        error: `You already have ${activeOffersCount} active offers (limit: ${maxActiveOffers}). Pause or remove one before posting another.`,
+      });
+    }
+    const priceCheck = checkOfferPriceSanity(parsed.data.cryptoAsset, parsed.data.priceEtbPerUnit);
+    if (!priceCheck.ok && (priceCheck.hardBlock || !parsed.data.confirmExtremePrice)) {
+      return res.status(400).json({
+        error: priceCheck.message,
+        priceWarning: !priceCheck.hardBlock,
+        referencePrice: priceCheck.referencePrice,
+      });
     }
     const maxOfferEtb = parsed.data.availableCrypto * parsed.data.priceEtbPerUnit;
     if (maxOfferEtb + 0.01 < parsed.data.minEtb) {
       return res.status(400).json({
         error: 'Total offer value must be at least as large as your Minimum ETB limit so buyers can actually place orders.',
       });
+    }
+
+    // Deposit-and-Lock: Sellers MUST hold real deposited crypto inside the app; it locks immediately while the offer is live.
+    let lockedByOffer = false;
+    if (parsed.data.side === 'SELL_CRYPTO') {
+      const lockRes = await lockBalanceForOffer(
+        user.id,
+        parsed.data.cryptoAsset,
+        parsed.data.availableCrypto
+      );
+      if (!lockRes.ok) {
+        return res.status(400).json({
+          error: `You have ${lockRes.available} ${parsed.data.cryptoAsset} available to sell. Deposit more ${parsed.data.cryptoAsset} first, or lower your offer amount to ${lockRes.available} or less.`,
+          availableBalance: lockRes.available,
+        });
+      }
+      lockedByOffer = true;
     }
 
     const userTrades = listEscrowsForUser(user.id).filter(
@@ -1701,34 +1858,49 @@ apiRouter.post(
         ? Number(((completedTradesCount / userTrades.length) * 100).toFixed(1))
         : 100;
 
-    const offer = await createP2POffer({
-      id: 'p2p-offer-' + crypto.randomUUID().slice(0, 8),
-      merchantId: user.id,
-      merchantName: user.fullName,
-      completionRate: realCompletionRate,
-      completedTrades: Math.max(user.completedCount, completedTradesCount),
-      avgReleaseMinutes: 5,
-      side: parsed.data.side,
-      cryptoAsset: parsed.data.cryptoAsset,
-      chain: parsed.data.chain,
-      priceEtbPerUnit: parsed.data.priceEtbPerUnit,
-      minEtb: parsed.data.minEtb,
-      maxEtb: parsed.data.maxEtb,
-      availableCrypto: parsed.data.availableCrypto,
-      paymentMethods: parsed.data.paymentMethods,
-      isActive: true,
-      createdAt: new Date().toISOString(),
-    });
+    let offer;
+    try {
+      offer = await createP2POffer({
+        id: 'p2p-offer-' + crypto.randomUUID().slice(0, 8),
+        merchantId: user.id,
+        merchantName: user.fullName,
+        completionRate: realCompletionRate,
+        completedTrades: Math.max(user.completedCount, completedTradesCount),
+        avgReleaseMinutes: 5,
+        side: parsed.data.side,
+        cryptoAsset: parsed.data.cryptoAsset,
+        chain: parsed.data.chain,
+        priceEtbPerUnit: parsed.data.priceEtbPerUnit,
+        minEtb: parsed.data.minEtb,
+        maxEtb: parsed.data.maxEtb,
+        availableCrypto: parsed.data.availableCrypto,
+        lockedByOffer,
+        lockedCryptoAmount: lockedByOffer ? parsed.data.availableCrypto : undefined,
+        paymentMethods: parsed.data.paymentMethods,
+        isActive: true,
+        createdAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      if (lockedByOffer) {
+        await unlockBalanceFromOffer(user.id, parsed.data.cryptoAsset, parsed.data.availableCrypto);
+      }
+      throw err;
+    }
 
     recordUserActivity(
       user,
       'OFFER_CREATED',
-      `Posted ${parsed.data.side === 'BUY_CRYPTO' ? 'Buy' : 'Sell'} offer: ${parsed.data.availableCrypto} ${parsed.data.cryptoAsset} at ${parsed.data.priceEtbPerUnit} ETB`,
+      `Posted ${parsed.data.side === 'BUY_CRYPTO' ? 'Buy' : 'Sell'} offer: ${parsed.data.availableCrypto} ${parsed.data.cryptoAsset} at ${parsed.data.priceEtbPerUnit} ETB${lockedByOffer ? ' (funds locked)' : ''}`,
       getRequestIp(req)
     );
     await updateUser(user);
 
-    return res.status(201).json({ offer });
+    return res.status(201).json({
+      offer,
+      claimableBalances: getClaimableBalances(user.id),
+      lockedBalances: getLockedBalances(user.id),
+      balanceBreakdown: getUserBalanceBreakdown(user.id),
+    });
   }
 );
 
@@ -1736,6 +1908,7 @@ const UpdateOfferSchema = z.object({
   isActive: z.boolean().optional(),
   priceEtbPerUnit: z.number().finite().positive().optional(),
   availableCrypto: z.number().finite().min(0).optional(),
+  confirmExtremePrice: z.boolean().optional(),
 });
 
 apiRouter.patch(
@@ -1748,18 +1921,78 @@ apiRouter.patch(
     if (!parsed.success) {
       return res.status(400).json({ error: 'Invalid offer update fields.' });
     }
-    const offer = findAnyP2POfferById(req.params.id);
-    if (!offer) return res.status(404).json({ error: 'Offer not found.' });
-    if (offer.merchantId !== req.user!.userId) {
-      return res.status(403).json({ error: 'Only the offer owner can modify this offer.' });
+    try {
+      const updated = await withEscrowLock(`offer:${req.params.id}`, async () => {
+        const offer = findAnyP2POfferById(req.params.id);
+        if (!offer) throw new Error('NOT_FOUND');
+        if (offer.merchantId !== req.user!.userId) throw new Error('FORBIDDEN');
+
+        const nextPrice = parsed.data.priceEtbPerUnit ?? offer.priceEtbPerUnit;
+        const nextAvail = parsed.data.availableCrypto ?? offer.availableCrypto;
+
+        if (parsed.data.priceEtbPerUnit !== undefined) {
+          const priceCheck = checkOfferPriceSanity(offer.cryptoAsset, nextPrice, offer.id);
+          if (!priceCheck.ok && (priceCheck.hardBlock || !parsed.data.confirmExtremePrice)) {
+            throw new Error(`PRICE:${priceCheck.message}`);
+          }
+        }
+
+        if (parsed.data.isActive === true && !offer.isActive) {
+          const owner = findUserById(offer.merchantId);
+          const cooldownMs = owner?.tradeCooldownUntil ? Date.parse(owner.tradeCooldownUntil) : 0;
+          if (Number.isFinite(cooldownMs) && cooldownMs > Date.now()) {
+            const minsLeft = Math.max(1, Math.ceil((cooldownMs - Date.now()) / 60000));
+            throw new Error(`COOLDOWN:${minsLeft}`);
+          }
+        }
+
+        if (parsed.data.availableCrypto !== undefined && offer.side === 'SELL_CRYPTO' && offer.lockedByOffer) {
+          const delta = Number((nextAvail - offer.availableCrypto).toFixed(8));
+          if (delta > 0) {
+            const lockRes = await lockBalanceForOffer(offer.merchantId, offer.cryptoAsset, delta);
+            if (!lockRes.ok) {
+              const err = new Error(`INSUFFICIENT_LOCK:${lockRes.available}`);
+              throw err;
+            }
+          } else if (delta < 0) {
+            await unlockBalanceFromOffer(offer.merchantId, offer.cryptoAsset, Math.abs(delta));
+          }
+          offer.lockedCryptoAmount = nextAvail;
+        }
+
+        if (parsed.data.isActive !== undefined) offer.isActive = parsed.data.isActive;
+        offer.priceEtbPerUnit = nextPrice;
+        offer.availableCrypto = nextAvail;
+
+        return updateP2POffer(offer);
+      });
+      return res.json({
+        offer: updated,
+        claimableBalances: getClaimableBalances(req.user!.userId),
+        lockedBalances: getLockedBalances(req.user!.userId),
+        balanceBreakdown: getUserBalanceBreakdown(req.user!.userId),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'NOT_FOUND') return res.status(404).json({ error: 'Offer not found.' });
+      if (msg === 'FORBIDDEN') return res.status(403).json({ error: 'Only the offer owner can modify this offer.' });
+      if (msg.startsWith('PRICE:')) {
+        return res.status(400).json({ error: msg.slice('PRICE:'.length) });
+      }
+      if (msg.startsWith('COOLDOWN:')) {
+        const mins = msg.split(':')[1] || '1';
+        return res.status(429).json({
+          error: `Trading is paused for ${mins} more minute(s) due to recent unpaid cancellations.`,
+        });
+      }
+      if (msg.startsWith('INSUFFICIENT_LOCK:')) {
+        const avail = msg.split(':')[1] || '0';
+        return res.status(400).json({
+          error: `Only ${avail} extra available to add to this offer. Deposit more first.`,
+        });
+      }
+      return res.status(500).json({ error: 'Unable to update offer.' });
     }
-
-    if (parsed.data.isActive !== undefined) offer.isActive = parsed.data.isActive;
-    if (parsed.data.priceEtbPerUnit !== undefined) offer.priceEtbPerUnit = parsed.data.priceEtbPerUnit;
-    if (parsed.data.availableCrypto !== undefined) offer.availableCrypto = parsed.data.availableCrypto;
-
-    const updated = await updateP2POffer(offer);
-    return res.json({ offer: updated });
   }
 );
 
@@ -1769,13 +2002,34 @@ apiRouter.delete(
   requireActivePlatformAndUser,
   financialRateLimiter,
   async (req: AuthedRequest, res: Response) => {
-    const offer = findAnyP2POfferById(req.params.id);
-    if (!offer) return res.status(404).json({ error: 'Offer not found.' });
-    if (offer.merchantId !== req.user!.userId) {
-      return res.status(403).json({ error: 'Only the offer owner can delete this offer.' });
+    try {
+      const result = await withEscrowLock(`offer:${req.params.id}`, async () => {
+        const offer = findAnyP2POfferById(req.params.id);
+        if (!offer) throw new Error('NOT_FOUND');
+        if (offer.merchantId !== req.user!.userId) throw new Error('FORBIDDEN');
+        let unlockedCrypto = 0;
+        if (offer.side === 'SELL_CRYPTO' && offer.lockedByOffer && offer.availableCrypto > 0) {
+          unlockedCrypto = offer.availableCrypto;
+          await unlockBalanceFromOffer(offer.merchantId, offer.cryptoAsset, unlockedCrypto);
+        }
+        await deleteP2POffer(offer.id);
+        return { id: offer.id, asset: offer.cryptoAsset, unlockedCrypto };
+      });
+      return res.json({
+        deleted: true,
+        id: result.id,
+        unlockedCrypto: result.unlockedCrypto,
+        asset: result.asset,
+        claimableBalances: getClaimableBalances(req.user!.userId),
+        lockedBalances: getLockedBalances(req.user!.userId),
+        balanceBreakdown: getUserBalanceBreakdown(req.user!.userId),
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '';
+      if (msg === 'NOT_FOUND') return res.status(404).json({ error: 'Offer not found.' });
+      if (msg === 'FORBIDDEN') return res.status(403).json({ error: 'Only the offer owner can delete this offer.' });
+      return res.status(500).json({ error: 'Unable to remove offer.' });
     }
-    await deleteP2POffer(offer.id);
-    return res.json({ deleted: true, id: offer.id });
   }
 );
 
@@ -1804,6 +2058,15 @@ apiRouter.post(
       return res.status(403).json({ error: 'KYC Tier 1+ verification required for P2P crypto trades.' });
     }
 
+    const cooldownMs = actor.tradeCooldownUntil ? Date.parse(actor.tradeCooldownUntil) : 0;
+    if (Number.isFinite(cooldownMs) && cooldownMs > Date.now()) {
+      const minsLeft = Math.max(1, Math.ceil((cooldownMs - Date.now()) / 60000));
+      return res.status(429).json({
+        error: `Your account is on a temporary ${minsLeft}-minute trading pause due to recent unpaid order cancellations.`,
+        tradeCooldownUntil: actor.tradeCooldownUntil,
+      });
+    }
+
     const offer = findP2POfferById(parsed.data.offerId);
     if (!offer) return res.status(404).json({ error: 'P2P offer not found or inactive.' });
     const merchantUser = findUserById(offer.merchantId);
@@ -1830,11 +2093,45 @@ apiRouter.post(
         error: `Order total (${fiatEtb.toLocaleString()} ETB) must fall between ${offer.minEtb.toLocaleString()} and ${offer.maxEtb.toLocaleString()} ETB.`,
       });
     }
+    if (offer.side === 'SELL_CRYPTO' && actor.completedCount === 0 && actor.kycTier < 2 && fiatEtb > 100_000) {
+      return res.status(400).json({
+        error: 'First-time buyers can place up to 100,000 ETB on their first trade. Complete one trade to unlock higher limits.',
+      });
+    }
 
     const sellerId = offer.side === 'SELL_CRYPTO' ? offer.merchantId : actor.id;
     const sellerName = offer.side === 'SELL_CRYPTO' ? offer.merchantName : actor.fullName;
     const buyerId = offer.side === 'SELL_CRYPTO' ? actor.id : offer.merchantId;
     const buyerName = offer.side === 'SELL_CRYPTO' ? actor.fullName : offer.merchantName;
+
+    // Prevent one buyer from griefing multiple sellers with simultaneous unpaid orders
+    if (actor.id === buyerId) {
+      const maxOpenUnpaid = actor.kycTier >= 2 && actor.completedCount >= 3 ? 5 : 2;
+      const openUnpaidCount = listEscrowsForUser(actor.id).filter(
+        (e) =>
+          e.nicheCategory === 'P2P_CRYPTO_EXCHANGE' &&
+          e.buyerId === actor.id &&
+          (e.status === 'CREATED' || e.status === 'FUNDED')
+      ).length;
+      if (openUnpaidCount >= maxOpenUnpaid) {
+        return res.status(429).json({
+          error: `You already have ${openUnpaidCount} open unpaid order(s) (limit: ${maxOpenUnpaid}). Finish or cancel one before starting another.`,
+        });
+      }
+    }
+
+    // Lock the seller's crypto upfront when accepting a BUY_CRYPTO offer too!
+    let lockedSellerCryptoOnAccept = false;
+    if (offer.side === 'BUY_CRYPTO') {
+      const lockRes = await lockBalanceForOffer(actor.id, offer.cryptoAsset, parsed.data.cryptoAmount);
+      if (!lockRes.ok) {
+        return res.status(400).json({
+          error: `You have ${lockRes.available} ${offer.cryptoAsset} available to sell. Deposit more ${offer.cryptoAsset} first before selling into this Buy offer.`,
+          availableBalance: lockRes.available,
+        });
+      }
+      lockedSellerCryptoOnAccept = true;
+    }
 
     const adminCfg = getAdminSettings();
     const resolvedMode: SettlementMode = adminCfg.allowUserModeSelection
@@ -1860,7 +2157,7 @@ apiRouter.post(
           ? 'Operator Holding Account -> Verified Recipient Dispatch'
           : 'Direct P2P Counterparty Settlement',
       cryptoSellerServiceCharge: `${(sellerServiceFeeRate * 100).toFixed(2)}% (${sellerServiceFeeAmount} ${offer.cryptoAsset} deducted; ${netRecipientAmount} ${offer.cryptoAsset} net to buyer)`,
-      protection: 'Non-custodial vault lock required before ETB transfer; asymmetric timeout protection.',
+      protection: 'Deposit-locked escrow; 30-minute payment window; Telebirr/bank sender name must match account name.',
     };
 
     const termsHash = computeCanonicalTermsHash({
@@ -1876,6 +2173,8 @@ apiRouter.post(
     const now = new Date().toISOString();
     const escrowId = generateUniqueEscrowId('ESC-P2P');
     const etbPaymentMemo = buildEtbPaymentMemo(escrowId);
+    const isOfferLocked =
+      (offer.side === 'SELL_CRYPTO' && Boolean(offer.lockedByOffer)) || lockedSellerCryptoOnAccept;
 
     const sellerUser = findUserById(sellerId);
     const order: EscrowOrderRecord = {
@@ -1912,9 +2211,12 @@ apiRouter.post(
       operatorHoldingStage:
         resolvedMode === 'OPERATOR_HOLDING' ? 'AWAITING_PAYMENT_TO_OPERATOR' : 'NONE',
       etbPaymentMemo,
-      custodyVerification: offer.side === 'SELL_CRYPTO' ? 'LEDGER_RESERVED' : 'NONE',
-      status: offer.side === 'SELL_CRYPTO' ? 'FUNDED' : 'CREATED',
-      fundingDeadline: new Date(Date.now() + 2 * 3600 * 1000).toISOString(),
+      fundingSource: isOfferLocked ? 'OFFER_LOCKED' : 'DIRECT_LEDGER',
+      offerSide: offer.side,
+      custodyVerification: 'LEDGER_RESERVED',
+      status: 'FUNDED',
+      // 30-minute payment window keeps seller's locked crypto safe from long freezes
+      fundingDeadline: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
       createdAt: now,
       updatedAt: now,
       auditLogs: [
@@ -1923,13 +2225,15 @@ apiRouter.post(
           escrowId,
           actorId: actor.id,
           actorName: actor.fullName,
-          action: offer.side === 'SELL_CRYPTO' ? 'P2P_OFFER_RESERVED_IN_VAULT' : 'P2P_SELL_ORDER_CREATED',
+          action: offer.side === 'SELL_CRYPTO' ? 'P2P_OFFER_RESERVED_IN_VAULT' : 'P2P_SELLER_CRYPTO_LOCKED',
           ipAddress: req.ip || '127.0.0.1',
           metadata: {
             offerId: offer.id,
+            offerSide: offer.side,
             fiatEtb,
             termsHash,
             settlementMode: resolvedMode,
+            fundingSource: isOfferLocked ? 'OFFER_LOCKED' : 'DIRECT_LEDGER',
             sellerServiceFeeAmount,
             netRecipientAmount,
           },
@@ -1940,6 +2244,9 @@ apiRouter.post(
 
     const reserved = await reserveP2POfferLiquidity(offer.id, parsed.data.cryptoAmount);
     if (!reserved.ok) {
+      if (lockedSellerCryptoOnAccept) {
+        await unlockBalanceFromOffer(actor.id, offer.cryptoAsset, parsed.data.cryptoAmount);
+      }
       return res.status(409).json({ error: 'Requested amount exceeds available merchant liquidity right now.' });
     }
     try {
@@ -1953,8 +2260,17 @@ apiRouter.post(
       await updateUser(actor);
     } catch (err) {
       await adjustP2POfferLiquidity(offer.id, parsed.data.cryptoAmount);
+      if (lockedSellerCryptoOnAccept) {
+        await unlockBalanceFromOffer(actor.id, offer.cryptoAsset, parsed.data.cryptoAmount);
+      }
       throw err;
     }
+
+    const counterpartyId = actor.id === buyerId ? sellerId : buyerId;
+    notifyUserTelegram(
+      counterpartyId,
+      `Ethio-Escrow Alert: New P2P trade ${escrowId}\n${parsed.data.cryptoAmount} ${offer.cryptoAsset} for ${fiatEtb.toLocaleString()} ETB (${parsed.data.paymentRail}).\nCrypto is safely locked in escrow. Payment window: 30 minutes.`
+    );
 
     return res.status(201).json({ escrow: order });
   }
@@ -1964,7 +2280,12 @@ apiRouter.get('/escrows', requireAuth, (req: AuthedRequest, res) => {
   const user = findUserById(req.user!.userId);
   if (!user) return res.status(404).json({ error: 'User not found' });
   const escrows = listEscrowsForUser(user.id, user.role === 'ARBITRATOR');
-  return res.json({ escrows, claimableBalances: getClaimableBalances(user.id) });
+  return res.json({
+    escrows,
+    claimableBalances: getClaimableBalances(user.id),
+    lockedBalances: getLockedBalances(user.id),
+    balanceBreakdown: getUserBalanceBreakdown(user.id),
+  });
 });
 
 apiRouter.get('/arbitration/cases', requireAuth, (req: AuthedRequest, res) => {
@@ -2137,6 +2458,7 @@ const TransitionSchema = z.object({
   evidenceNote: z.string().max(500).optional(),
   securityPin: z.string().regex(/^\d{6}$/).optional(),
   sellerConfirmedBankApp: z.boolean().optional(),
+  buyerNameMatchConfirmed: z.boolean().optional(),
 });
 
 apiRouter.post(
@@ -2156,6 +2478,7 @@ apiRouter.post(
     if (!actor) return res.status(404).json({ error: 'User not found' });
 
     try {
+      let strikeNotice: { strikesIn24h: number; cooldownMinutes: number; cooldownUntil?: string; bannedNow: boolean; message: string } | null = null;
       const updated = await withEscrowLock(escrowId, async () => {
         const current = findEscrowById(escrowId);
         if (!current) throw new Error('NOT_FOUND');
@@ -2173,6 +2496,7 @@ apiRouter.post(
           evidenceNote,
           securityPin,
           sellerConfirmedBankApp,
+          buyerNameMatchConfirmed,
         } = parsed.data;
 
         if (action === 'MARK_FUNDED') {
@@ -2204,6 +2528,9 @@ apiRouter.post(
           }
           current.status = 'PROOF_SUBMITTED';
           current.proofReference = cleanRef;
+          if (isP2P && buyerNameMatchConfirmed !== undefined) {
+            current.buyerNameMatchConfirmed = buyerNameMatchConfirmed;
+          }
           current.receiptVerificationUrl = isP2P
             ? buildReceiptVerificationUrl(
                 current.paymentRail,
@@ -2213,6 +2540,12 @@ apiRouter.post(
             : undefined;
           current.proofNotes = proofNotes?.trim();
           current.inspectionDeadline = new Date(Date.now() + 48 * 3600 * 1000).toISOString();
+          notifyUserTelegram(
+            isP2P ? current.sellerId : current.buyerId,
+            isP2P
+              ? `Ethio-Escrow Alert: Buyer marked ${current.fiatEquivalentEtb?.toLocaleString() || ''} ETB paid on ${current.id} (Ref: ${cleanRef}).\nOpen your own Telebirr/bank app to verify receipt before releasing ${current.amount} ${current.currency}.`
+              : `Ethio-Escrow Alert: Proof submitted on escrow ${current.id} (Ref: ${cleanRef}). Review and release when satisfied.`
+          );
         } else if (action === 'RELEASE') {
           if (current.status !== 'FUNDED' && current.status !== 'PROOF_SUBMITTED') {
             throw new Error('INVALID_STATE');
@@ -2255,7 +2588,14 @@ apiRouter.post(
             current.operatorHoldingStage = 'DISPATCHED_TO_RECIPIENT';
             current.operatorDispatchedAt = now;
           }
+          if (current.fundingSource === 'OFFER_LOCKED') {
+            await consumeLockedOfferBalance(current.sellerId, current.currency, current.amount);
+          }
           await creditClaimableBalance(recipientId, current.currency, payoutAmount);
+          notifyUserTelegram(
+            recipientId,
+            `Ethio-Escrow Alert: ${payoutAmount} ${current.currency} has been released to your Available balance from trade ${current.id}.`
+          );
           if ((current.sellerServiceFeeAmount || 0) > 0) {
             await recordFeeRevenue({
               id: 'rev-' + crypto.randomUUID().slice(0, 8),
@@ -2271,11 +2611,10 @@ apiRouter.post(
             });
           }
         } else if (action === 'CANCEL_OR_TIMEOUT') {
+          const orderAgeMs = Date.now() - Date.parse(current.createdAt);
           if (current.status === 'CREATED') {
             current.status = 'CANCELLED';
-            if (isP2P && current.terms?.offerId) {
-              await adjustP2POfferLiquidity(current.terms.offerId, current.amount);
-            }
+            await releaseLockedOrderFundsOnCancel(current);
           } else if (current.status === 'FUNDED') {
             const funderId = isP2P ? current.sellerId : current.buyerId;
             const counterpartyId = isP2P ? current.buyerId : current.sellerId;
@@ -2292,15 +2631,26 @@ apiRouter.post(
               throw new Error('HOLDING_REQUIRES_ADMIN_REFUND');
             }
             current.status = 'REFUNDED';
-            const isAdditiveLegacyEtb =
-              current.currency === 'ETB' &&
-              current.sellerServiceFeeAmount === undefined &&
-              current.netRecipientAmount === current.amount;
-            const refundAmt = isAdditiveLegacyEtb ? current.amount + current.feeAmount : current.amount;
-            await creditClaimableBalance(funderId, current.currency, refundAmt);
-            if (isP2P && current.terms?.offerId) {
-              await adjustP2POfferLiquidity(current.terms.offerId, current.amount);
+            await releaseLockedOrderFundsOnCancel(current);
+
+            // Escalating 3-strike anti-spam rule for unpaid P2P buyer cancels (grace window: 2 minutes)
+            if (isP2P) {
+              const buyerCancelledAfterGrace = actor.id === current.buyerId && orderAgeMs > 2 * 60 * 1000;
+              const sellerCancelledExpiredUnpaid = actor.id === current.sellerId && deadlinePassed;
+              if (buyerCancelledAfterGrace || sellerCancelledExpiredUnpaid) {
+                strikeNotice = await recordBuyerSpamStrike(
+                  current.buyerId,
+                  buyerCancelledAfterGrace
+                    ? `Cancelled unpaid P2P order ${current.id} after ${Math.floor(orderAgeMs / 60000)}m`
+                    : `Let P2P order ${current.id} expire unpaid past 30m window`,
+                  getRequestIp(req)
+                );
+              }
             }
+            notifyUserTelegram(
+              actor.id === current.buyerId ? current.sellerId : current.buyerId,
+              `Ethio-Escrow Alert: Trade ${current.id} (${current.amount} ${current.currency}) was cancelled/expired unpaid. Locked crypto has been safely returned to the seller.`
+            );
           } else if (current.status === 'PROOF_SUBMITTED') {
             if (isP2P) {
               throw new Error('P2P_REQUIRES_ARBITRATION');
@@ -2345,6 +2695,10 @@ apiRouter.post(
             evidenceNote: evidenceNote?.trim() || 'Submitted via Ethio-Escrow Vault.',
             createdAt: now,
           };
+          notifyUserTelegram(
+            actor.id === current.buyerId ? current.sellerId : current.buyerId,
+            `Ethio-Escrow Alert: Dispute opened on trade ${current.id}. Funds are frozen safely while Support reviews both sides.`
+          );
         }
 
         current.updatedAt = now;
@@ -2373,7 +2727,13 @@ apiRouter.post(
         return current;
       });
 
-      return res.json({ escrow: updated, claimableBalances: getClaimableBalances(actor.id) });
+      return res.json({
+        escrow: updated,
+        claimableBalances: getClaimableBalances(actor.id),
+        lockedBalances: getLockedBalances(actor.id),
+        balanceBreakdown: getUserBalanceBreakdown(actor.id),
+        ...(strikeNotice ? { strikeNotice } : {}),
+      });
     } catch (err) {
       const code = err instanceof Error ? err.message : 'UNKNOWN';
       const errorMap: Record<string, [number, string]> = {
@@ -2467,6 +2827,11 @@ apiRouter.post(
         actionTaken: 'BLOCKED',
       });
 
+      notifyUserTelegram(
+        actor.id === frozen.buyerId ? frozen.sellerId : frozen.buyerId,
+        `Ethio-Escrow Alert: Scam-freeze triggered on trade ${frozen.id}. Funds are locked while Admin reviews.`
+      );
+
       return res.json({ escrow: frozen });
     } catch (err) {
       const code = err instanceof Error ? err.message : 'UNKNOWN';
@@ -2533,6 +2898,9 @@ apiRouter.post(
         const buyerShare = Number(((current.amount * parsed.data.buyerBps) / 10000).toFixed(8));
         const sellerShare = Number((current.amount - buyerShare).toFixed(8));
 
+        if (current.fundingSource === 'OFFER_LOCKED') {
+          await consumeLockedOfferBalance(current.sellerId, current.currency, current.amount);
+        }
         if (buyerShare > 0) {
           await creditClaimableBalance(current.buyerId, current.currency, buyerShare);
         }
@@ -2658,6 +3026,15 @@ apiRouter.post(
     const actor = findUserById(req.user!.userId);
     if (!actor) return res.status(404).json({ error: 'User not found.' });
 
+    const wdCooldownMs = actor.withdrawCooldownUntil ? Date.parse(actor.withdrawCooldownUntil) : 0;
+    if (Number.isFinite(wdCooldownMs) && wdCooldownMs > Date.now()) {
+      const hrsLeft = Math.ceil((wdCooldownMs - Date.now()) / 3600000);
+      return res.status(403).json({
+        error: `Withdrawals are paused for ${hrsLeft} more hour(s) for your safety (${actor.withdrawCooldownReason || 'recent security change'}). You can still view and trade safely.`,
+        withdrawCooldownUntil: actor.withdrawCooldownUntil,
+      });
+    }
+
     if (actor.totpEnabled && actor.totpPinHash) {
       if (!verifyUserPin(actor, parsed.data.securityPin)) {
         return res.status(403).json({ error: 'Valid 6-digit security PIN required to withdraw funds.' });
@@ -2697,6 +3074,10 @@ apiRouter.post(
           amount: available,
           feeRate,
         });
+        notifyUserTelegram(
+          actor.id,
+          `Ethio-Escrow Alert: Withdrawal requested for ${withdrawal.amount} ${parsed.data.currency} to ${linked.appName} (${linked.maskedAddress}). If this was not you, contact Admin immediately.`
+        );
         return res.json({
           withdrawal,
           claimableBalances: getClaimableBalances(actor.id),
@@ -2720,6 +3101,10 @@ apiRouter.post(
         getRequestIp(req)
       );
       await updateUser(actor);
+      notifyUserTelegram(
+        actor.id,
+        `Ethio-Escrow Alert: ETB withdrawal requested for ${withdrawal.amount.toLocaleString()} ETB to ${parsed.data.destination.trim()}.`
+      );
       return res.json({
         withdrawal,
         claimableBalances: getClaimableBalances(actor.id),
@@ -2745,6 +3130,8 @@ apiRouter.get('/transfers/overview', requireAuth, (req: AuthedRequest, res: Resp
     transfers: listCryptoTransfers(user.id),
     depositIntents: listDepositIntents(user.id),
     claimableBalances: getClaimableBalances(user.id),
+    lockedBalances: getLockedBalances(user.id),
+    balanceBreakdown: getUserBalanceBreakdown(user.id),
     feePolicy: {
       inAppFeeRate: cfg.cryptoSellerFeeRate,
       externalTransferFeeRate: cfg.externalTransferFeeRate ?? 0.015,
@@ -2959,6 +3346,15 @@ apiRouter.post(
     const actor = findUserById(req.user!.userId);
     if (!actor) return res.status(404).json({ error: 'User not found.' });
 
+    const wdCooldownMs = actor.withdrawCooldownUntil ? Date.parse(actor.withdrawCooldownUntil) : 0;
+    if (Number.isFinite(wdCooldownMs) && wdCooldownMs > Date.now()) {
+      const hrsLeft = Math.ceil((wdCooldownMs - Date.now()) / 3600000);
+      return res.status(403).json({
+        error: `Transfers are paused for ${hrsLeft} more hour(s) for your safety (${actor.withdrawCooldownReason || 'recent security change'}).`,
+        withdrawCooldownUntil: actor.withdrawCooldownUntil,
+      });
+    }
+
     if (actor.totpEnabled && actor.totpPinHash) {
       if (!verifyUserPin(actor, parsed.data.securityPin)) {
         return res.status(403).json({ error: 'Valid 6-digit security PIN required to authorize transfer.' });
@@ -3046,6 +3442,10 @@ apiRouter.post(
         getRequestIp(req)
       );
       await updateUser(actor);
+      notifyUserTelegram(
+        actor.id,
+        `Ethio-Escrow Alert: External transfer of ${extData.amount} ${extData.currency} to ${dest.appName} (${dest.maskedAddress}) was submitted.`
+      );
 
       return res.status(201).json({
         transfer,
@@ -5965,6 +6365,7 @@ const AdminUserControlSchema = z.object({
   frozenReason: z.string().max(300).optional(),
   revokeSessions: z.boolean().optional(),
   resetDeviceLock: z.boolean().optional(),
+  clearStrikesAndCooldown: z.boolean().optional(),
   supportNotes: z.string().max(500).optional(),
 });
 
@@ -6014,6 +6415,14 @@ apiRouter.patch('/admin/users/:id/control', requireAdmin, async (req: AuthedAdmi
         ? `reset phone lock (${clearedFields.join(', ')})`
         : 'reset phone lock (no active bindings; sessions rotated)'
     );
+  }
+  if (parsed.data.clearStrikesAndCooldown) {
+    target.spamStrikeTimestamps = [];
+    target.strikeCycleHits = [];
+    target.tradeCooldownUntil = undefined;
+    target.withdrawCooldownUntil = undefined;
+    target.withdrawCooldownReason = undefined;
+    actions.push('cleared strikes & cooldowns');
   }
   if (parsed.data.supportNotes !== undefined) {
     target.supportProfile = {
@@ -6199,6 +6608,9 @@ apiRouter.post('/admin/escrows/:id/holding-action', requireAdmin, async (req: Au
         current.operatorDispatchedAt = now;
         current.status = 'COMPLETED';
 
+        if (current.fundingSource === 'OFFER_LOCKED') {
+          await consumeLockedOfferBalance(current.sellerId, current.currency, current.amount);
+        }
         await creditClaimableBalance(recipientId, current.currency, payoutAmount);
         if ((current.sellerServiceFeeAmount || 0) > 0) {
           await recordFeeRevenue({
@@ -6296,21 +6708,12 @@ apiRouter.post('/admin/escrows/:id/force-action', requireAdmin, async (req: Auth
         current.proofNotes = note;
         current.inspectionDeadline = new Date(Date.now() + 48 * 3600 * 1000).toISOString();
       } else if (parsed.data.action === 'FORCE_REFUND_BUYER') {
-        const funderId = isP2P ? current.sellerId : current.buyerId;
-        const isAdditiveLegacyEtb =
-          current.currency === 'ETB' &&
-          current.sellerServiceFeeAmount === undefined &&
-          current.netRecipientAmount === current.amount;
-        const refundAmt = isAdditiveLegacyEtb ? current.amount + current.feeAmount : current.amount;
         current.status = 'REFUNDED';
         if (current.settlementMode === 'OPERATOR_HOLDING') {
           current.operatorHoldingStage = 'DISPATCHED_TO_RECIPIENT';
           current.operatorDispatchedAt = now;
         }
-        await creditClaimableBalance(funderId, current.currency, refundAmt);
-        if (isP2P && current.terms?.offerId) {
-          await adjustP2POfferLiquidity(current.terms.offerId, current.amount);
-        }
+        await releaseLockedOrderFundsOnCancel(current);
       } else if (parsed.data.action === 'FORCE_RELEASE_PAYOUT') {
         const recipientId = isP2P ? current.buyerId : current.sellerId;
         const payoutAmount = current.netRecipientAmount ?? current.amount;
@@ -6318,6 +6721,9 @@ apiRouter.post('/admin/escrows/:id/force-action', requireAdmin, async (req: Auth
         if (current.settlementMode === 'OPERATOR_HOLDING') {
           current.operatorHoldingStage = 'DISPATCHED_TO_RECIPIENT';
           current.operatorDispatchedAt = now;
+        }
+        if (current.fundingSource === 'OFFER_LOCKED') {
+          await consumeLockedOfferBalance(current.sellerId, current.currency, current.amount);
         }
         await creditClaimableBalance(recipientId, current.currency, payoutAmount);
         if ((current.sellerServiceFeeAmount || 0) > 0) {
@@ -6435,6 +6841,87 @@ apiRouter.delete('/admin/sessions/:jti', requireAdmin, async (req: AuthedAdminRe
     adminSessions: listActiveAdminSessions(),
   });
 });
+
+let expirySweepRunning = false;
+
+/**
+ * Automatic 30-minute expiry sweeper:
+ * Cancels unpaid P2P orders past fundingDeadline, returns seller's locked crypto immediately,
+ * records buyer's unpaid strike, and notifies both parties on Telegram if linked.
+ */
+export async function sweepExpiredUnpaidP2POrders(): Promise<number> {
+  if (expirySweepRunning) return 0;
+  expirySweepRunning = true;
+  let expiredCount = 0;
+  try {
+    const nowMs = Date.now();
+    const candidates = listAllEscrows().filter((e) => {
+      if (e.nicheCategory !== 'P2P_CRYPTO_EXCHANGE') return false;
+      if (e.status !== 'FUNDED') return false;
+      if (
+        e.settlementMode === 'OPERATOR_HOLDING' &&
+        (e.operatorHoldingStage === 'HELD_BY_OPERATOR' ||
+          e.operatorHoldingStage === 'DISPATCHED_TO_RECIPIENT')
+      ) {
+        return false;
+      }
+      const deadlineMs = Date.parse(e.fundingDeadline);
+      return Number.isFinite(deadlineMs) && nowMs > deadlineMs;
+    });
+
+    for (const candidate of candidates) {
+      await withEscrowLock(candidate.id, async () => {
+        const current = findEscrowById(candidate.id);
+        if (!current || current.status !== 'FUNDED') return;
+        const deadlineMs = Date.parse(current.fundingDeadline);
+        if (!Number.isFinite(deadlineMs) || Date.now() <= deadlineMs) return;
+
+        const nowIso = new Date().toISOString();
+        current.status = 'REFUNDED';
+        current.updatedAt = nowIso;
+        await releaseLockedOrderFundsOnCancel(current);
+        const strike = await recordBuyerSpamStrike(
+          current.buyerId,
+          `Order ${current.id} auto-expired unpaid past 30-minute window`,
+          'system-auto-sweeper'
+        );
+        current.auditLogs.unshift({
+          id: crypto.randomUUID(),
+          escrowId: current.id,
+          actorId: 'system_sweeper',
+          actorName: 'Auto-Expiry Guard',
+          action: 'ESCROW_AUTO_EXPIRED_UNPAID',
+          ipAddress: 'system',
+          metadata: {
+            strikesIn24h: strike.strikesIn24h,
+            cooldownMinutes: strike.cooldownMinutes,
+            bannedNow: strike.bannedNow,
+          },
+          createdAt: nowIso,
+        });
+        await saveEscrow(current);
+        expiredCount += 1;
+
+        notifyUserTelegram(
+          current.sellerId,
+          `Ethio-Escrow Alert: Trade ${current.id} expired unpaid after 30 minutes. Your ${current.amount} ${current.currency} has been automatically unlocked.`
+        );
+        notifyUserTelegram(
+          current.buyerId,
+          `Ethio-Escrow Alert: Trade ${current.id} expired unpaid and was closed automatically.\n${strike.message}`
+        );
+      });
+    }
+  } finally {
+    expirySweepRunning = false;
+  }
+  return expiredCount;
+}
+
+const expirySweepTimer = setInterval(() => {
+  void sweepExpiredUnpaidP2POrders().catch(() => {});
+}, 60_000);
+expirySweepTimer.unref?.();
 
 // Load plug-in backend features added under src/server/features/
 registerCustomFeatures(apiRouter);

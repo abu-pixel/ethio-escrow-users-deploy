@@ -23,6 +23,7 @@ import {
   writePersistedSession,
 } from './lib/sessionStorage.ts';
 import type {
+  BalanceBreakdown,
   CounterpartySummary,
   CurrencyCode,
   EscrowOrder,
@@ -125,6 +126,7 @@ export default function App() {
   const [escrows, setEscrows] = useState<EscrowOrder[]>([]);
   const [arbitrationCases, setArbitrationCases] = useState<EscrowOrder[]>([]);
   const [claimableBalances, setClaimableBalances] = useState<Partial<Record<CurrencyCode, number>>>({});
+  const [balanceBreakdown, setBalanceBreakdown] = useState<BalanceBreakdown | null>(null);
   const [withdrawals, setWithdrawals] = useState<WithdrawalItem[]>([]);
   const [loadingPublic, setLoadingPublic] = useState(!cached.offers?.length);
 
@@ -221,6 +223,7 @@ export default function App() {
       setSessionNeedsReauth(false);
       writePersistedSession(activeToken, profileRes.user);
       setClaimableBalances(escrowsRes?.claimableBalances || {});
+      setBalanceBreakdown(escrowsRes?.balanceBreakdown || profileRes?.balanceBreakdown || null);
       setWithdrawals(Array.isArray(profileRes?.withdrawals) ? profileRes.withdrawals : []);
       setEscrows(Array.isArray(escrowsRes?.escrows) ? escrowsRes.escrows : []);
       setArbitrationCases(Array.isArray(arbRes?.cases) ? arbRes.cases : []);
@@ -237,6 +240,7 @@ export default function App() {
           setEscrows([]);
           setArbitrationCases([]);
           setClaimableBalances({});
+          setBalanceBreakdown(null);
           setWithdrawals([]);
         } else {
           // Keep the user's profile visible and ask gently to confirm password instead of pretending they never signed up.
@@ -320,12 +324,14 @@ export default function App() {
     setEscrows([]);
     setArbitrationCases([]);
     setClaimableBalances({});
+    setBalanceBreakdown(null);
     setWithdrawals([]);
   };
 
   const handleOrderCreated = (order: EscrowOrder) => {
     setEscrows((prev) => [order, ...(Array.isArray(prev) ? prev : [])]);
     loadPublicData();
+    if (token) loadAuthenticatedData(token);
     setActiveTab('vaults');
   };
 
@@ -337,10 +343,7 @@ export default function App() {
     if (balances) setClaimableBalances(balances);
     loadPublicData();
     if (token) {
-      escrowApi
-        .getArbitrationCases(token)
-        .then((res) => setArbitrationCases(Array.isArray(res?.cases) ? res.cases : []))
-        .catch(() => undefined);
+      loadAuthenticatedData(token);
     }
   };
 
@@ -555,10 +558,20 @@ export default function App() {
                 user={user}
                 token={token}
                 paymentConfig={paymentConfig}
+                claimableBalances={claimableBalances}
+                balanceBreakdown={balanceBreakdown}
                 onRequireAuth={() => setAuthModalOpen(true)}
                 onOrderCreated={handleOrderCreated}
-                onOfferCreated={(offer) => setOffers((prev) => [offer, ...prev])}
-                onOffersRefresh={loadPublicData}
+                onOfferCreated={(offer, breakdown, balances) => {
+                  setOffers((prev) => [offer, ...prev]);
+                  if (balances) setClaimableBalances(balances);
+                  if (breakdown) setBalanceBreakdown(breakdown);
+                  if (token) loadAuthenticatedData(token);
+                }}
+                onOffersRefresh={() => {
+                  loadPublicData();
+                  if (token) loadAuthenticatedData(token);
+                }}
               />
             )}
             {activeTab === 'universal' && (

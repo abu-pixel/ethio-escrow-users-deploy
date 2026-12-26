@@ -14,6 +14,7 @@ WORKDIR /app
 
 ENV NODE_ENV=production
 ENV PORT=3000
+ENV ADMIN_PORT=3001
 ENV ETHIO_ESCROW_DATA_DIR=/app/data
 
 COPY package*.json .npmrc ./
@@ -24,9 +25,10 @@ COPY --from=builder /app/server.ts ./server.ts
 COPY --from=builder /app/src ./src
 COPY --from=builder /app/public ./public
 
-EXPOSE 3000
+EXPOSE 3000 3001
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD wget -qO- http://127.0.0.1:${PORT}/api/health >/dev/null || exit 1
 
+# Run Users App on port 3000 (override CMD with ["npm", "run", "admin:start"] for standalone Admin service)
 CMD ["npm", "start"]

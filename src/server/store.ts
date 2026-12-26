@@ -118,6 +118,7 @@ function buildInitialState(): DatabaseState {
     p2pOffers: [],
     escrows: {},
     claimableBalances: {},
+    lockedBalances: {},
     withdrawals: [],
     idempotency: {},
     smsBridgeEvents: [],
@@ -139,6 +140,7 @@ function normalizeDatabaseState(raw: DatabaseState): DatabaseState {
   if (!Array.isArray(s.p2pOffers)) s.p2pOffers = [];
   if (!s.escrows) s.escrows = {};
   if (!s.claimableBalances) s.claimableBalances = {};
+  if (!s.lockedBalances) s.lockedBalances = {};
   if (!Array.isArray(s.withdrawals)) s.withdrawals = [];
   if (!s.idempotency) s.idempotency = {};
   if (!Array.isArray(s.smsBridgeEvents)) s.smsBridgeEvents = [];
@@ -640,6 +642,7 @@ export async function deleteUserAccount(userId: string): Promise<void> {
   await ensureInit();
   delete state.users[userId];
   delete state.claimableBalances[userId];
+  if (state.lockedBalances) delete state.lockedBalances[userId];
   if (state.linkedDestinations) delete state.linkedDestinations[userId];
   if (state.depositIntents) delete state.depositIntents[userId];
   state.p2pOffers = state.p2pOffers.filter((o) => o.merchantId !== userId);
@@ -691,13 +694,14 @@ export async function toggleP2POfferByAdmin(offerId: string, isActive: boolean):
 
 export async function deleteP2POfferByAdmin(offerId: string): Promise<boolean> {
   await ensureInit();
-  const before = state.p2pOffers.length;
-  state.p2pOffers = state.p2pOffers.filter((o) => o.id !== offerId);
-  if (state.p2pOffers.length < before) {
-    await persistState();
-    return true;
+  const offer = state.p2pOffers.find((o) => o.id === offerId);
+  if (!offer) return false;
+  if (offer.side === 'SELL_CRYPTO' && offer.lockedByOffer && offer.availableCrypto > 0) {
+    await unlockBalanceFromOffer(offer.merchantId, offer.cryptoAsset, offer.availableCrypto);
   }
-  return false;
+  state.p2pOffers = state.p2pOffers.filter((o) => o.id !== offerId);
+  await persistState();
+  return true;
 }
 
 export async function deleteP2POffer(offerId: string): Promise<void> {
@@ -712,6 +716,9 @@ export async function adjustP2POfferLiquidity(offerId: string, delta: number): P
     const offer = state.p2pOffers.find((o) => o.id === offerId);
     if (offer) {
       offer.availableCrypto = Math.max(0, Number((offer.availableCrypto + delta).toFixed(8)));
+      if (offer.lockedByOffer) {
+        offer.lockedCryptoAmount = offer.availableCrypto;
+      }
       await persistState();
     }
   });
@@ -728,6 +735,9 @@ export async function reserveP2POfferLiquidity(
       return { ok: false, remaining: offer?.availableCrypto ?? 0 };
     }
     offer.availableCrypto = Math.max(0, Number((offer.availableCrypto - amount).toFixed(8)));
+    if (offer.lockedByOffer) {
+      offer.lockedCryptoAmount = offer.availableCrypto;
+    }
     await persistState();
     return { ok: true, remaining: offer.availableCrypto };
   });
@@ -825,6 +835,109 @@ export function allocateOnchainId(): number {
 
 export function getClaimableBalances(userId: string): Partial<Record<CurrencyCode, number>> {
   return { ...(state.claimableBalances[userId] || {}) };
+}
+
+export function getLockedBalances(userId: string): Partial<Record<CurrencyCode, number>> {
+  return { ...((state.lockedBalances || {})[userId] || {}) };
+}
+
+export function getUserBalanceBreakdown(userId: string): {
+  available: Partial<Record<CurrencyCode, number>>;
+  lockedInOffers: Partial<Record<CurrencyCode, number>>;
+  lockedInEscrows: Partial<Record<CurrencyCode, number>>;
+  lockedTotal: Partial<Record<CurrencyCode, number>>;
+} {
+  const available = getClaimableBalances(userId);
+  const lockedInOffers: Partial<Record<CurrencyCode, number>> = {};
+  const lockedInEscrows: Partial<Record<CurrencyCode, number>> = {};
+  for (const offer of state.p2pOffers) {
+    if (offer.merchantId === userId && offer.side === 'SELL_CRYPTO' && offer.lockedByOffer && offer.availableCrypto > 0) {
+      lockedInOffers[offer.cryptoAsset] = Number(
+        ((lockedInOffers[offer.cryptoAsset] || 0) + offer.availableCrypto).toFixed(8)
+      );
+    }
+  }
+  for (const esc of Object.values(state.escrows)) {
+    if (
+      esc.sellerId === userId &&
+      esc.fundingSource === 'OFFER_LOCKED' &&
+      (esc.status === 'CREATED' || esc.status === 'FUNDED' || esc.status === 'PROOF_SUBMITTED' || esc.status === 'DISPUTED')
+    ) {
+      lockedInEscrows[esc.currency] = Number(
+        ((lockedInEscrows[esc.currency] || 0) + esc.amount).toFixed(8)
+      );
+    }
+  }
+  const lockedTotal = getLockedBalances(userId);
+  return { available, lockedInOffers, lockedInEscrows, lockedTotal };
+}
+
+export async function lockBalanceForOffer(
+  userId: string,
+  currency: CurrencyCode,
+  amount: number
+): Promise<{ ok: boolean; available: number; locked: number }> {
+  if (!Number.isFinite(amount) || amount <= 0) {
+    return {
+      ok: false,
+      available: state.claimableBalances[userId]?.[currency] || 0,
+      locked: state.lockedBalances?.[userId]?.[currency] || 0,
+    };
+  }
+  return withUserLock(userId, async () => {
+    await ensureInit();
+    if (!state.claimableBalances[userId]) state.claimableBalances[userId] = {};
+    if (!state.lockedBalances) state.lockedBalances = {};
+    if (!state.lockedBalances[userId]) state.lockedBalances[userId] = {};
+    const avail = state.claimableBalances[userId]![currency] || 0;
+    const locked = state.lockedBalances[userId]![currency] || 0;
+    if (amount > avail + 1e-8) {
+      return { ok: false, available: avail, locked };
+    }
+    const nextAvail = Math.max(0, Number((avail - amount).toFixed(8)));
+    const nextLocked = Number((locked + amount).toFixed(8));
+    state.claimableBalances[userId]![currency] = nextAvail;
+    state.lockedBalances[userId]![currency] = nextLocked;
+    await persistState();
+    return { ok: true, available: nextAvail, locked: nextLocked };
+  });
+}
+
+export async function unlockBalanceFromOffer(
+  userId: string,
+  currency: CurrencyCode,
+  amount: number
+): Promise<void> {
+  if (!Number.isFinite(amount) || amount <= 0) return;
+  await withUserLock(userId, async () => {
+    await ensureInit();
+    if (!state.claimableBalances[userId]) state.claimableBalances[userId] = {};
+    if (!state.lockedBalances) state.lockedBalances = {};
+    if (!state.lockedBalances[userId]) state.lockedBalances[userId] = {};
+    const avail = state.claimableBalances[userId]![currency] || 0;
+    const locked = state.lockedBalances[userId]![currency] || 0;
+    const toUnlock = Math.min(amount, locked);
+    if (toUnlock <= 0) return;
+    state.lockedBalances[userId]![currency] = Math.max(0, Number((locked - toUnlock).toFixed(8)));
+    state.claimableBalances[userId]![currency] = Number((avail + toUnlock).toFixed(8));
+    await persistState();
+  });
+}
+
+export async function consumeLockedOfferBalance(
+  userId: string,
+  currency: CurrencyCode,
+  amount: number
+): Promise<void> {
+  if (!Number.isFinite(amount) || amount <= 0) return;
+  await withUserLock(userId, async () => {
+    await ensureInit();
+    if (!state.lockedBalances) state.lockedBalances = {};
+    if (!state.lockedBalances[userId]) state.lockedBalances[userId] = {};
+    const locked = state.lockedBalances[userId]![currency] || 0;
+    state.lockedBalances[userId]![currency] = Math.max(0, Number((locked - amount).toFixed(8)));
+    await persistState();
+  });
 }
 
 export async function creditClaimableBalance(userId: string, currency: CurrencyCode, amount: number): Promise<void> {
@@ -1494,6 +1607,15 @@ function buildAdminUserEntry(u: UserRecord) {
     isBanned: Boolean(u.isBanned),
     bannedReason: u.bannedReason,
     bannedAt: u.bannedAt,
+    spamStrikes24h: (u.spamStrikeTimestamps || []).filter(
+      (ts) => Number.isFinite(Date.parse(ts)) && Date.parse(ts) > Date.now() - 24 * 3600 * 1000
+    ).length,
+    strikeCycleHits7d: (u.strikeCycleHits || []).filter(
+      (ts) => Number.isFinite(Date.parse(ts)) && Date.parse(ts) > Date.now() - 7 * 24 * 3600 * 1000
+    ).length,
+    tradeCooldownUntil: u.tradeCooldownUntil,
+    withdrawCooldownUntil: u.withdrawCooldownUntil,
+    withdrawCooldownReason: u.withdrawCooldownReason,
     lastLoginAt: u.lastLoginAt,
     lastSeenAt: u.lastSeenAt || u.lastLoginAt,
     lastLoginIp: u.lastLoginIp,
@@ -1757,11 +1879,136 @@ export async function unbanUserAccount(userId: string): Promise<UserRecord | nul
   const user = state.users[userId];
   if (!user) return null;
   user.isBanned = false; user.bannedReason = undefined; user.bannedAt = undefined;
+  user.spamStrikeTimestamps = [];
+  user.strikeCycleHits = [];
+  user.tradeCooldownUntil = undefined;
   if (state.bannedEntities) {
     state.bannedEntities = state.bannedEntities.filter((b) => !(b.type === 'USER' && b.value === userId));
   }
   await persistState();
   return user;
+}
+
+export interface SpamStrikeResult {
+  strikesIn24h: number;
+  cooldownMinutes: number;
+  cooldownUntil?: string;
+  pausedBuyOffers: number;
+  bannedNow: boolean;
+  message: string;
+}
+
+/**
+ * Escalating 3-strike anti-spam ladder (per 24h rolling window):
+ *   Strike 1: warning + 15 min cooldown
+ *   Strike 2: final warning + 1 hour cooldown + pause active BUY_CRYPTO ads
+ *   Strike 3: 24 hour trade freeze + pause BUY_CRYPTO ads + Admin alert
+ *   Hitting 3 strikes twice in 7 days: permanent auto-ban
+ */
+export async function recordBuyerSpamStrike(
+  userId: string,
+  reason: string,
+  ipAddress: string
+): Promise<SpamStrikeResult> {
+  await ensureInit();
+  const user = state.users[userId];
+  if (!user) {
+    return { strikesIn24h: 0, cooldownMinutes: 0, pausedBuyOffers: 0, bannedNow: false, message: '' };
+  }
+
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+  const dayAgoMs = nowMs - 24 * 3600 * 1000;
+  const weekAgoMs = nowMs - 7 * 24 * 3600 * 1000;
+
+  const recentStrikes = (user.spamStrikeTimestamps || []).filter(
+    (ts) => Number.isFinite(Date.parse(ts)) && Date.parse(ts) > dayAgoMs
+  );
+  recentStrikes.push(nowIso);
+  user.spamStrikeTimestamps = recentStrikes;
+
+  const strikesIn24h = recentStrikes.length;
+  let cooldownMinutes = 0;
+  let pausedBuyOffers = 0;
+  let bannedNow = false;
+  let message = '';
+
+  const pauseUserBuyOffers = () => {
+    for (const offer of state.p2pOffers) {
+      if (offer.merchantId === userId && offer.side === 'BUY_CRYPTO' && offer.isActive) {
+        offer.isActive = false;
+        pausedBuyOffers += 1;
+      }
+    }
+  };
+
+  if (strikesIn24h === 1) {
+    cooldownMinutes = 15;
+    user.tradeCooldownUntil = new Date(nowMs + cooldownMinutes * 60 * 1000).toISOString();
+    message =
+      'Strike 1 of 3 today: Please only open trades you are ready to pay for. Your account has a 15-minute trading pause.';
+  } else if (strikesIn24h === 2) {
+    cooldownMinutes = 60;
+    user.tradeCooldownUntil = new Date(nowMs + cooldownMinutes * 60 * 1000).toISOString();
+    pauseUserBuyOffers();
+    message =
+      'Final warning (Strike 2 of 3 today): Your account has a 1-hour trading pause and any open Buy offers were paused. One more unpaid cancel today triggers a 24-hour freeze.';
+  } else {
+    const recentCycles = (user.strikeCycleHits || []).filter(
+      (ts) => Number.isFinite(Date.parse(ts)) && Date.parse(ts) > weekAgoMs
+    );
+    recentCycles.push(nowIso);
+    user.strikeCycleHits = recentCycles;
+    pauseUserBuyOffers();
+
+    if (recentCycles.length >= 2) {
+      bannedNow = true;
+      user.tradeCooldownUntil = undefined;
+      message =
+        'Account permanently banned: Repeated unpaid/spam order cancellations (hit 3 strikes twice in 7 days). Contact support if you believe this was a mistake.';
+      await banUserAccount(userId, 'Repeated P2P unpaid/spam order cancellations (2× 3-strike cycles in 7 days).');
+      await recordSecurityEvent({
+        severity: 'CRITICAL',
+        type: 'BUYER_SPAM_AUTO_BAN',
+        ipAddress,
+        userId,
+        path: '/api/escrows/transition',
+        details: `${user.fullName} auto-banned after hitting 3 unpaid/spam strikes twice in 7 days. Last reason: ${reason}`,
+        actionTaken: 'PERMANENT_BAN',
+      });
+    } else {
+      cooldownMinutes = 24 * 60;
+      user.tradeCooldownUntil = new Date(nowMs + cooldownMinutes * 60 * 1000).toISOString();
+      message =
+        'Strike 3 of 3 today: Trading is paused for 24 hours and your open Buy offers were paused. Admin has been notified. Repeating this within 7 days results in a permanent ban.';
+      await recordSecurityEvent({
+        severity: 'HIGH',
+        type: 'BUYER_SPAM_24H_FREEZE',
+        ipAddress,
+        userId,
+        path: '/api/escrows/transition',
+        details: `${user.fullName} hit 3 unpaid/spam strikes in 24h (24h freeze applied). Last reason: ${reason}`,
+        actionTaken: 'BLOCKED',
+      });
+    }
+  }
+
+  recordUserActivity(
+    user,
+    bannedNow ? 'SPAM_AUTO_BAN' : `SPAM_STRIKE_${strikesIn24h}`,
+    `${reason}${cooldownMinutes ? ` (${cooldownMinutes}m pause)` : ''}`,
+    ipAddress
+  );
+  await persistState();
+
+  return {
+    strikesIn24h,
+    cooldownMinutes,
+    cooldownUntil: user.tradeCooldownUntil,
+    pausedBuyOffers,
+    bannedNow,
+    message,
+  };
 }
 
 export async function recordSecurityEvent(event: Omit<SecurityThreatEvent, 'id' | 'createdAt'>): Promise<SecurityThreatEvent> {

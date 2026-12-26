@@ -159,7 +159,18 @@ export interface UserProfile {
   isBanned?: boolean;
   bannedReason?: string;
   bannedAt?: string;
+  spamStrikes24h?: number;
+  tradeCooldownUntil?: string;
+  withdrawCooldownUntil?: string;
+  withdrawCooldownReason?: string;
   createdAt: string;
+}
+
+export interface BalanceBreakdown {
+  available: Partial<Record<CurrencyCode, number>>;
+  lockedInOffers: Partial<Record<CurrencyCode, number>>;
+  lockedInEscrows: Partial<Record<CurrencyCode, number>>;
+  lockedTotal: Partial<Record<CurrencyCode, number>>;
 }
 
 export interface CounterpartySummary {
@@ -187,6 +198,8 @@ export interface P2POffer {
   minEtb: number;
   maxEtb: number;
   availableCrypto: number;
+  lockedByOffer?: boolean;
+  lockedCryptoAmount?: number;
   paymentMethods: PaymentRail[];
   isActive: boolean;
   createdAt: string;
@@ -291,6 +304,9 @@ export interface EscrowOrder {
   etbPaymentMemo?: string;
   receiptVerificationUrl?: string;
   smsVerified?: boolean;
+  buyerNameMatchConfirmed?: boolean;
+  fundingSource?: 'OFFER_LOCKED' | 'DIRECT_LEDGER' | 'ONCHAIN';
+  offerSide?: 'BUY_CRYPTO' | 'SELL_CRYPTO';
   custodyVerification?: CustodyVerificationType;
   onchainTxHash?: string;
   onchainChain?: EvmChainName;
@@ -361,6 +377,7 @@ export interface AdminUserDirectoryEntry extends UserProfile {
   deviceLocked?: boolean;
   deviceDnaLocked?: boolean;
   isIncompleteSetup?: boolean;
+  strikeCycleHits7d?: number;
   identityLockCounts?: {
     phone: boolean;
     idDocument: boolean;
