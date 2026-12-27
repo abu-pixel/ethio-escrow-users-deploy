@@ -35,6 +35,7 @@ import {
   type CryptoTransferRecord,
   type CurrencyCode,
   type DepositIntentRecord,
+  type DepositNetworkStatus,
   type EvmChainName,
   type LinkedCryptoDestination,
   type PaymentCapabilities,
@@ -71,6 +72,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
   const [linkedDestinations, setLinkedDestinations] = useState<LinkedCryptoDestination[]>([]);
   const [transfers, setTransfers] = useState<CryptoTransferRecord[]>([]);
   const [depositIntents, setDepositIntents] = useState<DepositIntentRecord[]>([]);
+  const [depositNetworks, setDepositNetworks] = useState<DepositNetworkStatus[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -126,9 +128,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
   const [copiedField, setCopiedField] = useState<'addr' | 'memo' | null>(null);
   const [confirmTxHash, setConfirmTxHash] = useState('');
   const [confirmAmountInput, setConfirmAmountInput] = useState('');
-  const [confirmMethod, setConfirmMethod] = useState<'EXCHANGE_WITHDRAWAL_RECEIPT' | 'ONCHAIN_TX'>(
-    'EXCHANGE_WITHDRAWAL_RECEIPT'
-  );
+  const [confirmMethod] = useState<'ONCHAIN_TX'>('ONCHAIN_TX');
   const [confirmChain, setConfirmChain] = useState<EvmChainName>('Polygon');
   const [depositBusy, setDepositBusy] = useState(false);
 
@@ -162,12 +162,28 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
       setTransfers(Array.isArray(res.transfers) ? res.transfers : []);
       const intents = Array.isArray(res.depositIntents) ? res.depositIntents : [];
       setDepositIntents(intents);
+      if (Array.isArray(res.depositNetworks)) {
+        setDepositNetworks(res.depositNetworks);
+        const firstLive = res.depositNetworks.find(
+          (n) => n.configured && n.autoVerifySupported && (n.supportedDepositAssets?.length ?? 0) > 0
+        );
+        if (firstLive) {
+          setRecNetwork((curr) => {
+            const currObj = res.depositNetworks?.find((n) => n.network === curr);
+            return currObj?.configured && currObj?.autoVerifySupported ? curr : firstLive.network;
+          });
+        }
+      } else if (Array.isArray(paymentConfig?.depositNetworks)) {
+        setDepositNetworks(paymentConfig.depositNetworks);
+      }
       if (res.feePolicy) {
         setInAppFeeRate(res.feePolicy.inAppFeeRate);
         setExternalFeeRate(res.feePolicy.externalTransferFeeRate);
       }
       onBalancesUpdated(res.claimableBalances || {});
-      const pending = intents.find((i) => i.status === 'AWAITING_TX');
+      const pending = intents.find(
+        (i) => i.status === 'AWAITING_TX' && (!i.expiresAt || Date.parse(i.expiresAt) > Date.now())
+      );
       if (pending) {
         setActiveIntent((prev) => prev || pending);
       }
@@ -564,9 +580,10 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
   const handleConfirmDeposit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!token || !activeIntent) return;
-    const amt = Number(confirmAmountInput);
-    if (!Number.isFinite(amt) || amt <= 0) {
-      setError('Enter the exact deposited crypto amount.');
+    const rawAmt = confirmAmountInput.trim();
+    const amt = rawAmt ? Number(rawAmt) : undefined;
+    if (amt !== undefined && (!Number.isFinite(amt) || amt <= 0)) {
+      setError('Enter a valid positive amount, or leave blank to auto-detect from the blockchain.');
       return;
     }
     setDepositBusy(true);
@@ -577,8 +594,8 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
         intentId: activeIntent.id,
         txHash: confirmTxHash.trim(),
         amount: amt,
-        verificationMethod: confirmMethod,
-        evmChain: confirmMethod === 'ONCHAIN_TX' ? confirmChain : undefined,
+        verificationMethod: 'ONCHAIN_TX',
+        evmChain: confirmChain,
       });
       setActiveIntent(null);
       setDepositIntents(res.depositIntents);
@@ -587,10 +604,10 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
       setConfirmTxHash('');
       setConfirmAmountInput('');
       setNotice(
-        `Credited ${res.transfer.netAmount} ${res.transfer.currency} with 0% deposit fee from ${activeIntent.sourceAppName}.`
+        `Verified on-chain and credited ${res.verifiedAmount ?? res.transfer.netAmount} ${res.transfer.currency} (0% deposit fee).`
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to verify deposit.');
+      setError(err instanceof Error ? err.message : 'Unable to verify deposit on-chain.');
     } finally {
       setDepositBusy(false);
     }
@@ -1040,62 +1057,125 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                 ))}
               </select>
             </div>
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Asset
-                </label>
-                <select
-                  value={recAsset}
-                  onChange={(e) => setRecAsset(e.target.value as Exclude<CurrencyCode, 'ETB'>)}
-                  className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                >
-                  {(['USDT', 'USDC', 'ETH', 'BTC'] as const).map((a) => (
-                    <option key={a} value={a}>
-                      {a}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Network
-                </label>
-                <select
-                  value={recNetwork}
-                  onChange={(e) => setRecNetwork(e.target.value as CryptoTransferNetwork)}
-                  className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                >
-                  {compatibleReceiveNetworks.map((n) => (
-                    <option key={n.id} value={n.id}>
-                      {n.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            </div>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Expected Amount (Optional)
-              </label>
-              <input
-                type="number"
-                step="any"
-                min="0"
-                value={recExpectedAmount}
-                onChange={(e) => setRecExpectedAmount(e.target.value)}
-                placeholder="e.g. 250"
-                className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={depositBusy}
-              className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
-            >
-              <QrCode className="h-4 w-4" />
-              {depositBusy ? 'Generating...' : 'Generate Deposit Address & QR'}
-            </button>
+            {(() => {
+              const liveNets = depositNetworks.filter((n) => n.configured && n.autoVerifySupported);
+              const selectedStatus = depositNetworks.find((n) => n.network === recNetwork);
+              const selectedIsLive = Boolean(selectedStatus?.configured && selectedStatus?.autoVerifySupported);
+              return (
+                <>
+                  {depositNetworks.length > 0 && liveNets.length === 0 && (
+                    <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-[11px] font-medium text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+                      Deposits are temporarily paused until the operator configures a real receiving wallet on the
+                      server (<span className="font-mono">ETHIO_ESCROW_DEPOSIT_TRON_TRC20</span> or{' '}
+                      <span className="font-mono">ETHIO_ESCROW_DEPOSIT_POLYGON</span>). No fake or fallback addresses
+                      are ever shown.
+                    </div>
+                  )}
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Asset
+                      </label>
+                      <select
+                        value={recAsset}
+                        onChange={(e) => setRecAsset(e.target.value as Exclude<CurrencyCode, 'ETB'>)}
+                        className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      >
+                        {(['USDT', 'USDC', 'ETH', 'BTC'] as const).map((a) => {
+                          const supported = selectedStatus?.supportedDepositAssets;
+                          const verifiableOnNet =
+                            !selectedStatus || !selectedIsLive || !supported || supported.length === 0 || supported.includes(a);
+                          return (
+                            <option key={a} value={a} disabled={!verifiableOnNet}>
+                              {a}{!verifiableOnNet ? ' (Not on this network)' : ''}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        Network
+                      </label>
+                      <select
+                        value={recNetwork}
+                        onChange={(e) => {
+                          const nextNet = e.target.value as CryptoTransferNetwork;
+                          setRecNetwork(nextNet);
+                          const st = depositNetworks.find((d) => d.network === nextNet);
+                          if (st?.supportedDepositAssets?.length && !st.supportedDepositAssets.includes(recAsset)) {
+                            setRecAsset(st.supportedDepositAssets[0]);
+                          }
+                        }}
+                        className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      >
+                        {compatibleReceiveNetworks.map((n) => {
+                          const st = depositNetworks.find((d) => d.network === n.id);
+                          const live = Boolean(st?.configured && st?.autoVerifySupported);
+                          return (
+                            <option key={n.id} value={n.id}>
+                              {n.label} {depositNetworks.length > 0 ? (live ? '· LIVE' : '· PAUSED') : ''}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+                  </div>
+                  {selectedIsLive &&
+                    selectedStatus?.supportedDepositAssets &&
+                    selectedStatus.supportedDepositAssets.length > 0 &&
+                    !selectedStatus.supportedDepositAssets.includes(recAsset) && (
+                      <div className="rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-[11px] font-medium text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+                        {recAsset} is not supported for automated deposits on {selectedStatus.label}. Choose{' '}
+                        {selectedStatus.supportedDepositAssets.join(' or ')} instead.
+                      </div>
+                    )}
+                  {depositNetworks.length > 0 && !selectedIsLive && selectedStatus && (
+                    <div className="rounded-lg border border-red-200 bg-red-50 p-2.5 text-[11px] font-medium text-red-900 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-200">
+                      {selectedStatus.label} deposits are currently paused (
+                      {!selectedStatus.configured
+                        ? `operator wallet not configured yet`
+                        : 'automated blockchain verification not enabled yet'}
+                      ). Do NOT send funds on this network.
+                    </div>
+                  )}
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Expected Amount (Optional)
+                    </label>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0"
+                      value={recExpectedAmount}
+                      onChange={(e) => setRecExpectedAmount(e.target.value)}
+                      placeholder="e.g. 250"
+                      className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={
+                      depositBusy ||
+                      (depositNetworks.length > 0 && !selectedIsLive) ||
+                      Boolean(
+                        selectedIsLive &&
+                          selectedStatus?.supportedDepositAssets?.length &&
+                          !selectedStatus.supportedDepositAssets.includes(recAsset)
+                      )
+                    }
+                    className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                  >
+                    <QrCode className="h-4 w-4" />
+                    {depositBusy
+                      ? 'Loading...'
+                      : depositNetworks.length > 0 && !selectedIsLive
+                      ? 'Network Paused — No Live Wallet'
+                      : 'Show Real Deposit Address & QR'}
+                  </button>
+                </>
+              );
+            })()}
           </form>
 
           <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 lg:col-span-7">
@@ -1119,13 +1199,14 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                     />
                   )}
                   <div className="min-w-0 flex-1 space-y-2 text-xs">
-                    <div className="font-semibold text-slate-900 dark:text-slate-100">
-                      Send ONLY {activeIntent.currency} on {activeIntent.network} from{' '}
-                      {activeIntent.sourceAppName}
+                    <div className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-[11px] font-semibold text-red-900 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200">
+                      ONLY send {activeIntent.currency} on {activeIntent.network} to this{' '}
+                      {activeIntent.network === 'TRON_TRC20' ? 'T...' : '0x...'} address. Sending on any other network
+                      or sending the wrong coin will permanently lose your funds.
                     </div>
                     <div>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Platform Deposit Address:
+                        Verified Platform Treasury Address ({activeIntent.network}):
                       </div>
                       <div className="mt-0.5 flex items-center gap-2">
                         <code className="break-all font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
@@ -1147,7 +1228,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                     </div>
                     <div>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Reference Memo:
+                        Reference Memo (for your records):
                       </div>
                       <div className="mt-0.5 flex items-center gap-2">
                         <code className="font-mono text-xs font-bold text-emerald-800 dark:text-emerald-300">
@@ -1166,73 +1247,44 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                 </div>
 
                 <form onSubmit={handleConfirmDeposit} className="space-y-3 border-t border-slate-200 pt-4 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                    After sending from {activeIntent.sourceAppName}, paste the real <strong>blockchain TXID</strong> below. Our server
+                    checks {activeIntent.network === 'TRON_TRC20' ? 'TronGrid (TRON TRC-20)' : `${activeIntent.network} RPC`}{' '}
+                    directly and credits the exact confirmed amount automatically.
+                  </div>
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div>
+                    <div className="sm:col-span-2">
                       <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                        Verification Mode
+                        Blockchain Transaction Hash (TXID)
                       </label>
-                      <select
-                        value={confirmMethod}
-                        onChange={(e) =>
-                          setConfirmMethod(
-                            e.target.value as 'EXCHANGE_WITHDRAWAL_RECEIPT' | 'ONCHAIN_TX'
-                          )
+                      <input
+                        type="text"
+                        required
+                        minLength={8}
+                        value={confirmTxHash}
+                        onChange={(e) => setConfirmTxHash(e.target.value)}
+                        placeholder={
+                          activeIntent.network === 'TRON_TRC20'
+                            ? '64-character TRON TXID (no 0x prefix)'
+                            : '0x... 66-character EVM transaction hash'
                         }
-                        className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                      >
-                        <option value="EXCHANGE_WITHDRAWAL_RECEIPT">
-                          Exchange Withdrawal ID / Tx Hash
-                        </option>
-                        <option value="ONCHAIN_TX">Live EVM On-Chain RPC Check</option>
-                      </select>
+                        className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
                     </div>
-                    <div>
+                    <div className="sm:col-span-2">
                       <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                        Exact Amount Sent ({activeIntent.currency})
+                        Expected Amount ({activeIntent.currency}, optional — exact on-chain amount is always credited)
                       </label>
                       <input
                         type="number"
                         step="any"
                         min="0.0001"
-                        required
                         value={confirmAmountInput}
                         onChange={(e) => setConfirmAmountInput(e.target.value)}
-                        placeholder="e.g. 200"
+                        placeholder="Leave blank to read exact amount from blockchain"
                         className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                       />
                     </div>
-                  </div>
-
-                  {confirmMethod === 'ONCHAIN_TX' && (
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                        EVM RPC Network
-                      </label>
-                      <select
-                        value={confirmChain}
-                        onChange={(e) => setConfirmChain(e.target.value as EvmChainName)}
-                        className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                      >
-                        <option value="Polygon">Polygon</option>
-                        <option value="Arbitrum">Arbitrum</option>
-                        <option value="Base">Base</option>
-                      </select>
-                    </div>
-                  )}
-
-                  <div>
-                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                      Transaction Hash / Exchange Withdrawal Reference
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      minLength={8}
-                      value={confirmTxHash}
-                      onChange={(e) => setConfirmTxHash(e.target.value)}
-                      placeholder="0x... or exchange withdrawal TXID"
-                      className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                    />
                   </div>
 
                   <button
@@ -1240,7 +1292,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                     disabled={depositBusy}
                     className="min-h-[42px] w-full rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
                   >
-                    {depositBusy ? 'Verifying...' : 'Verify & Credit Balance (0% Deposit Fee)'}
+                    {depositBusy ? 'Checking Blockchain...' : 'Verify On-Chain & Credit Balance (0% Deposit Fee)'}
                   </button>
                 </form>
               </div>
@@ -1262,13 +1314,23 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                         {intent.sourceAppName} ({intent.currency} / {intent.network})
                       </div>
                       {intent.status === 'AWAITING_TX' ? (
-                        <button
-                          type="button"
-                          onClick={() => setActiveIntent(intent)}
-                          className="shrink-0 font-semibold text-emerald-700 hover:underline dark:text-emerald-400"
-                        >
-                          Select
-                        </button>
+                        intent.expiresAt && Date.parse(intent.expiresAt) < Date.now() ? (
+                          <span className="shrink-0 font-mono text-[11px] font-semibold text-slate-500">
+                            EXPIRED
+                          </span>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setActiveIntent(intent)}
+                            className="shrink-0 font-semibold text-emerald-700 hover:underline dark:text-emerald-400"
+                          >
+                            Select
+                          </button>
+                        )
+                      ) : intent.status === 'EXPIRED' ? (
+                        <span className="shrink-0 font-mono text-[11px] font-semibold text-slate-500">
+                          EXPIRED
+                        </span>
                       ) : (
                         <span className="shrink-0 font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
                           CREDITED (+{intent.creditedAmount} {intent.currency})
@@ -1571,7 +1633,8 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                   <th className="px-3 py-2.5 font-medium">Address / Network</th>
                   <th className="px-3 py-2.5 font-medium">Gross &rarr; Net</th>
                   <th className="px-3 py-2.5 font-medium">Fee</th>
-                  <th className="px-3 py-2.5 font-medium">Ref</th>
+                  <th className="px-3 py-2.5 font-medium">Status</th>
+                  <th className="px-3 py-2.5 font-medium">Ref / TXID</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
@@ -1591,6 +1654,15 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                     </td>
                     <td className="px-3 py-2.5 font-mono text-amber-700 tabular-nums dark:text-amber-400">
                       {Number((tr.feeRate * 100).toFixed(2))}% ({tr.feeAmount})
+                    </td>
+                    <td className="px-3 py-2.5 font-mono text-[10px] font-bold uppercase">
+                      {tr.status === 'PENDING_PAYOUT' ? (
+                        <span className="text-amber-700 dark:text-amber-400">Pending Payout</span>
+                      ) : tr.status === 'REFUNDED' ? (
+                        <span className="text-red-700 dark:text-red-400">Refunded</span>
+                      ) : (
+                        <span className="text-emerald-700 dark:text-emerald-400">Completed</span>
+                      )}
                     </td>
                     <td className="px-3 py-2.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
                       {tr.txReference}

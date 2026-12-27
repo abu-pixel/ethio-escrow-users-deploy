@@ -161,7 +161,6 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
   const [smsOrRefInput, setSmsOrRefInput] = useState('');
   const [selectedChain, setSelectedChain] = useState<EvmChainName>('Polygon');
   const [manualTxHash, setManualTxHash] = useState('');
-  const [customVaultAddr, setCustomVaultAddr] = useState('');
 
   const [withdrawCurrency, setWithdrawCurrency] = useState<CurrencyCode>('ETB');
   const [withdrawDest, setWithdrawDest] = useState('');
@@ -542,10 +541,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
       setActionError('Selected chain is not available right now.');
       return;
     }
-    const cleanCustomVault = /^0x[a-fA-F0-9]{40}$/.test(customVaultAddr.trim())
-      ? (customVaultAddr.trim() as `0x${string}`)
-      : undefined;
-    const activeVaultAddr = cleanCustomVault || chainCap.vaultAddress;
+    const activeVaultAddr = chainCap.vaultAddress;
 
     setBusyAction(true);
     setActionError(null);
@@ -595,14 +591,12 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
         escrow: activeEscrow,
         buyerAddress,
         sellerAddress,
-        vaultAddressOverride: cleanCustomVault,
         directRecipientAddress: purpose === 'SETTLE_PAYOUT' ? buyerAddress : sellerAddress,
       });
 
       const verified = await escrowApi.verifyOnchainEscrowReceipt(token, activeEscrow.id, {
         chain: selectedChain,
         txHash: depositRes.txHash,
-        customVaultAddress: cleanCustomVault,
         purpose,
       });
       onEscrowUpdated(verified.escrow);
@@ -631,9 +625,6 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
   ) => {
     e.preventDefault();
     if (!activeEscrow || !token || !manualTxHash.trim()) return;
-    const cleanCustomVault = /^0x[a-fA-F0-9]{40}$/.test(customVaultAddr.trim())
-      ? customVaultAddr.trim()
-      : undefined;
     setBusyAction(true);
     setActionError(null);
     setActionSuccess(null);
@@ -641,7 +632,6 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
       const res = await escrowApi.verifyOnchainEscrowReceipt(token, activeEscrow.id, {
         chain: selectedChain,
         txHash: manualTxHash.trim(),
-        customVaultAddress: cleanCustomVault,
         purpose,
       });
       onEscrowUpdated(res.escrow);
@@ -1452,7 +1442,6 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                           <option value="Polygon">Polygon (137) · Direct Wallet Mode</option>
                           <option value="Arbitrum">Arbitrum (42161) · Direct Wallet Mode</option>
                           <option value="Base">Base (8453) · Direct Wallet Mode</option>
-                          <option value="Polygon Amoy">Polygon Amoy (80002) · Direct Wallet Mode</option>
                         </>
                       )}
                     </select>
@@ -1479,19 +1468,12 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                       value={manualTxHash}
                       onChange={(e) => setManualTxHash(e.target.value)}
                       placeholder="Paste 0x... transaction hash to verify via RPC"
-                      className="sm:col-span-6 rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                    />
-                    <input
-                      type="text"
-                      value={customVaultAddr}
-                      onChange={(e) => setCustomVaultAddr(e.target.value)}
-                      placeholder="Optional Vault Contract 0x..."
-                      className="sm:col-span-4 rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      className="sm:col-span-9 rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                     />
                     <button
                       type="submit"
                       disabled={busyAction || !/^0x[a-fA-F0-9]{64}$/.test(manualTxHash.trim())}
-                      className="sm:col-span-2 min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200"
+                      className="sm:col-span-3 min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-medium text-slate-800 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-200"
                     >
                       Verify RPC
                     </button>

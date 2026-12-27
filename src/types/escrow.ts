@@ -103,6 +103,7 @@ export interface PaymentCapabilities {
   cryptoSellerFeeRate: number;
   externalTransferFeeRate?: number;
   platformFrozen?: boolean;
+  depositNetworks?: DepositNetworkStatus[];
   platformFreezeReason?: string;
   allowSandboxDemo?: boolean;
   activeHoldingAccount: OperatorHoldingAccount | null;
@@ -135,6 +136,17 @@ export interface UserSupportProfile {
   updatedAt?: string;
 }
 
+export interface DepositNetworkStatus {
+  network: CryptoTransferNetwork;
+  label: string;
+  envKey: string;
+  configured: boolean;
+  autoVerifySupported: boolean;
+  supportedDepositAssets?: Array<Exclude<CurrencyCode, 'ETB'>>;
+  addressPrefix: 'T' | '0x' | 'bc1' | 'UQ/EQ' | 'Base58';
+  depositAddressPreview?: string;
+}
+
 export interface UserProfile {
   id: string;
   identifier: string;
@@ -152,6 +164,9 @@ export interface UserProfile {
   telegramLinkedAt?: string;
   passwordResetCount?: number;
   lastSeenAt?: string;
+  lastLoginAt?: string;
+  lastLoginIp?: string;
+  deviceResetCount?: number;
   ratingAvg: number;
   completedCount: number;
   isFrozen?: boolean;
@@ -492,6 +507,10 @@ export interface WithdrawalItem {
   network?: string;
   destination: string;
   txReference: string;
+  status?: 'PENDING_PAYOUT' | 'PAID' | 'REFUNDED';
+  payoutTxRef?: string;
+  settledAt?: string;
+  refundReason?: string;
   createdAt: string;
 }
 
@@ -567,7 +586,7 @@ export interface CryptoTransferRecord {
   recipientUserId?: string;
   recipientUserName?: string;
   txReference: string;
-  status: 'COMPLETED';
+  status: 'PENDING_PAYOUT' | 'COMPLETED' | 'REFUNDED';
   createdAt: string;
 }
 
@@ -584,9 +603,15 @@ export interface DepositIntentRecord {
   expectedAmount?: number;
   txHash?: string;
   creditedAmount?: number;
-  status: 'AWAITING_TX' | 'CREDITED';
+  status: 'AWAITING_TX' | 'CREDITED' | 'EXPIRED';
+  expiresAt?: string;
   createdAt: string;
   creditedAt?: string;
+}
+
+export interface AdminDepositIntentItem extends DepositIntentRecord {
+  userName: string;
+  userIdentifier: string;
 }
 
 export interface SmsBridgeEvent {

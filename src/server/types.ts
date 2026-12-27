@@ -159,6 +159,8 @@ export interface UserRecord {
   lastSeenAt?: string;
   lastLoginIp?: string;
   loginCount?: number;
+  failedLoginCount?: number;
+  loginLockedUntil?: string;
   deviceResetCount?: number;
   spamStrikeTimestamps?: string[];
   strikeCycleHits?: string[];
@@ -422,7 +424,7 @@ export interface CryptoTransferRecord {
   depositAddress?: string;
   depositMemo?: string;
   txReference: string;
-  status: 'COMPLETED';
+  status: 'PENDING_PAYOUT' | 'COMPLETED' | 'REFUNDED';
   createdAt: string;
 }
 
@@ -439,7 +441,8 @@ export interface DepositIntentRecord {
   expectedAmount?: number;
   txHash?: string;
   creditedAmount?: number;
-  status: 'AWAITING_TX' | 'CREDITED';
+  status: 'AWAITING_TX' | 'CREDITED' | 'EXPIRED';
+  expiresAt?: string;
   createdAt: string;
   creditedAt?: string;
 }
@@ -458,6 +461,10 @@ export interface WithdrawalRecord {
   appName?: string;
   network?: CryptoTransferNetwork;
   txReference: string;
+  status?: 'PENDING_PAYOUT' | 'PAID' | 'REFUNDED';
+  payoutTxRef?: string;
+  settledAt?: string;
+  refundReason?: string;
   createdAt: string;
 }
 

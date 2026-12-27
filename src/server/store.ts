@@ -991,6 +991,7 @@ export async function withdrawClaimableBalance(
       appName: opts?.appName,
       network: opts?.network,
       txReference,
+      status: 'PENDING_PAYOUT',
       createdAt: now,
     };
     state.withdrawals.unshift(withdrawal);
@@ -1241,7 +1242,7 @@ export async function executeExternalCryptoTransfer(input: {
       maskedDestination: destination.maskedAddress,
       memoTag: destination.memoTag,
       txReference,
-      status: 'COMPLETED',
+      status: 'PENDING_PAYOUT',
       createdAt: now,
     };
 
@@ -1259,6 +1260,7 @@ export async function executeExternalCryptoTransfer(input: {
       appName: destination.appName,
       network: destination.network,
       txReference,
+      status: 'PENDING_PAYOUT',
       createdAt: now,
     };
 
@@ -1316,13 +1318,104 @@ export async function createDepositIntent(
   });
 }
 
+function normalizeTxHashForCompare(raw: string): string {
+  const lower = raw.trim().toLowerCase();
+  if (/^0x[0-9a-f]{64}$/.test(lower)) return lower.slice(2);
+  return lower;
+}
+
 export function isDepositTxHashUsedGlobally(txHash: string): boolean {
-  const norm = txHash.trim().toLowerCase();
+  const norm = normalizeTxHashForCompare(txHash);
   if (!norm) return false;
   for (const list of Object.values(state.depositIntents || {})) {
-    if (list.some((i) => i.txHash?.trim().toLowerCase() === norm)) return true;
+    if (list.some((i) => i.txHash && normalizeTxHashForCompare(i.txHash) === norm)) return true;
   }
-  return isOnchainTxHashUsedElsewhere(txHash, '__NONE__');
+  return (
+    isOnchainTxHashUsedElsewhere(txHash, '__NONE__') ||
+    isOnchainTxHashUsedElsewhere(`0x${norm}`, '__NONE__')
+  );
+}
+
+export function listAllDepositIntentsForAdmin(limit = 100): Array<
+  DepositIntentRecord & { userName: string; userIdentifier: string }
+> {
+  const rows: Array<DepositIntentRecord & { userName: string; userIdentifier: string }> = [];
+  for (const [uid, list] of Object.entries(state.depositIntents || {})) {
+    const u = state.users[uid];
+    for (const intent of list || []) {
+      rows.push({
+        ...intent,
+        userName: u?.fullName || uid,
+        userIdentifier: u?.identifier || '',
+      });
+    }
+  }
+  rows.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+  return rows.slice(0, limit);
+}
+
+export async function settleWithdrawalByAdmin(input: {
+  withdrawalId: string;
+  action: 'MARK_PAID' | 'REFUND';
+  payoutTxRef?: string;
+  reason?: string;
+}): Promise<{ withdrawal: WithdrawalRecord; transfer?: CryptoTransferRecord }> {
+  const found = state.withdrawals.find((w) => w.id === input.withdrawalId);
+  if (!found) throw new Error('NOT_FOUND');
+
+  return withUserLock(found.userId, async () => {
+    const w = state.withdrawals.find((x) => x.id === input.withdrawalId);
+    if (!w) throw new Error('NOT_FOUND');
+    if (w.status === 'PAID' || w.status === 'REFUNDED') {
+      throw new Error('ALREADY_SETTLED');
+    }
+
+    const now = new Date().toISOString();
+    const matchingTransfer = (state.cryptoTransfers || []).find(
+      (t) => t.userId === w.userId && t.txReference === w.txReference && t.direction === 'SEND_EXTERNAL'
+    );
+
+    if (input.action === 'MARK_PAID') {
+      const ref = (input.payoutTxRef || '').trim();
+      if (ref.length < 4) throw new Error('PAYOUT_REF_REQUIRED');
+      w.status = 'PAID';
+      w.payoutTxRef = ref;
+      w.settledAt = now;
+      if (matchingTransfer) {
+        matchingTransfer.status = 'COMPLETED';
+        matchingTransfer.txReference = ref;
+      }
+      await persistState();
+      return {
+        withdrawal: { ...w },
+        transfer: matchingTransfer ? { ...matchingTransfer } : undefined,
+      };
+    }
+
+    // REFUND: atomically restore gross amount (fee + net) and remove the reversed fee revenue row
+    const grossRefund = Number((w.grossAmount ?? w.amount + (w.feeAmount ?? 0)).toFixed(8));
+    if (!state.claimableBalances[w.userId]) state.claimableBalances[w.userId] = {};
+    const curBal = state.claimableBalances[w.userId]![w.currency] || 0;
+    state.claimableBalances[w.userId]![w.currency] = Number((curBal + grossRefund).toFixed(8));
+
+    w.status = 'REFUNDED';
+    w.refundReason = (input.reason || 'Returned to available balance by Admin').trim().slice(0, 240);
+    w.settledAt = now;
+    if (matchingTransfer) {
+      matchingTransfer.status = 'REFUNDED';
+    }
+    if (state.feeRevenues) {
+      state.feeRevenues = state.feeRevenues.filter(
+        (r) => r.escrowId !== w.id && (!matchingTransfer || r.escrowId !== matchingTransfer.id)
+      );
+    }
+
+    await persistState();
+    return {
+      withdrawal: { ...w },
+      transfer: matchingTransfer ? { ...matchingTransfer } : undefined,
+    };
+  });
 }
 
 export async function completeDepositIntent(input: {
@@ -1344,7 +1437,9 @@ export async function completeDepositIntent(input: {
 
     const now = new Date().toISOString();
     intent.status = 'CREDITED';
-    intent.txHash = txHash.trim();
+    intent.txHash = normalizeTxHashForCompare(txHash).length === 64 && !txHash.trim().startsWith('0x')
+      ? txHash.trim().toLowerCase()
+      : txHash.trim();
     intent.creditedAmount = amount;
     intent.creditedAt = now;
 

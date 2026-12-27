@@ -481,40 +481,6 @@ export function validateAndNormalizeCryptoAddress(
   return { valid: false, reason: 'Unsupported network address format.' };
 }
 
-export function deriveChecksumValidCustodyAddress(
-  network: CryptoTransferNetwork,
-  seed = 'ethio-escrow-custody-v1'
-): string {
-  const digest = hexToBytes(sha256(utf8ToHex(`${seed}:${network}`)));
-  const netInfo = CRYPTO_NETWORK_CATALOG.find((n) => n.id === network);
-
-  if (netInfo?.isEvm) {
-    const addrHex = Array.from(digest.slice(0, 20), (b) => b.toString(16).padStart(2, '0')).join('');
-    return getAddress(`0x${addrHex}`);
-  }
-
-  if (network === 'TRON_TRC20') {
-    const payload = new Uint8Array(21);
-    payload[0] = 0x41;
-    payload.set(digest.slice(0, 20), 1);
-    return encodeBase58Check(payload);
-  }
-
-  if (network === 'BITCOIN') {
-    return encodeBitcoinBech32V0(digest.slice(0, 20));
-  }
-
-  if (network === 'TON') {
-    const full = new Uint8Array(36);
-    full[0] = 0x51; // non-bounceable UQ wallet format
-    full[1] = 0x00; // basechain workchain 0
-    full.set(digest.slice(0, 32), 2);
-    const crc = crc16Xmodem(full.slice(0, 34));
-    full[34] = (crc >> 8) & 0xff;
-    full[35] = crc & 0xff;
-    return encodeBase64Url(full);
-  }
-
-  // SOLANA
-  return encodeBase58(digest.slice(0, 32));
-}
+// NOTE: Deterministic/hash-derived fallback custody address generation was intentionally removed
+// because those addresses have no private key and permanently burn real user deposits.
+// Always configure real operator wallet addresses via ETHIO_ESCROW_DEPOSIT_<NETWORK> env vars.

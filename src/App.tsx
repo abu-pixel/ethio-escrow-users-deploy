@@ -113,6 +113,7 @@ export default function App() {
   const [token, setToken] = useState<string | null>(initialSession.token);
   const [user, setUser] = useState<UserProfile | null>(initialSession.user);
   const [sessionNeedsReauth, setSessionNeedsReauth] = useState(false);
+  const [sessionNotice, setSessionNotice] = useState<{ tone: 'info' | 'warning'; text: string } | null>(null);
   const [pendingRecoveryCode, setPendingRecoveryCode] = useState<string | null>(null);
   const [copiedRecoveryCode, setCopiedRecoveryCode] = useState(false);
 
@@ -242,6 +243,12 @@ export default function App() {
           setClaimableBalances({});
           setBalanceBreakdown(null);
           setWithdrawals([]);
+          if (err.code === 'TOKEN_REVOKED') {
+            setSessionNotice({
+              tone: 'warning',
+              text: 'This phone was signed out because your account was moved to another device (or reset). If this was not you, sign back in and reset your password right away.',
+            });
+          }
         } else {
           // Keep the user's profile visible and ask gently to confirm password instead of pretending they never signed up.
           setSessionNeedsReauth(true);
@@ -295,15 +302,28 @@ export default function App() {
     }
   }, [isOnline, isInstalled, token, loadPublicData, loadAuthenticatedData]);
 
+  // Lightweight visible-only heartbeat so a kicked-out old phone signs itself out automatically within ~20s.
+  useEffect(() => {
+    if (!isInstalled || !token || !user) return;
+    const id = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadAuthenticatedData(token);
+      }
+    }, 20_000);
+    return () => window.clearInterval(id);
+  }, [isInstalled, token, user, loadAuthenticatedData]);
+
   const handleAuthenticated = (
     newToken: string,
     newUser: UserProfile,
-    newRecoveryCode?: string
+    newRecoveryCode?: string,
+    noticeMessage?: string
   ) => {
     writePersistedSession(newToken, newUser);
     setToken(newToken);
     setUser(newUser);
     setSessionNeedsReauth(false);
+    setSessionNotice(noticeMessage ? { tone: 'info', text: noticeMessage } : null);
     if (newRecoveryCode) {
       setPendingRecoveryCode(newRecoveryCode);
       setCopiedRecoveryCode(false);
@@ -500,6 +520,41 @@ export default function App() {
             >
               Confirm Password
             </button>
+          </div>
+        </div>
+      )}
+      {sessionNotice && (
+        <div
+          className={`border-b px-4 py-2.5 ${
+            sessionNotice.tone === 'warning'
+              ? 'border-amber-300 bg-amber-50 text-amber-950 dark:border-amber-900/60 dark:bg-amber-950/60 dark:text-amber-100'
+              : 'border-emerald-300 bg-emerald-50 text-emerald-950 dark:border-emerald-900/60 dark:bg-emerald-950/60 dark:text-emerald-100'
+          }`}
+        >
+          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="flex-1">{sessionNotice.text}</span>
+            <div className="flex items-center gap-2">
+              {!user && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSessionNotice(null);
+                    setAuthModalOpen(true);
+                  }}
+                  className="min-h-[34px] rounded-lg bg-emerald-700 px-3 py-1 text-xs font-semibold text-white hover:bg-emerald-800"
+                >
+                  Sign In
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label="Dismiss message"
+                onClick={() => setSessionNotice(null)}
+                className="inline-flex min-h-[34px] min-w-[34px] items-center justify-center rounded-lg border border-current/20 opacity-80 hover:opacity-100"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
           </div>
         </div>
       )}

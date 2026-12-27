@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import jsQR from 'jsqr';
-import { Check, CheckCircle2, Copy, Download, ExternalLink, KeyRound, LifeBuoy, QrCode, RefreshCw, Send, ShieldCheck, Smartphone, Trash2, UserPlus, Wallet, X } from 'lucide-react';
+import { Check, CheckCircle2, Copy, Download, ExternalLink, KeyRound, LifeBuoy, LogOut, QrCode, RefreshCw, Send, ShieldCheck, Smartphone, Trash2, UserPlus, Wallet, X } from 'lucide-react';
 import { ApiError, escrowApi } from '../lib/api.ts';
 import {
   detectWalletPasteMistake,
@@ -33,7 +33,7 @@ interface AuthModalProps {
   isInstalledApp: boolean;
   isInstallable: boolean;
   allowSandboxDemo?: boolean;
-  onAuthenticated: (token: string, user: UserProfile, recoveryCode?: string) => void;
+  onAuthenticated: (token: string, user: UserProfile, recoveryCode?: string, sessionNotice?: string) => void;
   onSignOut: () => void;
   onOpenAccountDeletion?: () => void;
 }
@@ -81,6 +81,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [notice, setNotice] = useState<string | null>(null);
   const [showMoveDevice, setShowMoveDevice] = useState(false);
   const [moveDevicePassword, setMoveDevicePassword] = useState('');
+  const [showChangePassword, setShowChangePassword] = useState(false);
+  const [currentPasswordInput, setCurrentPasswordInput] = useState('');
+  const [newPasswordInput, setNewPasswordInput] = useState('');
+  const [changePasswordPin, setChangePasswordPin] = useState('');
+  const [showDisablePinForm, setShowDisablePinForm] = useState(false);
+  const [disablePinSecret, setDisablePinSecret] = useState('');
 
   // Recovery & abandoned unfinished setup state
   const [emptySetupConflict, setEmptySetupConflict] = useState<{
@@ -89,7 +95,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   } | null>(null);
   const [existingAccountConflict, setExistingAccountConflict] = useState<{
     maskedIdentifier?: string;
+    canSignInExisting?: boolean;
   } | null>(null);
+  const [lostPhoneHint, setLostPhoneHint] = useState(false);
+  const [needsNewDevicePin, setNeedsNewDevicePin] = useState(false);
+  const [loginPin, setLoginPin] = useState('');
   const autoLookedUpRef = React.useRef(false);
   const [lookupInput, setLookupInput] = useState('');
   const [lookupResult, setLookupResult] = useState<{
@@ -168,12 +178,23 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       setWalletSavedBanner(null);
       setShowBrowserVerify(false);
       setConfirmRemoveDestId(null);
+      setLostPhoneHint(false);
+      setNeedsNewDevicePin(false);
+      setLoginPin('');
+      setShowChangePassword(false);
+      setCurrentPasswordInput('');
+      setNewPasswordInput('');
+      setChangePasswordPin('');
+      setShowDisablePinForm(false);
+      setDisablePinSecret('');
       return;
     }
     setError(null);
     setNotice(null);
     setEmptySetupConflict(null);
     setExistingAccountConflict(null);
+    setNeedsNewDevicePin(false);
+    setLoginPin('');
     void escrowApi
       .getTelegramStatus()
       .then((res) => setTelegramEnabled(Boolean(res?.enabled)))
@@ -276,12 +297,23 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    setNotice(null);
     setLoading(true);
     try {
-      const res = await escrowApi.login({ identifier, password });
-      onAuthenticated(res.token, res.user);
+      const res = await escrowApi.login({
+        identifier,
+        password,
+        pin: needsNewDevicePin && loginPin.length === 6 ? loginPin : undefined,
+      });
+      setNeedsNewDevicePin(false);
+      setLoginPin('');
+      setLostPhoneHint(false);
+      onAuthenticated(res.token, res.user, undefined, res.message);
       onClose();
     } catch (err) {
+      if (err instanceof ApiError && err.meta?.requiresPinForNewDevice) {
+        setNeedsNewDevicePin(true);
+      }
       setError(err instanceof Error ? err.message : 'Sign-in failed');
     } finally {
       setLoading(false);
@@ -324,6 +356,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         } else if (err.meta?.canRecoverAccount) {
           setExistingAccountConflict({
             maskedIdentifier: err.meta.maskedIdentifier,
+            canSignInExisting: Boolean(err.meta.canSignInExisting),
           });
         }
       }
@@ -518,6 +551,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
     kycTier?: 0 | 1;
     enablePin?: string;
     disablePin?: boolean;
+    currentPin?: string;
+    currentPassword?: string;
     receivingRails?: ReceivingRails;
     supportProfile?: UserSupportProfile;
   }) => {
@@ -529,9 +564,52 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       const res = await escrowApi.updateSecurity(token, payload);
       onAuthenticated(res.token, res.user);
       setPinInput('');
+      setShowDisablePinForm(false);
+      setDisablePinSecret('');
       setNotice('Account security & payout coordinates updated.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update security settings');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token || !currentPasswordInput || !newPasswordInput) return;
+    setError(null);
+    setNotice(null);
+    setLoading(true);
+    try {
+      const res = await escrowApi.changePassword(token, {
+        currentPassword: currentPasswordInput,
+        newPassword: newPasswordInput,
+        pin: currentUser?.totpEnabled && changePasswordPin.length === 6 ? changePasswordPin : undefined,
+      });
+      onAuthenticated(res.token, res.user, undefined, res.message);
+      setCurrentPasswordInput('');
+      setNewPasswordInput('');
+      setChangePasswordPin('');
+      setShowChangePassword(false);
+      setNotice(res.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not change password');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleRevokeOtherSessions = async () => {
+    if (!token) return;
+    setError(null);
+    setNotice(null);
+    setLoading(true);
+    try {
+      const res = await escrowApi.revokeOtherSessions(token);
+      onAuthenticated(res.token, res.user);
+      setNotice(res.message);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not sign out other devices');
     } finally {
       setLoading(false);
     }
@@ -888,28 +966,31 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-white px-3 py-2.5 dark:border-emerald-900/50 dark:bg-slate-900">
                 <div className="min-w-0">
                   <div className="text-[11px] font-semibold text-emerald-800 dark:text-emerald-300">
-                    Active wallet (no extra app needed)
+                    {currentUser.walletAddress ? 'Your connected EVM wallet' : 'No personal wallet connected yet'}
                   </div>
                   <div className="truncate font-mono text-xs text-slate-800 dark:text-slate-200">
-                    {currentUser.walletAddress}
+                    {currentUser.walletAddress ||
+                      'Use Crypto Apps → Receive to deposit crypto on live networks, or save your own withdrawal address below.'}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard
-                      ?.writeText(currentUser.walletAddress)
-                      .then(() => {
-                        setCopiedBuiltInWallet(true);
-                        setTimeout(() => setCopiedBuiltInWallet(false), 1800);
-                      })
-                      .catch(() => undefined);
-                  }}
-                  className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 px-3 text-xs font-semibold text-slate-800 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100"
-                >
-                  {copiedBuiltInWallet ? <Check className="h-3.5 w-3.5 text-emerald-700" /> : <Copy className="h-3.5 w-3.5" />}
-                  {copiedBuiltInWallet ? 'Copied' : 'Copy'}
-                </button>
+                {currentUser.walletAddress && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard
+                        ?.writeText(currentUser.walletAddress)
+                        .then(() => {
+                          setCopiedBuiltInWallet(true);
+                          setTimeout(() => setCopiedBuiltInWallet(false), 1800);
+                        })
+                        .catch(() => undefined);
+                    }}
+                    className="inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-slate-300 bg-slate-50 px-3 text-xs font-semibold text-slate-800 hover:bg-slate-100 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-100"
+                  >
+                    {copiedBuiltInWallet ? <Check className="h-3.5 w-3.5 text-emerald-700" /> : <Copy className="h-3.5 w-3.5" />}
+                    {copiedBuiltInWallet ? 'Copied' : 'Copy'}
+                  </button>
+                )}
               </div>
 
               <div className="rounded-lg border border-slate-200 bg-white p-3.5 dark:border-slate-700 dark:bg-slate-900">
@@ -1133,7 +1214,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                           <p className="text-[11px] text-slate-600 dark:text-slate-400">
                             {walletBridgeLoading
                               ? 'Preparing browser verify link...'
-                              : 'No extra app needed — your active wallet and 1-tap bind card above already work completely.'}
+                              : 'You do not need MetaMask just to trade. Deposit crypto on live networks under Crypto Apps → Receive, and only save your own address above for withdrawals.'}
                           </p>
                         )}
                         <div className="flex flex-wrap items-center gap-2">
@@ -1387,15 +1468,109 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               )}
             </div>
 
+            {currentUser.withdrawCooldownUntil &&
+              Date.parse(currentUser.withdrawCooldownUntil) > Date.now() && (
+                <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-100">
+                  <div className="font-semibold">
+                    Withdrawal Safety Hold Active ({Math.max(1, Math.ceil((Date.parse(currentUser.withdrawCooldownUntil) - Date.now()) / 3600000))}h left)
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-amber-900/85 dark:text-amber-200/85">
+                    {currentUser.withdrawCooldownReason ||
+                      'Withdrawals and external sends are temporarily paused after a recent security change. You can still view balances and trade safely.'}
+                  </p>
+                </div>
+              )}
+
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs dark:border-slate-700 dark:bg-slate-800/40">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100">
+                  <Smartphone className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
+                  <span>Active Device &amp; Password</span>
+                </div>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {currentUser.deviceResetCount ? `Moved ${currentUser.deviceResetCount}×` : 'Single device active'}
+                </span>
+              </div>
+              <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-400">
+                Last sign-in:{' '}
+                <strong className="text-slate-800 dark:text-slate-200">
+                  {currentUser.lastLoginAt
+                    ? new Date(currentUser.lastLoginAt).toLocaleString()
+                    : 'This session'}
+                </strong>
+                {currentUser.lastLoginIp ? ` · IP ${currentUser.lastLoginIp}` : ''}
+              </p>
+              <div className="mt-2.5 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={() => setShowChangePassword((prev) => !prev)}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 disabled:opacity-50 dark:border-slate-600 dark:bg-slate-900 dark:text-slate-100"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  {showChangePassword ? 'Hide Change Password' : 'Change Password'}
+                </button>
+                <button
+                  type="button"
+                  disabled={loading}
+                  onClick={handleRevokeOtherSessions}
+                  className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-amber-300 bg-white px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-50 disabled:opacity-50 dark:border-amber-700 dark:bg-slate-900 dark:text-amber-200"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  Sign Out All Other Devices
+                </button>
+              </div>
+              {showChangePassword && (
+                <form onSubmit={handleChangePassword} className="mt-3 space-y-2 border-t border-slate-200 pt-3 dark:border-slate-700">
+                  <input
+                    type="password"
+                    required
+                    value={currentPasswordInput}
+                    onChange={(e) => setCurrentPasswordInput(e.target.value)}
+                    placeholder="Current password"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                  <input
+                    type="password"
+                    required
+                    minLength={8}
+                    value={newPasswordInput}
+                    onChange={(e) => setNewPasswordInput(e.target.value)}
+                    placeholder="New password (at least 8 characters)"
+                    className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                  {currentUser.totpEnabled && (
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={6}
+                      required
+                      value={changePasswordPin}
+                      onChange={(e) => setChangePasswordPin(e.target.value.replace(/\D/g, ''))}
+                      placeholder="6-digit security PIN"
+                      className="w-full rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                  )}
+                  <button
+                    type="submit"
+                    disabled={loading || !currentPasswordInput || newPasswordInput.length < 8}
+                    className="min-h-[38px] w-full rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                  >
+                    Update Password &amp; Sign Out Others
+                  </button>
+                </form>
+              )}
+            </div>
+
             <div className="border-t border-slate-200 pt-4 dark:border-slate-800">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <div>
                   <div className="text-xs font-medium text-slate-900 dark:text-slate-100">
                     6-Digit Release Security PIN (2FA Step-Up)
                   </div>
                   <div className="text-xs text-slate-500 dark:text-slate-400">
                     {currentUser.totpEnabled
-                      ? 'Enabled: required before releasing funds.'
+                      ? 'Enabled: required before releasing funds, moving phones, or changing passwords.'
                       : 'Optional extra gate before releasing locked escrow funds.'}
                   </div>
                 </div>
@@ -1403,13 +1578,48 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   <button
                     type="button"
                     disabled={loading}
-                    onClick={() => handleUpdateSecurity({ disablePin: true })}
-                    className="min-h-[40px] rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                    onClick={() => {
+                      setShowDisablePinForm((v) => !v);
+                      setDisablePinSecret('');
+                    }}
+                    className="min-h-[40px] shrink-0 rounded-lg border border-slate-200 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
                   >
-                    Disable PIN
+                    {showDisablePinForm ? 'Cancel' : 'Disable PIN'}
                   </button>
                 )}
               </div>
+              {currentUser.totpEnabled && showDisablePinForm && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const trimmed = disablePinSecret.trim();
+                    if (!trimmed) return;
+                    const isPin = /^\d{6}$/.test(trimmed);
+                    void handleUpdateSecurity({
+                      disablePin: true,
+                      currentPin: isPin ? trimmed : undefined,
+                      currentPassword: !isPin ? trimmed : undefined,
+                    });
+                  }}
+                  className="mt-2 flex flex-wrap gap-2"
+                >
+                  <input
+                    type="password"
+                    required
+                    value={disablePinSecret}
+                    onChange={(e) => setDisablePinSecret(e.target.value)}
+                    placeholder="Enter current 6-digit PIN or account password"
+                    className="min-w-0 flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                  <button
+                    type="submit"
+                    disabled={loading || !disablePinSecret.trim()}
+                    className="min-h-[38px] rounded-lg bg-red-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-700 disabled:opacity-50"
+                  >
+                    Confirm Disable
+                  </button>
+                </form>
+              )}
               {!currentUser.totpEnabled && (
                 <div className="mt-2 flex gap-2">
                   <input
@@ -1856,6 +2066,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
             {tab === 'login' ? (
               <form onSubmit={handleLogin} className="mt-4 space-y-3">
+                {lostPhoneHint && (
+                  <div className="rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-2.5 text-xs text-emerald-950 dark:border-emerald-900/60 dark:bg-emerald-950/35 dark:text-emerald-100">
+                    <div className="flex items-center gap-1.5 font-semibold">
+                      <Smartphone className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
+                      <span>Moving From an Old or Lost Phone</span>
+                    </div>
+                    <p className="mt-1 text-[11px] text-emerald-900/85 dark:text-emerald-200/85">
+                      Sign in below with your email/phone and password. Your account moves straight to this phone and your old phone is signed out automatically.
+                    </p>
+                  </div>
+                )}
                 <div>
                   <div className="flex items-center justify-between gap-2">
                     <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -1911,13 +2132,37 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                 </div>
+                {needsNewDevicePin && (
+                  <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 dark:border-amber-800 dark:bg-amber-950/40">
+                    <label className="block text-xs font-semibold text-amber-950 dark:text-amber-100">
+                      6-Digit Security PIN (New Phone Check)
+                    </label>
+                    <p className="mt-0.5 text-[11px] text-amber-900/80 dark:text-amber-200/80">
+                      Enter your 6-digit PIN to move your account to this phone and sign out the old one.
+                    </p>
+                    <input
+                      type="password"
+                      inputMode="numeric"
+                      maxLength={6}
+                      required
+                      value={loginPin}
+                      onChange={(e) => setLoginPin(e.target.value.replace(/\D/g, ''))}
+                      placeholder="6-digit PIN"
+                      className="mt-2 w-full rounded-lg border border-amber-300 bg-white px-3 py-2 font-mono text-sm tracking-widest text-slate-900 dark:border-amber-700 dark:bg-slate-950 dark:text-slate-100"
+                    />
+                  </div>
+                )}
                 <button
                   type="submit"
-                  disabled={loading}
+                  disabled={loading || (needsNewDevicePin && loginPin.length !== 6)}
                   className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-700 px-4 py-2.5 text-sm font-medium text-white hover:bg-emerald-800 disabled:opacity-50"
                 >
                   <KeyRound className="h-4 w-4" />
-                  {loading ? 'Verifying...' : 'Sign In Securely'}
+                  {loading
+                    ? 'Verifying...'
+                    : needsNewDevicePin || lostPhoneHint
+                    ? 'Move Account & Sign In Here'
+                    : 'Sign In Securely'}
                 </button>
                 <div className="grid grid-cols-1 gap-2 pt-1 sm:grid-cols-2">
                   <button
@@ -1947,8 +2192,22 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     Forgot Password?
                   </button>
                 </div>
+                {!lostPhoneHint && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLostPhoneHint(true);
+                      setError(null);
+                      setNotice(null);
+                    }}
+                    className="flex min-h-[36px] w-full items-center justify-center gap-1.5 text-xs font-medium text-emerald-700 hover:underline dark:text-emerald-400"
+                  >
+                    <Smartphone className="h-3.5 w-3.5" />
+                    Lost your old phone? Sign in here to sign it out
+                  </button>
+                )}
                 <p className="text-center text-[11px] text-slate-500 dark:text-slate-400">
-                  You stay signed in permanently until you tap Sign Out.
+                  Signing in on a new phone automatically signs out your old phone. On the same phone, you stay signed in until you tap Sign Out.
                 </p>
               </form>
             ) : tab === 'recover' ? (
@@ -2186,40 +2445,56 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     <p className="mt-1">
                       If that account
                       {existingAccountConflict.maskedIdentifier ? ` (${existingAccountConflict.maskedIdentifier})` : ''}{' '}
-                      is yours and you forgot your email or password, you can get back in automatically right now.
+                      is yours, you do not need to create a new account. Sign in with your password to move your account here and automatically sign out your old phone.
                     </p>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setExistingAccountConflict(null);
-                        setError(null);
-                        setLookupInput(identifier);
-                        autoLookedUpRef.current = false;
-                        setTab('recover');
-                      }}
-                      className="mt-2.5 min-h-[38px] rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800"
-                    >
-                      Recover My Existing Account
-                    </button>
+                    <div className="mt-2.5 flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExistingAccountConflict(null);
+                          setError(null);
+                          setNotice(null);
+                          setLostPhoneHint(true);
+                          setNeedsNewDevicePin(false);
+                          setLoginPin('');
+                          setTab('login');
+                        }}
+                        className="min-h-[38px] rounded-lg bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-800"
+                      >
+                        Sign In &amp; Move From Old Phone
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExistingAccountConflict(null);
+                          setError(null);
+                          setLookupInput(identifier);
+                          autoLookedUpRef.current = false;
+                          setTab('recover');
+                        }}
+                        className="min-h-[38px] rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs font-semibold text-emerald-900 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-slate-900 dark:text-emerald-200"
+                      >
+                        Forgot Password? Recover
+                      </button>
+                    </div>
                   </div>
                 )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs dark:border-emerald-900/60 dark:bg-emerald-950/30">
                   <span className="text-emerald-950 dark:text-emerald-100">
-                    Already registered before?
+                    Lost your old phone or already joined?
                   </span>
                   <button
                     type="button"
                     onClick={() => {
-                      setTab('recover');
-                      setLookupInput(identifier);
-                      autoLookedUpRef.current = false;
+                      setLostPhoneHint(true);
                       setError(null);
                       setNotice(null);
+                      setTab('login');
                     }}
                     className="font-semibold text-emerald-800 underline underline-offset-2 hover:text-emerald-950 dark:text-emerald-300"
                   >
-                    Forgot email or password?
+                    Sign in &amp; move here
                   </button>
                 </div>
 

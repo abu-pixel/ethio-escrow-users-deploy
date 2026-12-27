@@ -9,6 +9,7 @@ import type {
   CryptoTransferRecord,
   CurrencyCode,
   DepositIntentRecord,
+  DepositNetworkStatus,
   EscrowOrder,
   EvmChainName,
   LinkedCryptoDestination,
@@ -42,6 +43,8 @@ export interface ApiErrorMeta {
   code?: string;
   recoverableEmptyAccount?: boolean;
   canRecoverAccount?: boolean;
+  canSignInExisting?: boolean;
+  requiresPinForNewDevice?: boolean;
   matchedAccountStage?: string;
   maskedIdentifier?: string;
   fullNameHint?: string;
@@ -262,8 +265,13 @@ export const escrowApi = {
       body: payload,
     }),
 
-  login: (payload: { identifier: string; password: string }) =>
-    requestJson<{ token: string; user: UserProfile }>('/api/auth/login', {
+  login: (payload: { identifier: string; password: string; pin?: string }) =>
+    requestJson<{
+      token: string;
+      user: UserProfile;
+      movedFromOldDevice?: boolean;
+      message?: string;
+    }>('/api/auth/login', {
       method: 'POST',
       body: payload,
     }),
@@ -395,6 +403,8 @@ export const escrowApi = {
       kycTier?: 0 | 1;
       enablePin?: string;
       disablePin?: boolean;
+      currentPin?: string;
+      currentPassword?: string;
       walletAddress?: string;
       receivingRails?: ReceivingRails;
       supportProfile?: UserSupportProfile;
@@ -405,6 +415,25 @@ export const escrowApi = {
       token,
       body: payload,
     }),
+
+  changePassword: (
+    token: string,
+    payload: { currentPassword: string; newPassword: string; pin?: string }
+  ) =>
+    requestJson<{ token: string; user: UserProfile; message: string }>('/api/auth/change-password', {
+      method: 'POST',
+      token,
+      body: payload,
+    }),
+
+  revokeOtherSessions: (token: string) =>
+    requestJson<{ token: string; user: UserProfile; message: string }>(
+      '/api/auth/revoke-other-sessions',
+      {
+        method: 'POST',
+        token,
+      }
+    ),
 
   moveAccountToThisDevice: (token: string, password: string) =>
     requestJson<{ token: string; user: UserProfile; message: string }>('/api/auth/move-device', {
@@ -642,6 +671,7 @@ export const escrowApi = {
         externalTransferFeeRate: number;
         depositFeeRate: number;
       };
+      depositNetworks?: DepositNetworkStatus[];
     }>('/api/transfers/overview', { token }),
 
   linkCryptoDestination: (
@@ -732,7 +762,7 @@ export const escrowApi = {
     payload: {
       intentId: string;
       txHash: string;
-      amount: number;
+      amount?: number;
       verificationMethod: 'EXCHANGE_WITHDRAWAL_RECEIPT' | 'ONCHAIN_TX';
       evmChain?: EvmChainName;
     }
@@ -740,6 +770,8 @@ export const escrowApi = {
     requestJson<{
       intent: DepositIntentRecord;
       transfer: CryptoTransferRecord;
+      verifiedAmount?: number;
+      explorerTxUrl?: string;
       depositIntents: DepositIntentRecord[];
       transfers: CryptoTransferRecord[];
       claimableBalances: Partial<Record<CurrencyCode, number>>;

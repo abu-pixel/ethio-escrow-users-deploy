@@ -699,7 +699,3 @@ export function verifyWebhookSharedSecret(candidateSecret: string): boolean {
 export function generateDemoTxHash(): string {
   return '0x' + crypto.randomBytes(32).toString('hex');
 }
-
-export function generateWalletAddress(): string {
-  return '0x' + crypto.randomBytes(20).toString('hex');
-}
