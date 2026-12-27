@@ -10,6 +10,7 @@ import {
   CheckCircle2,
   ClipboardPaste,
   Copy,
+  History,
   Link2,
   Lock,
   QrCode,
@@ -49,6 +50,9 @@ interface TransfersViewProps {
   counterparties: CounterpartySummary[];
   claimableBalances: Partial<Record<CurrencyCode, number>>;
   paymentConfig: PaymentCapabilities | null;
+  withdrawals?: WithdrawalItem[];
+  initialSubView?: SubView;
+  initialSubViewSeq?: number;
   onRequireAuth: () => void;
   onBalancesUpdated: (
     balances: Partial<Record<CurrencyCode, number>>,
@@ -56,8 +60,9 @@ interface TransfersViewProps {
   ) => void;
 }
 
-type SubView = 'send' | 'receive' | 'link';
+type SubView = 'receive' | 'send' | 'history' | 'link';
 type SendRouteType = 'EXTERNAL_APP' | 'INTERNAL_USER';
+type HistoryFilter = 'ALL' | 'DEPOSIT' | 'WITHDRAW' | 'TRANSFER';
 
 export const TransfersView: React.FC<TransfersViewProps> = ({
   user,
@@ -65,10 +70,14 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
   counterparties = [],
   claimableBalances = {},
   paymentConfig,
+  withdrawals = [],
+  initialSubView,
+  initialSubViewSeq,
   onRequireAuth,
   onBalancesUpdated,
 }) => {
-  const [subView, setSubView] = useState<SubView>('send');
+  const [subView, setSubView] = useState<SubView>(initialSubView || 'receive');
+  const [historyFilter, setHistoryFilter] = useState<HistoryFilter>('ALL');
   const [linkedDestinations, setLinkedDestinations] = useState<LinkedCryptoDestination[]>([]);
   const [transfers, setTransfers] = useState<CryptoTransferRecord[]>([]);
   const [depositIntents, setDepositIntents] = useState<DepositIntentRecord[]>([]);
@@ -199,6 +208,109 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
       loadOverview();
     }
   }, [token, loadOverview]);
+
+  useEffect(() => {
+    if (initialSubView) {
+      setSubView(initialSubView);
+    }
+  }, [initialSubView, initialSubViewSeq]);
+
+  const historyItems = useMemo(() => {
+    const transferRefs = new Set(transfers.map((t) => t.txReference).filter(Boolean));
+    const items: Array<{
+      id: string;
+      kind: 'DEPOSIT' | 'WITHDRAW' | 'TRANSFER';
+      label: string;
+      detail: string;
+      amountText: string;
+      feeText: string;
+      status: string;
+      statusTone: 'emerald' | 'amber' | 'red' | 'slate';
+      refText: string;
+      createdAt: string;
+    }> = [];
+
+    for (const d of depositIntents) {
+      if (d.txHash && transferRefs.has(d.txHash)) continue;
+      items.push({
+        id: `dep_${d.id}`,
+        kind: 'DEPOSIT',
+        label: 'Deposit',
+        detail: `${d.sourceAppName} · ${d.network.replace(/_/g, ' ')}`,
+        amountText: `+${d.creditedAmount ?? d.expectedAmount ?? 0} ${d.currency}`,
+        feeText: '0%',
+        status:
+          d.status === 'CREDITED'
+            ? 'Completed'
+            : d.status === 'EXPIRED'
+              ? 'Expired'
+              : 'Waiting for TX',
+        statusTone:
+          d.status === 'CREDITED' ? 'emerald' : d.status === 'EXPIRED' ? 'slate' : 'amber',
+        refText: d.txHash || d.depositMemo || d.id,
+        createdAt: d.creditedAt || d.createdAt,
+      });
+    }
+
+    for (const tr of transfers) {
+      const isDeposit = tr.direction === 'RECEIVE_EXTERNAL';
+      const isWithdraw = tr.direction === 'SEND_EXTERNAL';
+      items.push({
+        id: `tr_${tr.id}`,
+        kind: isDeposit ? 'DEPOSIT' : isWithdraw ? 'WITHDRAW' : 'TRANSFER',
+        label: isDeposit ? 'Deposit' : isWithdraw ? 'Withdraw' : 'Peer Send',
+        detail:
+          tr.appName ||
+          tr.recipientUserName ||
+          tr.maskedDestination ||
+          (tr.network ? tr.network.replace(/_/g, ' ') : 'Internal'),
+        amountText: isDeposit
+          ? `+${tr.netAmount} ${tr.currency}`
+          : `-${tr.grossAmount} ${tr.currency} (net ${tr.netAmount})`,
+        feeText: tr.feeAmount > 0 ? `${Number((tr.feeRate * 100).toFixed(2))}% (${tr.feeAmount})` : '0%',
+        status:
+          tr.status === 'PENDING_PAYOUT'
+            ? 'Pending Payout'
+            : tr.status === 'REFUNDED'
+              ? 'Refunded'
+              : 'Completed',
+        statusTone:
+          tr.status === 'PENDING_PAYOUT' ? 'amber' : tr.status === 'REFUNDED' ? 'red' : 'emerald',
+        refText: tr.txReference,
+        createdAt: tr.createdAt,
+      });
+    }
+
+    for (const wd of withdrawals) {
+      if (wd.txReference && transferRefs.has(wd.txReference)) continue;
+      items.push({
+        id: `wd_${wd.id}`,
+        kind: 'WITHDRAW',
+        label: 'Withdraw',
+        detail: `${wd.appName || 'External'} · ${wd.network ? wd.network.replace(/_/g, ' ') : maskCryptoAddress(wd.destination)}`,
+        amountText: `-${wd.grossAmount ?? wd.amount} ${wd.currency}`,
+        feeText: wd.feeAmount ? `${wd.feeAmount}` : '—',
+        status:
+          wd.status === 'PENDING_PAYOUT'
+            ? 'Pending Payout'
+            : wd.status === 'REFUNDED'
+              ? 'Refunded'
+              : 'Paid',
+        statusTone:
+          wd.status === 'PENDING_PAYOUT' ? 'amber' : wd.status === 'REFUNDED' ? 'red' : 'emerald',
+        refText: wd.payoutTxRef || wd.txReference,
+        createdAt: wd.settledAt || wd.createdAt,
+      });
+    }
+
+    items.sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || ''));
+    return items;
+  }, [depositIntents, transfers, withdrawals]);
+
+  const filteredHistoryItems = useMemo(() => {
+    if (historyFilter === 'ALL') return historyItems;
+    return historyItems.filter((item) => item.kind === historyFilter);
+  }, [historyItems, historyFilter]);
 
   // Generate QR code whenever active deposit intent changes
   useEffect(() => {
@@ -653,14 +765,13 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
       <section className="flex flex-col justify-between gap-4 border-b border-slate-200 pb-6 dark:border-slate-800 lg:flex-row lg:items-end">
         <div>
           <p className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
-            No-typing safety · Scan or paste only · 25+ apps
+            Simple crypto wallet · Scan or paste only
           </p>
           <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100 sm:text-3xl">
-            Send &amp; Receive Crypto
+            Wallet &amp; Transfers
           </h1>
           <p className="mt-1.5 max-w-2xl text-sm text-slate-600 dark:text-slate-400">
-            Move crypto safely between Ethio-Escrow, Bybit, MEXC, Binance, OKX, Telegram Wallet, MetaMask,
-            and other wallets without typing a long address by hand.
+            Deposit crypto from Binance, Bybit, OKX, Trust, or MetaMask, withdraw or send to another user, and check your full transaction history.
           </p>
         </div>
 
@@ -718,18 +829,6 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
       <div className="flex flex-wrap gap-2">
         <button
           type="button"
-          onClick={() => setSubView('send')}
-          className={`inline-flex min-h-[42px] items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors ${
-            subView === 'send'
-              ? 'bg-emerald-700 text-white'
-              : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300'
-          }`}
-        >
-          <ArrowUpRight className="h-4 w-4" />
-          Send Crypto (Out {Number((externalFeeRate * 100).toFixed(2))}% / Peer {Number((inAppFeeRate * 100).toFixed(2))}%)
-        </button>
-        <button
-          type="button"
           onClick={() => setSubView('receive')}
           className={`inline-flex min-h-[42px] items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors ${
             subView === 'receive'
@@ -738,7 +837,31 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
           }`}
         >
           <ArrowDownLeft className="h-4 w-4" />
-          Receive from Crypto App (0% Fee)
+          Deposit
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubView('send')}
+          className={`inline-flex min-h-[42px] items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors ${
+            subView === 'send'
+              ? 'bg-emerald-700 text-white'
+              : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300'
+          }`}
+        >
+          <ArrowUpRight className="h-4 w-4" />
+          Withdraw / Send
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubView('history')}
+          className={`inline-flex min-h-[42px] items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold transition-colors ${
+            subView === 'history'
+              ? 'bg-emerald-700 text-white'
+              : 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-300'
+          }`}
+        >
+          <History className="h-4 w-4" />
+          History ({historyItems.length})
         </button>
         <button
           type="button"
@@ -750,7 +873,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
           }`}
         >
           <Link2 className="h-4 w-4" />
-          Link Verified Receiver ({linkedDestinations.length})
+          Saved Addresses ({linkedDestinations.length})
         </button>
       </div>
 
@@ -1611,69 +1734,109 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
         </div>
       )}
 
-      {/* Transfer Ledger */}
-      <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
-        <div className="flex items-center justify-between">
-          <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-            Recent Crypto Bridge &amp; Peer Transfers ({transfers.length})
-          </h2>
-          {loading && <span className="text-xs text-slate-500">Syncing...</span>}
-        </div>
-        {transfers.length === 0 ? (
-          <div className="mt-3 rounded-lg bg-slate-50 p-6 text-center text-xs text-slate-500 dark:bg-slate-950 dark:text-slate-400">
-            No external crypto app or internal peer transfers recorded yet.
+      {/* SUBVIEW 4: UNIFIED HISTORY */}
+      {subView === 'history' && (
+        <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+                Transaction History ({filteredHistoryItems.length})
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                All deposits, withdrawals, and peer transfers in one newest-first timeline.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'ALL', label: 'All' },
+                  { id: 'DEPOSIT', label: 'Deposits' },
+                  { id: 'WITHDRAW', label: 'Withdrawals' },
+                  { id: 'TRANSFER', label: 'Peer Sends' },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setHistoryFilter(f.id)}
+                  className={`min-h-[34px] rounded-lg px-3 text-xs font-semibold transition-colors ${
+                    historyFilter === f.id
+                      ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
+                      : 'border border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
           </div>
-        ) : (
-          <div className="mt-3 overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead className="border-b border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-400">
-                <tr>
-                  <th className="px-3 py-2.5 font-medium">Type</th>
-                  <th className="px-3 py-2.5 font-medium">App / Counterparty</th>
-                  <th className="px-3 py-2.5 font-medium">Address / Network</th>
-                  <th className="px-3 py-2.5 font-medium">Gross &rarr; Net</th>
-                  <th className="px-3 py-2.5 font-medium">Fee</th>
-                  <th className="px-3 py-2.5 font-medium">Status</th>
-                  <th className="px-3 py-2.5 font-medium">Ref / TXID</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {transfers.map((tr) => (
-                  <tr key={tr.id}>
-                    <td className="px-3 py-2.5 font-mono text-[11px] font-semibold">
-                      {tr.direction}
-                    </td>
-                    <td className="px-3 py-2.5 text-slate-800 dark:text-slate-200">
-                      {tr.appName || tr.recipientUserName || '—'}
-                    </td>
-                    <td className="px-3 py-2.5 font-mono text-[11px] text-slate-600 dark:text-slate-400">
-                      {tr.maskedDestination || 'Internal'}{tr.network ? ` · ${tr.network}` : ''}
-                    </td>
-                    <td className="px-3 py-2.5 font-mono tabular-nums text-slate-900 dark:text-slate-100">
-                      {tr.grossAmount} &rarr; {tr.netAmount} {tr.currency}
-                    </td>
-                    <td className="px-3 py-2.5 font-mono text-amber-700 tabular-nums dark:text-amber-400">
-                      {Number((tr.feeRate * 100).toFixed(2))}% ({tr.feeAmount})
-                    </td>
-                    <td className="px-3 py-2.5 font-mono text-[10px] font-bold uppercase">
-                      {tr.status === 'PENDING_PAYOUT' ? (
-                        <span className="text-amber-700 dark:text-amber-400">Pending Payout</span>
-                      ) : tr.status === 'REFUNDED' ? (
-                        <span className="text-red-700 dark:text-red-400">Refunded</span>
-                      ) : (
-                        <span className="text-emerald-700 dark:text-emerald-400">Completed</span>
-                      )}
-                    </td>
-                    <td className="px-3 py-2.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                      {tr.txReference}
-                    </td>
+
+          {loading && <div className="mt-2 text-xs text-slate-500">Syncing latest transactions...</div>}
+
+          {filteredHistoryItems.length === 0 ? (
+            <div className="mt-4 rounded-lg bg-slate-50 p-8 text-center text-xs text-slate-500 dark:bg-slate-950 dark:text-slate-400">
+              No transactions match this filter yet.
+            </div>
+          ) : (
+            <div className="mt-4 overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-slate-200 bg-slate-50 text-slate-600 dark:border-slate-800 dark:bg-slate-800/50 dark:text-slate-400">
+                  <tr>
+                    <th className="px-3 py-2.5 font-medium">Type</th>
+                    <th className="px-3 py-2.5 font-medium">Details</th>
+                    <th className="px-3 py-2.5 font-medium">Amount</th>
+                    <th className="px-3 py-2.5 font-medium">Fee</th>
+                    <th className="px-3 py-2.5 font-medium">Status</th>
+                    <th className="px-3 py-2.5 font-medium">Date</th>
+                    <th className="px-3 py-2.5 font-medium">Ref / TXID</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+                </thead>
+                <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                  {filteredHistoryItems.map((item) => (
+                    <tr key={item.id}>
+                      <td className="px-3 py-2.5 font-semibold whitespace-nowrap text-slate-900 dark:text-slate-100">
+                        {item.label}
+                      </td>
+                      <td className="px-3 py-2.5 text-slate-700 dark:text-slate-300">
+                        {item.detail}
+                      </td>
+                      <td
+                        className={`px-3 py-2.5 font-mono tabular-nums font-semibold whitespace-nowrap ${
+                          item.kind === 'DEPOSIT'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-slate-900 dark:text-slate-100'
+                        }`}
+                      >
+                        {item.amountText}
+                      </td>
+                      <td className="px-3 py-2.5 font-mono tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                        {item.feeText}
+                      </td>
+                      <td className="px-3 py-2.5 text-[11px] font-semibold whitespace-nowrap">
+                        {item.statusTone === 'emerald' ? (
+                          <span className="text-emerald-700 dark:text-emerald-400">{item.status}</span>
+                        ) : item.statusTone === 'amber' ? (
+                          <span className="text-amber-700 dark:text-amber-400">{item.status}</span>
+                        ) : item.statusTone === 'red' ? (
+                          <span className="text-red-700 dark:text-red-400">{item.status}</span>
+                        ) : (
+                          <span className="text-slate-500 dark:text-slate-400">{item.status}</span>
+                        )}
+                      </td>
+                      <td className="px-3 py-2.5 font-mono text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                        {item.createdAt ? new Date(item.createdAt).toLocaleString() : '—'}
+                      </td>
+                      <td className="px-3 py-2.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                        {item.refText}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
     </div>
   );
 };

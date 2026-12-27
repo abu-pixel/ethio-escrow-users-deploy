@@ -52,9 +52,9 @@ export const APP_FEATURES: readonly AppFeatureDefinition[] = [
   },
   {
     id: 'transfers',
-    label: 'Send & Receive',
-    shortLabel: 'Send',
-    description: 'Send or receive crypto safely using scan or paste only.',
+    label: 'Wallet & Transfers',
+    shortLabel: 'Wallet',
+    description: 'Deposit, withdraw, send crypto, and check your full history.',
     Icon: ArrowUpRight,
     requiresAuth: true,
     showInTopNav: true,

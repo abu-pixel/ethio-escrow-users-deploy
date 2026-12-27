@@ -1,5 +1,18 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ArrowRightLeft, Lock, Pause, Play, Plus, ShieldCheck, Trash2, X } from 'lucide-react';
+import {
+  ArrowDownLeft,
+  ArrowRightLeft,
+  ArrowUpRight,
+  History,
+  Lock,
+  Pause,
+  Play,
+  Plus,
+  ShieldCheck,
+  Trash2,
+  Wallet,
+  X,
+} from 'lucide-react';
 import { escrowApi } from '../lib/api.ts';
 import {
   ETHIOPIAN_PAYMENT_RAILS,
@@ -29,6 +42,7 @@ interface P2PDeskViewProps {
     balances?: Partial<Record<CurrencyCode, number>>
   ) => void;
   onOffersRefresh: () => void;
+  onOpenWalletAction?: (view: 'receive' | 'send' | 'history') => void;
 }
 
 export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
@@ -42,6 +56,7 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
   onOrderCreated,
   onOfferCreated,
   onOffersRefresh,
+  onOpenWalletAction,
 }) => {
   const safeOffers = useMemo(() => (Array.isArray(offers) ? offers : []), [offers]);
   const [userSide, setUserSide] = useState<'BUY' | 'SELL'>('BUY');
@@ -97,16 +112,14 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
     return Number.isFinite(ms) && ms > 0 ? Math.ceil(ms / 3600000) : 0;
   }, [user?.withdrawCooldownUntil]);
 
-  const balanceSummaryAssets = useMemo(() => {
+  const walletCards = useMemo(() => {
     const assets: CurrencyCode[] = ['USDT', 'USDC', 'ETH', 'BTC'];
-    return assets
-      .map((asset) => {
-        const available = balanceBreakdown?.available?.[asset] ?? claimableBalances[asset] ?? 0;
-        const lockedAds = balanceBreakdown?.lockedInOffers?.[asset] ?? 0;
-        const lockedTrades = balanceBreakdown?.lockedInEscrows?.[asset] ?? 0;
-        return { asset, available, lockedAds, lockedTrades };
-      })
-      .filter((row) => row.available > 0 || row.lockedAds > 0 || row.lockedTrades > 0);
+    return assets.map((asset) => {
+      const available = balanceBreakdown?.available?.[asset] ?? claimableBalances[asset] ?? 0;
+      const lockedAds = balanceBreakdown?.lockedInOffers?.[asset] ?? 0;
+      const lockedTrades = balanceBreakdown?.lockedInEscrows?.[asset] ?? 0;
+      return { asset, available, lockedAds, lockedTrades, lockedTotal: lockedAds + lockedTrades };
+    });
   }, [balanceBreakdown, claimableBalances]);
 
   const selectedAssetAvailable =
@@ -353,43 +366,94 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
         </div>
       )}
 
-      {/* Available vs Locked Balance Strip */}
-      {user && balanceSummaryAssets.length > 0 && (
-        <section className="rounded-xl border border-slate-200 bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
-          <div className="mb-2.5 flex items-center justify-between">
-            <h2 className="text-xs font-semibold text-slate-900 dark:text-slate-100">
-              Your Trading Balances (Available vs. Locked)
-            </h2>
-            <span className="text-[11px] text-slate-500 dark:text-slate-400">
-              Locked funds cannot be withdrawn or double-spent
-            </span>
+      {/* Unmistakable My Wallet Balance Card */}
+      <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900 sm:p-5">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400">
+              <Wallet className="h-4 w-4" />
+            </div>
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                My Crypto Wallet
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                {user
+                  ? 'Deposit from any exchange, send or withdraw, and track every transaction.'
+                  : 'Sign in to view your balances, deposit, withdraw, and see your history.'}
+              </p>
+            </div>
           </div>
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
-            {balanceSummaryAssets.map((row) => (
+          <div className="grid grid-cols-3 gap-2 sm:flex sm:shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                if (!token) {
+                  onRequireAuth();
+                  return;
+                }
+                onOpenWalletAction?.('receive');
+              }}
+              className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 whitespace-nowrap"
+            >
+              <ArrowDownLeft className="h-4 w-4 shrink-0" />
+              Deposit
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (!token) {
+                  onRequireAuth();
+                  return;
+                }
+                onOpenWalletAction?.('send');
+              }}
+              className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700 whitespace-nowrap"
+            >
+              <ArrowUpRight className="h-4 w-4 shrink-0" />
+              Withdraw
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (!token) {
+                  onRequireAuth();
+                  return;
+                }
+                onOpenWalletAction?.('history');
+              }}
+              className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700 whitespace-nowrap"
+            >
+              <History className="h-4 w-4 shrink-0" />
+              History
+            </button>
+          </div>
+        </div>
+
+        {user && (
+          <div className="mt-3.5 grid grid-cols-2 gap-2 border-t border-slate-100 pt-3.5 dark:border-slate-800 sm:grid-cols-4">
+            {walletCards.map((row) => (
               <div
                 key={row.asset}
                 className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950"
               >
-                <div className="font-semibold text-slate-900 dark:text-slate-100">{row.asset}</div>
-                <div className="mt-1 flex items-center justify-between font-mono tabular-nums text-[11px]">
-                  <span className="text-slate-500 dark:text-slate-400">Available</span>
-                  <span className="font-semibold text-emerald-700 dark:text-emerald-400">
-                    {row.available}
-                  </span>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-700 dark:text-slate-300">{row.asset}</span>
+                  {row.lockedTotal > 0 && (
+                    <span className="inline-flex items-center gap-1 font-mono text-[10px] font-medium text-amber-700 dark:text-amber-400">
+                      <Lock className="h-2.5 w-2.5" />
+                      {row.lockedTotal.toLocaleString()}
+                    </span>
+                  )}
                 </div>
-                <div className="flex items-center justify-between font-mono tabular-nums text-[11px]">
-                  <span className="text-slate-500 dark:text-slate-400">Locked in Ads</span>
-                  <span className="text-slate-700 dark:text-slate-300">{row.lockedAds}</span>
-                </div>
-                <div className="flex items-center justify-between font-mono tabular-nums text-[11px]">
-                  <span className="text-slate-500 dark:text-slate-400">Locked in Trades</span>
-                  <span className="text-amber-700 dark:text-amber-400">{row.lockedTrades}</span>
+                <div className="mt-0.5 font-mono text-sm font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
+                  {row.available.toLocaleString()}
                 </div>
               </div>
             ))}
           </div>
-        </section>
-      )}
+        )}
+      </section>
 
       {/* Simple 3-Step Safe Trading Strip */}
       <section className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-white p-4 text-xs dark:border-slate-800 dark:bg-slate-900 sm:grid-cols-3">

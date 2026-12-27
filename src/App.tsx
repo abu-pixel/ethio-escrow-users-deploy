@@ -104,6 +104,10 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<AppTab>('p2p');
   const [helpSubTab, setHelpSubTab] = useState<HelpSubTab>('selfhelp');
+  const [walletSubView, setWalletSubView] = useState<{ view: 'receive' | 'send' | 'history'; seq: number }>({
+    view: 'receive',
+    seq: 0,
+  });
   const [darkMode, setDarkMode] = useState(false);
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [legalModalOpen, setLegalModalOpen] = useState(false);
@@ -627,6 +631,10 @@ export default function App() {
                   loadPublicData();
                   if (token) loadAuthenticatedData(token);
                 }}
+                onOpenWalletAction={(view) => {
+                  setWalletSubView((prev) => ({ view, seq: prev.seq + 1 }));
+                  setActiveTab('transfers');
+                }}
               />
             )}
             {activeTab === 'universal' && (
@@ -646,6 +654,9 @@ export default function App() {
                 counterparties={counterparties}
                 claimableBalances={claimableBalances}
                 paymentConfig={paymentConfig}
+                withdrawals={withdrawals}
+                initialSubView={walletSubView.view}
+                initialSubViewSeq={walletSubView.seq}
                 onRequireAuth={() => setAuthModalOpen(true)}
                 onBalancesUpdated={(balances, wd) => {
                   setClaimableBalances(balances);

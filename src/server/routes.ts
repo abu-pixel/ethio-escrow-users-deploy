@@ -1636,14 +1636,19 @@ apiRouter.post('/auth/security', requireAuth, async (req: AuthedRequest, res) =>
       })()
     : user.receivingRails;
 
+  const idLockedByAdmin = user.kycTier >= 2;
   const nextSupportProfile = parsed.data.supportProfile
     ? {
         ...(user.supportProfile || {}),
         phoneNumber: parsed.data.supportProfile.phoneNumber?.trim() ?? user.supportProfile?.phoneNumber,
         cityRegion: parsed.data.supportProfile.cityRegion?.trim() ?? user.supportProfile?.cityRegion,
         telegramHandle: parsed.data.supportProfile.telegramHandle?.trim() ?? user.supportProfile?.telegramHandle,
-        idDocumentType: parsed.data.supportProfile.idDocumentType ?? user.supportProfile?.idDocumentType,
-        idNumberRef: parsed.data.supportProfile.idNumberRef?.trim() ?? user.supportProfile?.idNumberRef,
+        idDocumentType: idLockedByAdmin
+          ? user.supportProfile?.idDocumentType
+          : (parsed.data.supportProfile.idDocumentType ?? user.supportProfile?.idDocumentType),
+        idNumberRef: idLockedByAdmin
+          ? user.supportProfile?.idNumberRef
+          : (parsed.data.supportProfile.idNumberRef?.trim() ?? user.supportProfile?.idNumberRef),
         supportConsent:
           parsed.data.supportProfile.supportConsent !== undefined
             ? parsed.data.supportProfile.supportConsent
