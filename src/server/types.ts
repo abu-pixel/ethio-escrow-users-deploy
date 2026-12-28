@@ -415,6 +415,8 @@ export interface CryptoTransferRecord {
   grossAmount: number;
   feeRate: number;
   feeAmount: number;
+  serviceFeeAmount?: number;
+  networkFeeAmount?: number;
   netAmount: number;
   destinationAddress?: string;
   maskedDestination?: string;
@@ -455,6 +457,8 @@ export interface WithdrawalRecord {
   grossAmount?: number;
   feeRate?: number;
   feeAmount?: number;
+  serviceFeeAmount?: number;
+  networkFeeAmount?: number;
   netAmount?: number;
   destination: string;
   linkedDestinationId?: string;
@@ -512,6 +516,8 @@ export interface FeeRevenueRecord {
   grossAmount: number;
   feeRate: number;
   feeAmount: number;
+  serviceFeeAmount?: number;
+  networkFeeAmount?: number;
   netAmount: number;
   sellerId: string;
   sellerName: string;
@@ -575,7 +581,7 @@ export interface PlatformAdminSettings {
   defaultSettlementMode: SettlementMode;
   allowUserModeSelection: boolean;
   cryptoSellerFeeRate: number; // Default 0.01 (1.0% balanced in-app P2P/escrow/peer fee)
-  externalTransferFeeRate?: number; // Default 0.015 (1.5% balanced external send-out fee)
+  externalTransferFeeRate?: number; // Default 0.06 (6.0% external send-out fee + network gas buffer)
   adminSecurityLevel?: AdminSecurityLevel;
   allowAnyAdminDevice?: boolean;
   platformFrozen?: boolean;

@@ -12,6 +12,11 @@ import {
   type SqliteDiagnostics,
 } from './sqliteStore.ts';
 import { canonicalizeIdentifier, normalizeReceiptReference } from './antiFarm.ts';
+import {
+  calculateExternalWithdrawalQuote,
+  DEFAULT_EXTERNAL_FEE_RATE,
+  DEFAULT_IN_APP_FEE_RATE,
+} from '../lib/cryptoFees.ts';
 import type {
   AdminSessionRecord,
   BannedEntityRecord,
@@ -64,8 +69,11 @@ const userLocks = new Map<string, Promise<void>>();
 let neonReady = false;
 let lastObservedDiskMtimeMs = 0;
 let lastRemoteUpdatedAtMs = 0;
+let lastRemoteVersion = 0;
 let lastRemoteSyncAttemptMs = 0;
 let remoteSyncInFlight: Promise<void> | null = null;
+let activeWritesCount = 0;
+let lastCommittedSnapshotJson = '';
 let needsMigrationPersist = false;
 
 const SYNTHETIC_SEED_USER_IDS = new Set([
@@ -95,8 +103,8 @@ function buildInitialState(): DatabaseState {
   const adminSettings: PlatformAdminSettings = {
     defaultSettlementMode: 'DIRECT_P2P',
     allowUserModeSelection: true,
-    cryptoSellerFeeRate: 0.01,
-    externalTransferFeeRate: 0.015,
+    cryptoSellerFeeRate: DEFAULT_IN_APP_FEE_RATE,
+    externalTransferFeeRate: DEFAULT_EXTERNAL_FEE_RATE,
     adminSecurityLevel: 'OPEN',
     allowAnyAdminDevice: true,
     platformFrozen: false,
@@ -108,7 +116,7 @@ function buildInitialState(): DatabaseState {
     holdingAccounts: [],
     passkeys: [],
     masterEnrollmentLocked: false,
-    feePolicyVersion: 4,
+    feePolicyVersion: 5,
     updatedAt: now,
   };
 
@@ -156,8 +164,8 @@ function normalizeDatabaseState(raw: DatabaseState): DatabaseState {
     s.adminSettings = {
       defaultSettlementMode: 'DIRECT_P2P',
       allowUserModeSelection: true,
-      cryptoSellerFeeRate: 0.01,
-      externalTransferFeeRate: 0.015,
+      cryptoSellerFeeRate: DEFAULT_IN_APP_FEE_RATE,
+      externalTransferFeeRate: DEFAULT_EXTERNAL_FEE_RATE,
       adminSecurityLevel: 'OPEN',
       allowAnyAdminDevice: true,
       platformFrozen: false,
@@ -169,7 +177,7 @@ function normalizeDatabaseState(raw: DatabaseState): DatabaseState {
       holdingAccounts: [],
       passkeys: [],
       masterEnrollmentLocked: false,
-      feePolicyVersion: 4,
+      feePolicyVersion: 5,
       updatedAt: now,
     };
   }
@@ -269,23 +277,28 @@ function normalizeDatabaseState(raw: DatabaseState): DatabaseState {
     needsMigrationPersist = true;
   }
 
-  if ((cfg.feePolicyVersion || 1) < 4) {
+  if ((cfg.feePolicyVersion || 1) < 5) {
     if (
       cfg.cryptoSellerFeeRate === 0.012 ||
       cfg.cryptoSellerFeeRate === 0.05 ||
       cfg.cryptoSellerFeeRate === 0.1 ||
       cfg.cryptoSellerFeeRate === undefined
     ) {
-      cfg.cryptoSellerFeeRate = 0.01;
+      cfg.cryptoSellerFeeRate = DEFAULT_IN_APP_FEE_RATE;
     }
-    if (cfg.externalTransferFeeRate === 0.1 || cfg.externalTransferFeeRate === undefined) {
-      cfg.externalTransferFeeRate = 0.015;
+    if (
+      cfg.externalTransferFeeRate === 0.015 ||
+      cfg.externalTransferFeeRate === 0.1 ||
+      cfg.externalTransferFeeRate === undefined
+    ) {
+      cfg.externalTransferFeeRate = DEFAULT_EXTERNAL_FEE_RATE;
     }
-    cfg.feePolicyVersion = 4;
+    cfg.feePolicyVersion = 5;
     cfg.updatedAt = now;
+    needsMigrationPersist = true;
   }
   if (cfg.externalTransferFeeRate === undefined) {
-    cfg.externalTransferFeeRate = 0.015;
+    cfg.externalTransferFeeRate = DEFAULT_EXTERNAL_FEE_RATE;
   }
 
   return s;
@@ -344,6 +357,7 @@ function writeLocalStateSync(snapshot: DatabaseState): void {
 }
 
 let state: DatabaseState = normalizeDatabaseState(readLocalStateSync() || buildInitialState());
+lastCommittedSnapshotJson = JSON.stringify(state);
 lastObservedDiskMtimeMs = getLatestDiskMtimeMs();
 if (!readLocalStateSync() || needsMigrationPersist) {
   writeLocalStateSync(state);
@@ -382,8 +396,19 @@ async function loadStateFromNeon(): Promise<DatabaseState | null> {
           `CREATE TABLE IF NOT EXISTS ethio_escrow_state (
             id TEXT PRIMARY KEY,
             data JSONB NOT NULL,
-            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            version BIGINT NOT NULL DEFAULT 1
           )`,
+          [],
+          { fetchOptions: { signal } }
+        ),
+      15000
+    );
+    await neonQueryWithTimeout(
+      (signal) =>
+        sqlClient.query(
+          `ALTER TABLE ethio_escrow_state
+           ADD COLUMN IF NOT EXISTS version BIGINT NOT NULL DEFAULT 1`,
           [],
           { fetchOptions: { signal } }
         ),
@@ -391,20 +416,22 @@ async function loadStateFromNeon(): Promise<DatabaseState | null> {
     );
     return neonQueryWithTimeout(
       (signal) =>
-        sqlClient.query('SELECT data, updated_at FROM ethio_escrow_state WHERE id = $1', ['main'], {
-          fetchOptions: { signal },
-        }),
+        sqlClient.query(
+          'SELECT data, updated_at, version FROM ethio_escrow_state WHERE id = $1',
+          ['main'],
+          { fetchOptions: { signal } }
+        ),
       15000
     );
   };
 
   try {
-    let rows: Array<{ data?: DatabaseState; updated_at?: string | Date }>;
+    let rows: Array<{ data?: DatabaseState; updated_at?: string | Date; version?: string | number }>;
     try {
-      rows = (await run()) as Array<{ data?: DatabaseState; updated_at?: string | Date }>;
+      rows = (await run()) as Array<{ data?: DatabaseState; updated_at?: string | Date; version?: string | number }>;
     } catch {
       await new Promise((r) => setTimeout(r, 1200));
-      rows = (await run()) as Array<{ data?: DatabaseState; updated_at?: string | Date }>;
+      rows = (await run()) as Array<{ data?: DatabaseState; updated_at?: string | Date; version?: string | number }>;
     }
     neonReady = true;
     if (rows.length > 0 && rows[0].data) {
@@ -412,24 +439,54 @@ async function loadStateFromNeon(): Promise<DatabaseState | null> {
         const ts = new Date(rows[0].updated_at).getTime();
         if (!Number.isNaN(ts)) lastRemoteUpdatedAtMs = ts;
       }
-      return normalizeDatabaseState(rows[0].data);
+      const ver = Number(rows[0].version || 1);
+      if (Number.isFinite(ver) && ver > 0) lastRemoteVersion = ver;
+      const loaded = normalizeDatabaseState(rows[0].data);
+      lastCommittedSnapshotJson = JSON.stringify(loaded);
+      return loaded;
     }
     const inserted = (await neonQueryWithTimeout(
       (signal) =>
         sqlClient.query(
-          `INSERT INTO ethio_escrow_state (id, data, updated_at)
-           VALUES ('main', $1::jsonb, NOW())
+          `INSERT INTO ethio_escrow_state (id, data, updated_at, version)
+           VALUES ('main', $1::jsonb, NOW(), 1)
            ON CONFLICT (id) DO NOTHING
-           RETURNING updated_at`,
+           RETURNING updated_at, version`,
           [JSON.stringify(state)],
           { fetchOptions: { signal } }
         ),
       15000
-    )) as Array<{ updated_at?: string | Date }>;
-    if (inserted.length > 0 && inserted[0].updated_at) {
-      const ts = new Date(inserted[0].updated_at).getTime();
-      if (!Number.isNaN(ts)) lastRemoteUpdatedAtMs = ts;
+    )) as Array<{ updated_at?: string | Date; version?: string | number }>;
+    if (inserted.length > 0) {
+      if (inserted[0].updated_at) {
+        const ts = new Date(inserted[0].updated_at).getTime();
+        if (!Number.isNaN(ts)) lastRemoteUpdatedAtMs = ts;
+      }
+      const ver = Number(inserted[0].version || 1);
+      if (Number.isFinite(ver) && ver > 0) lastRemoteVersion = ver;
+    } else {
+      const existing = (await neonQueryWithTimeout(
+        (signal) =>
+          sqlClient.query(
+            'SELECT data, updated_at, version FROM ethio_escrow_state WHERE id = $1',
+            ['main'],
+            { fetchOptions: { signal } }
+          ),
+        15000
+      )) as Array<{ data?: DatabaseState; updated_at?: string | Date; version?: string | number }>;
+      if (existing.length > 0 && existing[0].data) {
+        if (existing[0].updated_at) {
+          const ts = new Date(existing[0].updated_at).getTime();
+          if (!Number.isNaN(ts)) lastRemoteUpdatedAtMs = ts;
+        }
+        const ver = Number(existing[0].version || 1);
+        if (Number.isFinite(ver) && ver > 0) lastRemoteVersion = ver;
+        const loaded = normalizeDatabaseState(existing[0].data);
+        lastCommittedSnapshotJson = JSON.stringify(loaded);
+        return loaded;
+      }
     }
+    lastCommittedSnapshotJson = JSON.stringify(state);
     return state;
   } catch (err) {
     console.error(
@@ -449,10 +506,11 @@ function ensureInit(): Promise<void> {
         const remote = await loadStateFromNeon();
         if (remote) {
           state = remote;
+          lastCommittedSnapshotJson = JSON.stringify(state);
           writeLocalStateSync(state);
           if (needsMigrationPersist) {
             needsMigrationPersist = false;
-            await persistState();
+            await persistState({ critical: false });
           }
         } else {
           // Transient cold-start error on Railway Postgres — retry on next request instead of staying stuck on local empty state
@@ -467,6 +525,45 @@ function ensureInit(): Promise<void> {
   return initPromise;
 }
 
+async function pullAuthoritativeRemoteState(): Promise<boolean> {
+  if (!sqlClient) return false;
+  const dataRows = (await neonQueryWithTimeout(
+    (signal) =>
+      sqlClient.query(
+        'SELECT data, updated_at, version FROM ethio_escrow_state WHERE id = $1',
+        ['main'],
+        { fetchOptions: { signal } }
+      ),
+    10000
+  )) as Array<{ data?: DatabaseState; updated_at?: string | Date; version?: string | number }>;
+  if (dataRows.length > 0 && dataRows[0].data) {
+    state = normalizeDatabaseState(dataRows[0].data);
+    lastCommittedSnapshotJson = JSON.stringify(state);
+    if (dataRows[0].updated_at) {
+      const confirmedTs = new Date(dataRows[0].updated_at).getTime();
+      if (!Number.isNaN(confirmedTs)) lastRemoteUpdatedAtMs = confirmedTs;
+    }
+    const confirmedVer = Number(dataRows[0].version || 0);
+    if (Number.isFinite(confirmedVer) && confirmedVer > 0) {
+      lastRemoteVersion = confirmedVer;
+    }
+    neonReady = true;
+    writeLocalStateSync(state);
+    return true;
+  }
+  return false;
+}
+
+function rollbackInMemoryStateToLastCommitted(): void {
+  if (!lastCommittedSnapshotJson) return;
+  try {
+    state = normalizeDatabaseState(JSON.parse(lastCommittedSnapshotJson) as DatabaseState);
+    writeLocalStateSync(state);
+  } catch {
+    // Keep current state if snapshot parsing somehow fails
+  }
+}
+
 export async function syncStateFromRemoteIfStale(force = false): Promise<void> {
   if (!sqlClient) return;
   await ensureInit();
@@ -475,39 +572,60 @@ export async function syncStateFromRemoteIfStale(force = false): Promise<void> {
     return;
   }
   if (remoteSyncInFlight) {
-    return remoteSyncInFlight;
+    await remoteSyncInFlight;
+    if (!force) return;
   }
   remoteSyncInFlight = (async () => {
+    // Wait for any queued local write before pulling remote state so we never clobber in-flight commits
+    await writeChain.catch(() => {});
+    if (activeWritesCount > 0) return;
     lastRemoteSyncAttemptMs = Date.now();
     try {
+      const versionBefore = lastRemoteVersion;
       const rows = (await neonQueryWithTimeout(
         (signal) =>
-          sqlClient.query('SELECT updated_at FROM ethio_escrow_state WHERE id = $1', ['main'], {
-            fetchOptions: { signal },
-          }),
+          sqlClient.query(
+            'SELECT updated_at, version FROM ethio_escrow_state WHERE id = $1',
+            ['main'],
+            { fetchOptions: { signal } }
+          ),
         6000
-      )) as Array<{ updated_at?: string | Date }>;
+      )) as Array<{ updated_at?: string | Date; version?: string | number }>;
       if (rows.length === 0) return;
       const remoteUpdatedMs = rows[0].updated_at
         ? new Date(rows[0].updated_at).getTime()
         : 0;
-      if (!Number.isNaN(remoteUpdatedMs) && remoteUpdatedMs > lastRemoteUpdatedAtMs) {
+      const remoteVersion = Number(rows[0].version || 0);
+      const isNewer =
+        (Number.isFinite(remoteVersion) && remoteVersion > lastRemoteVersion) ||
+        (!Number.isNaN(remoteUpdatedMs) && remoteUpdatedMs > lastRemoteUpdatedAtMs);
+      if (isNewer && activeWritesCount === 0 && lastRemoteVersion === versionBefore) {
         const dataRows = (await neonQueryWithTimeout(
           (signal) =>
             sqlClient.query(
-              'SELECT data, updated_at FROM ethio_escrow_state WHERE id = $1',
+              'SELECT data, updated_at, version FROM ethio_escrow_state WHERE id = $1',
               ['main'],
               { fetchOptions: { signal } }
             ),
           10000
-        )) as Array<{ data?: DatabaseState; updated_at?: string | Date }>;
-        if (dataRows.length > 0 && dataRows[0].data) {
+        )) as Array<{ data?: DatabaseState; updated_at?: string | Date; version?: string | number }>;
+        if (
+          dataRows.length > 0 &&
+          dataRows[0].data &&
+          activeWritesCount === 0 &&
+          lastRemoteVersion === versionBefore
+        ) {
           state = normalizeDatabaseState(dataRows[0].data);
+          lastCommittedSnapshotJson = JSON.stringify(state);
           const confirmedTs = dataRows[0].updated_at
             ? new Date(dataRows[0].updated_at).getTime()
             : remoteUpdatedMs;
           if (!Number.isNaN(confirmedTs)) {
             lastRemoteUpdatedAtMs = confirmedTs;
+          }
+          const confirmedVer = Number(dataRows[0].version || remoteVersion || 0);
+          if (Number.isFinite(confirmedVer) && confirmedVer > 0) {
+            lastRemoteVersion = confirmedVer;
           }
           neonReady = true;
           writeLocalStateSync(state);
@@ -522,47 +640,117 @@ export async function syncStateFromRemoteIfStale(force = false): Promise<void> {
   return remoteSyncInFlight;
 }
 
-async function persistState(): Promise<void> {
-  writeChain = writeChain.then(async () => {
-    writeLocalStateSync(state);
-    if (!sqlClient) return;
-    try {
+async function persistState(opts?: { critical?: boolean }): Promise<void> {
+  const isCritical = opts?.critical !== false;
+  activeWritesCount += 1;
+  const op = writeChain
+    .catch(() => {})
+    .then(async () => {
+      if (!sqlClient) {
+        writeLocalStateSync(state);
+        lastCommittedSnapshotJson = JSON.stringify(state);
+        return;
+      }
+
       const payload = JSON.stringify(state);
-      const write = () =>
-        neonQueryWithTimeout(
+      const expectedVersion = lastRemoteVersion;
+      const runCasWrite = async (): Promise<
+        Array<{ updated_at?: string | Date; version?: string | number }>
+      > => {
+        if (expectedVersion > 0) {
+          return (await neonQueryWithTimeout(
+            (signal) =>
+              sqlClient.query(
+                `UPDATE ethio_escrow_state
+                 SET data = $1::jsonb, updated_at = NOW(), version = version + 1
+                 WHERE id = 'main' AND version = $2
+                 RETURNING updated_at, version`,
+                [payload, expectedVersion],
+                { fetchOptions: { signal } }
+              ),
+            15000
+          )) as Array<{ updated_at?: string | Date; version?: string | number }>;
+        }
+        return (await neonQueryWithTimeout(
           (signal) =>
             sqlClient.query(
-              `INSERT INTO ethio_escrow_state (id, data, updated_at)
-               VALUES ('main', $1::jsonb, NOW())
-               ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = NOW()
-               RETURNING updated_at`,
+              `INSERT INTO ethio_escrow_state (id, data, updated_at, version)
+               VALUES ('main', $1::jsonb, NOW(), 1)
+               ON CONFLICT (id) DO NOTHING
+               RETURNING updated_at, version`,
               [payload],
               { fetchOptions: { signal } }
             ),
           15000
-        ) as Promise<Array<{ updated_at?: string | Date }>>;
-      let writtenRows: Array<{ updated_at?: string | Date }>;
-      try {
-        writtenRows = await write();
-        neonReady = true;
-      } catch {
-        await new Promise((r) => setTimeout(r, 1200));
-        writtenRows = await write();
-        neonReady = true;
+        )) as Array<{ updated_at?: string | Date; version?: string | number }>;
+      };
+
+      let writtenRows: Array<{ updated_at?: string | Date; version?: string | number }>;
+      let lastErr: unknown = null;
+      const backoffs = [0, 400, 1200];
+      writtenRows = [];
+      let querySucceeded = false;
+
+      for (let attempt = 0; attempt < backoffs.length; attempt += 1) {
+        if (backoffs[attempt] > 0) {
+          await new Promise((r) => setTimeout(r, backoffs[attempt]));
+        }
+        try {
+          writtenRows = await runCasWrite();
+          querySucceeded = true;
+          neonReady = true;
+          break;
+        } catch (err) {
+          lastErr = err;
+        }
       }
-      if (writtenRows.length > 0 && writtenRows[0].updated_at) {
+
+      if (!querySucceeded) {
+        console.error(
+          '[store] Failed to persist state to remote Postgres:',
+          lastErr instanceof Error ? lastErr.message : String(lastErr)
+        );
+        if (isCritical) {
+          rollbackInMemoryStateToLastCommitted();
+          throw new Error('DATABASE_WRITE_FAILED');
+        }
+        return;
+      }
+
+      if (writtenRows.length === 0) {
+        // Optimistic concurrency conflict: the other service committed a newer version.
+        // Never overwrite the newer row — reload authoritative state and reject this stale write.
+        console.warn(
+          `[store] Optimistic concurrency conflict on ethio_escrow_state (expected version=${expectedVersion}). Reloading latest state.`
+        );
+        try {
+          await pullAuthoritativeRemoteState();
+        } catch {
+          rollbackInMemoryStateToLastCommitted();
+        }
+        if (isCritical) {
+          throw new Error('STATE_CONFLICT');
+        }
+        return;
+      }
+
+      if (writtenRows[0].updated_at) {
         const ts = new Date(writtenRows[0].updated_at).getTime();
         if (!Number.isNaN(ts)) lastRemoteUpdatedAtMs = ts;
       }
-    } catch (err) {
-      console.error(
-        '[store] Failed to persist state to remote Postgres (kept local copy only):',
-        err instanceof Error ? err.message : String(err)
-      );
-      // keep local state
-    }
-  });
-  return writeChain;
+      const nextVer = Number(writtenRows[0].version || 0);
+      if (Number.isFinite(nextVer) && nextVer > 0) {
+        lastRemoteVersion = nextVer;
+      }
+      lastCommittedSnapshotJson = payload;
+      writeLocalStateSync(state);
+    })
+    .finally(() => {
+      activeWritesCount = Math.max(0, activeWritesCount - 1);
+    });
+
+  writeChain = op.catch(() => {});
+  return op;
 }
 
 export async function withEscrowLock<T>(escrowId: string, fn: () => Promise<T>): Promise<T> {
@@ -940,6 +1128,278 @@ export async function consumeLockedOfferBalance(
   });
 }
 
+export function isEscrowBackedByRealFunds(escrow: EscrowOrderRecord): boolean {
+  if (escrow.fundingSource === 'OFFER_LOCKED') return true;
+  if (escrow.fundingSource === 'DIRECT_LEDGER' && escrow.custodyVerification === 'LEDGER_RESERVED') {
+    return true;
+  }
+  return (
+    escrow.custodyVerification === 'ETB_SMS_VERIFIED' ||
+    escrow.custodyVerification === 'ONCHAIN_TX' ||
+    escrow.custodyVerification === 'OPERATOR_BANK_HELD'
+  );
+}
+
+export async function debitClaimableBalanceToLock(
+  userId: string,
+  currency: CurrencyCode,
+  amount: number
+): Promise<{ ok: boolean; available: number; locked: number }> {
+  return lockBalanceForOffer(userId, currency, amount);
+}
+
+export async function createFundedEscrowAtomic(input: {
+  order: EscrowOrderRecord;
+  lockFunderId: string;
+}): Promise<{ ok: true; escrow: EscrowOrderRecord } | { ok: false; available: number }> {
+  return withUserLock(input.lockFunderId, async () => {
+    await ensureInit();
+    const { order, lockFunderId } = input;
+    const avail = state.claimableBalances[lockFunderId]?.[order.currency] || 0;
+    if (!Number.isFinite(order.amount) || order.amount <= 0 || avail + 1e-8 < order.amount) {
+      return { ok: false, available: avail };
+    }
+    if (!state.lockedBalances) state.lockedBalances = {};
+    if (!state.lockedBalances[lockFunderId]) state.lockedBalances[lockFunderId] = {};
+    const locked = state.lockedBalances[lockFunderId]![order.currency] || 0;
+    state.claimableBalances[lockFunderId]![order.currency] = Math.max(
+      0,
+      Number((avail - order.amount).toFixed(8))
+    );
+    state.lockedBalances[lockFunderId]![order.currency] = Number((locked + order.amount).toFixed(8));
+    order.fundingSource = 'DIRECT_LEDGER';
+    order.custodyVerification = 'LEDGER_RESERVED';
+    order.status = 'FUNDED';
+    state.escrows[order.id] = order;
+    await persistState();
+    return { ok: true, escrow: order };
+  });
+}
+
+function consumeLockedBalanceInMemory(userId: string, currency: CurrencyCode, amount: number): void {
+  if (!Number.isFinite(amount) || amount <= 0) return;
+  if (!state.lockedBalances) state.lockedBalances = {};
+  if (!state.lockedBalances[userId]) state.lockedBalances[userId] = {};
+  const locked = state.lockedBalances[userId]![currency] || 0;
+  state.lockedBalances[userId]![currency] = Math.max(0, Number((locked - amount).toFixed(8)));
+}
+
+function creditClaimableBalanceInMemory(userId: string, currency: CurrencyCode, amount: number): void {
+  if (!Number.isFinite(amount) || amount <= 0) return;
+  if (!state.claimableBalances[userId]) state.claimableBalances[userId] = {};
+  const current = state.claimableBalances[userId]![currency] || 0;
+  state.claimableBalances[userId]![currency] = Number((current + amount).toFixed(8));
+}
+
+function recordFeeRevenueInMemory(entry: FeeRevenueRecord): void {
+  if (!entry.feeAmount || entry.feeAmount <= 0) return;
+  if (!state.feeRevenues) state.feeRevenues = [];
+  if (state.feeRevenues.some((r) => r.escrowId === entry.escrowId)) return;
+  const wallet = entry.feeWalletAddress ? null : resolveActiveFeeWallet(entry.currency);
+  state.feeRevenues.unshift({
+    ...entry,
+    feeWalletId: entry.feeWalletId || wallet?.id,
+    feeWalletLabel: entry.feeWalletLabel || wallet?.label,
+    feeWalletAddress: entry.feeWalletAddress || wallet?.address,
+    feeWalletNetwork: entry.feeWalletNetwork || wallet?.network,
+  });
+}
+
+function adjustOfferLiquidityInMemory(offerId: string, delta: number): void {
+  const offer = state.p2pOffers.find((o) => o.id === offerId);
+  if (!offer) return;
+  const next = Math.max(0, Number((offer.availableCrypto + delta).toFixed(8)));
+  offer.availableCrypto = next;
+  if (next > 0 && offer.maxEtb < offer.minEtb) return;
+}
+
+export async function atomicReleaseEscrow(input: {
+  escrow: EscrowOrderRecord;
+  recipientId: string;
+  payoutAmount: number;
+  feeEntry?: FeeRevenueRecord;
+  requireBackedFunds?: boolean;
+}): Promise<EscrowOrderRecord> {
+  const { escrow, recipientId, payoutAmount, feeEntry, requireBackedFunds = true } = input;
+  const existing = state.escrows[escrow.id];
+  if (!existing) throw new Error('NOT_FOUND');
+  if (existing.status === 'COMPLETED' || existing.status === 'REFUNDED' || existing.status === 'CANCELLED') {
+    throw new Error('INVALID_STATE');
+  }
+  if (requireBackedFunds && !isEscrowBackedByRealFunds(existing)) {
+    throw new Error('UNBACKED_ESCROW');
+  }
+
+  const isP2P = existing.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+  const funderId = isP2P ? existing.sellerId : existing.buyerId;
+  const lockOwnerId =
+    existing.fundingSource === 'OFFER_LOCKED' ? existing.sellerId : funderId;
+
+  const lockIds = [lockOwnerId, recipientId].sort();
+  const run = async () => {
+    const live = state.escrows[escrow.id];
+    if (!live) throw new Error('NOT_FOUND');
+    if (live.status === 'COMPLETED' || live.status === 'REFUNDED' || live.status === 'CANCELLED') {
+      throw new Error('INVALID_STATE');
+    }
+    if (requireBackedFunds && !isEscrowBackedByRealFunds(live)) {
+      throw new Error('UNBACKED_ESCROW');
+    }
+
+    if (
+      live.fundingSource === 'OFFER_LOCKED' ||
+      (live.fundingSource === 'DIRECT_LEDGER' && live.custodyVerification === 'LEDGER_RESERVED')
+    ) {
+      consumeLockedBalanceInMemory(lockOwnerId, live.currency, live.amount);
+    }
+    creditClaimableBalanceInMemory(recipientId, live.currency, payoutAmount);
+    if (feeEntry && feeEntry.feeAmount > 0) {
+      recordFeeRevenueInMemory(feeEntry);
+    }
+
+    escrow.status = 'COMPLETED';
+    state.escrows[escrow.id] = escrow;
+    await persistState();
+    return escrow;
+  };
+
+  if (lockIds[0] === lockIds[1]) return withUserLock(lockIds[0], run);
+  return withUserLock(lockIds[0], () => withUserLock(lockIds[1], run));
+}
+
+export async function atomicResolveDisputeEscrow(input: {
+  escrow: EscrowOrderRecord;
+  buyerShare: number;
+  sellerShare: number;
+  requireBackedFunds?: boolean;
+}): Promise<EscrowOrderRecord> {
+  const { escrow, buyerShare, sellerShare, requireBackedFunds = true } = input;
+  const existing = state.escrows[escrow.id];
+  if (!existing) throw new Error('NOT_FOUND');
+  if (existing.status !== 'DISPUTED') throw new Error('INVALID_STATE');
+  if (requireBackedFunds && !isEscrowBackedByRealFunds(existing)) {
+    throw new Error('UNBACKED_ESCROW');
+  }
+
+  const [firstId, secondId] = [existing.buyerId, existing.sellerId].sort();
+  const run = async () => {
+    const live = state.escrows[escrow.id];
+    if (!live) throw new Error('NOT_FOUND');
+    if (live.status !== 'DISPUTED') throw new Error('INVALID_STATE');
+    if (requireBackedFunds && !isEscrowBackedByRealFunds(live)) {
+      throw new Error('UNBACKED_ESCROW');
+    }
+
+    const isP2P = live.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+    const funderId = isP2P ? live.sellerId : live.buyerId;
+    const lockOwnerId = live.fundingSource === 'OFFER_LOCKED' ? live.sellerId : funderId;
+
+    if (
+      live.fundingSource === 'OFFER_LOCKED' ||
+      (live.fundingSource === 'DIRECT_LEDGER' && live.custodyVerification === 'LEDGER_RESERVED')
+    ) {
+      consumeLockedBalanceInMemory(lockOwnerId, live.currency, live.amount);
+    }
+    if (buyerShare > 0) {
+      creditClaimableBalanceInMemory(live.buyerId, live.currency, buyerShare);
+    }
+    if (sellerShare > 0) {
+      creditClaimableBalanceInMemory(live.sellerId, live.currency, sellerShare);
+    }
+
+    state.escrows[escrow.id] = escrow;
+    await persistState();
+    return escrow;
+  };
+
+  if (firstId === secondId) return withUserLock(firstId, run);
+  return withUserLock(firstId, () => withUserLock(secondId, run));
+}
+
+export async function atomicCancelOrRefundEscrow(input: {
+  escrow: EscrowOrderRecord;
+}): Promise<EscrowOrderRecord> {
+  const { escrow } = input;
+  const existing = state.escrows[escrow.id];
+  if (!existing) throw new Error('NOT_FOUND');
+  if (existing.status === 'COMPLETED' || existing.status === 'REFUNDED' || existing.status === 'CANCELLED') {
+    throw new Error('INVALID_STATE');
+  }
+
+  const isP2P = existing.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+  const funderId = isP2P ? existing.sellerId : existing.buyerId;
+
+  return withUserLock(funderId, async () => {
+    const live = state.escrows[escrow.id];
+    if (!live) throw new Error('NOT_FOUND');
+    if (live.status === 'COMPLETED' || live.status === 'REFUNDED' || live.status === 'CANCELLED') {
+      throw new Error('INVALID_STATE');
+    }
+
+    if (live.fundingSource === 'OFFER_LOCKED') {
+      if (live.offerSide === 'BUY_CRYPTO') {
+        const locked = state.lockedBalances?.[live.sellerId]?.[live.currency] || 0;
+        const toUnlock = Math.min(live.amount, locked);
+        if (toUnlock > 0) {
+          state.lockedBalances![live.sellerId]![live.currency] = Math.max(
+            0,
+            Number((locked - toUnlock).toFixed(8))
+          );
+          creditClaimableBalanceInMemory(live.sellerId, live.currency, toUnlock);
+        }
+        if (isP2P && live.terms?.offerId) {
+          adjustOfferLiquidityInMemory(live.terms.offerId, live.amount);
+        }
+      } else if (isP2P && live.terms?.offerId && state.p2pOffers.some((o) => o.id === live.terms.offerId)) {
+        adjustOfferLiquidityInMemory(live.terms.offerId, live.amount);
+      } else {
+        const locked = state.lockedBalances?.[live.sellerId]?.[live.currency] || 0;
+        const toUnlock = Math.min(live.amount, locked);
+        if (toUnlock > 0) {
+          state.lockedBalances![live.sellerId]![live.currency] = Math.max(
+            0,
+            Number((locked - toUnlock).toFixed(8))
+          );
+          creditClaimableBalanceInMemory(live.sellerId, live.currency, toUnlock);
+        }
+      }
+    } else if (live.fundingSource === 'DIRECT_LEDGER' && live.custodyVerification === 'LEDGER_RESERVED') {
+      // Only return funds that were actually deducted into lockedBalances — never mint phantom credits
+      const locked = state.lockedBalances?.[funderId]?.[live.currency] || 0;
+      const toUnlock = Math.min(live.amount, locked);
+      if (toUnlock > 0) {
+        state.lockedBalances![funderId]![live.currency] = Math.max(
+          0,
+          Number((locked - toUnlock).toFixed(8))
+        );
+        creditClaimableBalanceInMemory(funderId, live.currency, toUnlock);
+      }
+      if (isP2P && live.terms?.offerId) {
+        adjustOfferLiquidityInMemory(live.terms.offerId, live.amount);
+      }
+    } else if (
+      live.custodyVerification === 'ETB_SMS_VERIFIED' ||
+      live.custodyVerification === 'ONCHAIN_TX' ||
+      live.custodyVerification === 'OPERATOR_BANK_HELD'
+    ) {
+      const isAdditiveLegacyEtb =
+        live.currency === 'ETB' &&
+        live.sellerServiceFeeAmount === undefined &&
+        live.netRecipientAmount === live.amount;
+      const refundAmt = isAdditiveLegacyEtb ? live.amount + live.feeAmount : live.amount;
+      creditClaimableBalanceInMemory(funderId, live.currency, refundAmt);
+      if (isP2P && live.terms?.offerId) {
+        adjustOfferLiquidityInMemory(live.terms.offerId, live.amount);
+      }
+    }
+    // Unfunded CREATED or unbacked escrows simply change status — zero phantom balance credited.
+
+    state.escrows[escrow.id] = escrow;
+    await persistState();
+    return escrow;
+  });
+}
+
 export async function creditClaimableBalance(userId: string, currency: CurrencyCode, amount: number): Promise<void> {
   if (amount <= 0) return;
   await withUserLock(userId, async () => {
@@ -1029,14 +1489,30 @@ export function listWithdrawals(userId: string): WithdrawalRecord[] {
 }
 
 export function listAllWithdrawalsForAdmin(): Array<
-  WithdrawalRecord & { userName: string; userIdentifier: string }
+  WithdrawalRecord & {
+    userName: string;
+    userIdentifier: string;
+    destinationAddress?: string;
+    memoTag?: string;
+  }
 > {
   return state.withdrawals.map((w) => {
     const u = state.users[w.userId];
+    const matchingTransfer = (state.cryptoTransfers || []).find(
+      (t) =>
+        t.userId === w.userId &&
+        t.direction === 'SEND_EXTERNAL' &&
+        (t.txReference === w.txReference || (w.payoutTxRef && t.txReference === w.payoutTxRef))
+    );
+    const matchingDest = w.linkedDestinationId
+      ? (state.linkedDestinations?.[w.userId] || []).find((d) => d.id === w.linkedDestinationId)
+      : undefined;
     return {
       ...w,
       userName: u?.fullName || w.userId,
       userIdentifier: u?.identifier || '',
+      destinationAddress: matchingTransfer?.destinationAddress || matchingDest?.address,
+      memoTag: matchingTransfer?.memoTag || matchingDest?.memoTag,
     };
   });
 }
@@ -1212,10 +1688,17 @@ export async function executeExternalCryptoTransfer(input: {
     const currentBal = state.claimableBalances[user.id]?.[currency] || 0;
     if (amount <= 0 || amount > currentBal + 1e-8) throw new Error('INSUFFICIENT_BALANCE');
 
-    const grossAmount = Number(amount.toFixed(8));
-    const feeAmount = Number((grossAmount * feeRate).toFixed(8));
-    const netAmount = Number((grossAmount - feeAmount).toFixed(8));
-    if (netAmount <= 0) throw new Error('AMOUNT_TOO_SMALL');
+    const quote = calculateExternalWithdrawalQuote({
+      currency,
+      network: destination.network,
+      grossAmount: amount,
+      feeRate,
+    });
+    if (!quote.valid) {
+      throw new Error(quote.errorCode || 'AMOUNT_TOO_SMALL');
+    }
+
+    const { grossAmount, serviceFeeAmount, networkFeeAmount, totalFeeAmount: feeAmount, netAmount } = quote;
 
     state.claimableBalances[user.id]![currency] = Number(
       Math.max(0, currentBal - grossAmount).toFixed(8)
@@ -1235,8 +1718,10 @@ export async function executeExternalCryptoTransfer(input: {
       network: destination.network,
       currency,
       grossAmount,
-      feeRate,
+      feeRate: quote.feeRate,
       feeAmount,
+      serviceFeeAmount,
+      networkFeeAmount,
       netAmount,
       destinationAddress: destination.address,
       maskedDestination: destination.maskedAddress,
@@ -1252,8 +1737,10 @@ export async function executeExternalCryptoTransfer(input: {
       currency,
       amount: netAmount,
       grossAmount,
-      feeRate,
+      feeRate: quote.feeRate,
       feeAmount,
+      serviceFeeAmount,
+      networkFeeAmount,
       netAmount,
       destination: `${destination.appName} (${destination.network}) · ${destination.maskedAddress}`,
       linkedDestinationId: destination.id,
@@ -1276,8 +1763,10 @@ export async function executeExternalCryptoTransfer(input: {
         escrowId: transfer.id,
         currency,
         grossAmount,
-        feeRate,
+        feeRate: quote.feeRate,
         feeAmount,
+        serviceFeeAmount,
+        networkFeeAmount,
         netAmount,
         sellerId: user.id,
         sellerName: user.fullName,
@@ -1311,7 +1800,13 @@ export async function createDepositIntent(
     if (!state.depositIntents[intent.userId]) state.depositIntents[intent.userId] = [];
     state.depositIntents[intent.userId].unshift(intent);
     if (state.depositIntents[intent.userId].length > 50) {
-      state.depositIntents[intent.userId] = state.depositIntents[intent.userId].slice(0, 50);
+      const list = state.depositIntents[intent.userId];
+      const credited = list.filter((i) => i.status === 'CREDITED');
+      const nonCredited = list.filter((i) => i.status !== 'CREDITED');
+      const keepNonCredited = Math.max(10, 50 - credited.length);
+      state.depositIntents[intent.userId] = [...nonCredited.slice(0, keepNonCredited), ...credited].sort(
+        (a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)
+      );
     }
     await persistState();
     return [...state.depositIntents[intent.userId]];
@@ -1329,6 +1824,20 @@ export function isDepositTxHashUsedGlobally(txHash: string): boolean {
   if (!norm) return false;
   for (const list of Object.values(state.depositIntents || {})) {
     if (list.some((i) => i.txHash && normalizeTxHashForCompare(i.txHash) === norm)) return true;
+  }
+  if (
+    (state.cryptoTransfers || []).some(
+      (t) => t.txReference && normalizeTxHashForCompare(t.txReference) === norm
+    )
+  ) {
+    return true;
+  }
+  if (
+    (state.withdrawals || []).some(
+      (w) => w.payoutTxRef && normalizeTxHashForCompare(w.payoutTxRef) === norm
+    )
+  ) {
+    return true;
   }
   return (
     isOnchainTxHashUsedElsewhere(txHash, '__NONE__') ||
@@ -1378,6 +1887,15 @@ export async function settleWithdrawalByAdmin(input: {
     if (input.action === 'MARK_PAID') {
       const ref = (input.payoutTxRef || '').trim();
       if (ref.length < 4) throw new Error('PAYOUT_REF_REQUIRED');
+      const normRef = normalizeTxHashForCompare(ref);
+      const duplicatePaid = state.withdrawals.some(
+        (other) =>
+          other.id !== w.id &&
+          other.status === 'PAID' &&
+          other.payoutTxRef &&
+          normalizeTxHashForCompare(other.payoutTxRef) === normRef
+      );
+      if (duplicatePaid) throw new Error('DUPLICATE_PAYOUT_REF');
       w.status = 'PAID';
       w.payoutTxRef = ref;
       w.settledAt = now;
@@ -1472,6 +1990,81 @@ export async function completeDepositIntent(input: {
 
     await persistState();
     return { intent: { ...intent }, transfer };
+  });
+}
+
+export async function completeDepositIntentByAdmin(input: {
+  intentId: string;
+  txHash: string;
+  creditedAmount: number;
+  actualNetwork?: CryptoTransferNetwork;
+}): Promise<{ intent: DepositIntentRecord; transfer: CryptoTransferRecord; user: UserRecord }> {
+  let targetUserId: string | undefined;
+  let foundIntent: DepositIntentRecord | undefined;
+  for (const [uid, list] of Object.entries(state.depositIntents || {})) {
+    const match = (list || []).find((i) => i.id === input.intentId);
+    if (match) {
+      targetUserId = uid;
+      foundIntent = match;
+      break;
+    }
+  }
+  if (!targetUserId || !foundIntent) throw new Error('INTENT_NOT_FOUND');
+
+  return withUserLock(targetUserId, async () => {
+    const u = state.users[targetUserId!];
+    if (!u) throw new Error('USER_NOT_FOUND');
+    const intents = state.depositIntents?.[targetUserId!] || [];
+    const intent = intents.find((i) => i.id === input.intentId);
+    if (!intent) throw new Error('INTENT_NOT_FOUND');
+    if (intent.status === 'CREDITED') throw new Error('ALREADY_CREDITED');
+    const cleanHash = input.txHash.trim();
+    if (cleanHash.length < 8) throw new Error('INVALID_TX_HASH');
+    if (isDepositTxHashUsedGlobally(cleanHash)) throw new Error('DUPLICATE_TX_HASH');
+
+    const amount = Number(input.creditedAmount.toFixed(8));
+    if (!Number.isFinite(amount) || amount <= 0) throw new Error('INVALID_AMOUNT');
+
+    const effectiveNetwork = input.actualNetwork || intent.network;
+    const now = new Date().toISOString();
+    intent.status = 'CREDITED';
+    intent.network = effectiveNetwork;
+    intent.txHash =
+      normalizeTxHashForCompare(cleanHash).length === 64 && !cleanHash.startsWith('0x')
+        ? cleanHash.toLowerCase()
+        : cleanHash;
+    intent.creditedAmount = amount;
+    intent.creditedAt = now;
+
+    if (!state.claimableBalances[targetUserId!]) state.claimableBalances[targetUserId!] = {};
+    const cur = state.claimableBalances[targetUserId!][intent.currency] || 0;
+    state.claimableBalances[targetUserId!][intent.currency] = Number((cur + amount).toFixed(8));
+
+    const transfer: CryptoTransferRecord = {
+      id: 'TXF-' + crypto.randomUUID().slice(0, 8).toUpperCase(),
+      userId: u.id,
+      userName: u.fullName,
+      direction: 'RECEIVE_EXTERNAL',
+      appId: intent.sourceAppId,
+      appName: intent.sourceAppName,
+      network: effectiveNetwork,
+      currency: intent.currency,
+      grossAmount: amount,
+      feeRate: 0,
+      feeAmount: 0,
+      netAmount: amount,
+      depositAddress: intent.depositAddress,
+      depositMemo: intent.depositMemo,
+      txReference: intent.txHash,
+      status: 'COMPLETED',
+      createdAt: now,
+    };
+
+    if (!state.cryptoTransfers) state.cryptoTransfers = [];
+    state.cryptoTransfers.unshift(transfer);
+
+    await persistState();
+    return { intent: { ...intent }, transfer, user: u };
   });
 }
 
@@ -1615,7 +2208,10 @@ export function isAccountIncompleteAndEmpty(userId: string): boolean {
   if (hasSavedReceivingRails(u.receivingRails)) return false;
 
   const balances = getClaimableBalances(u.id);
-  const hasAnyBalance = Object.values(balances).some((val) => Number(val || 0) > 0);
+  const locked = getLockedBalances(u.id);
+  const hasAnyBalance =
+    Object.values(balances).some((val) => Number(val || 0) > 0) ||
+    Object.values(locked).some((val) => Number(val || 0) > 0);
   if (hasAnyBalance) return false;
 
   const hasEscrows = Object.values(state.escrows).some(
@@ -2112,7 +2708,7 @@ export async function recordSecurityEvent(event: Omit<SecurityThreatEvent, 'id' 
   const full: SecurityThreatEvent = { ...event, id: 'sec_' + crypto.randomUUID().slice(0, 10), createdAt: new Date().toISOString() };
   state.securityEvents.unshift(full);
   if (state.securityEvents.length > 250) state.securityEvents = state.securityEvents.slice(0, 250);
-  await persistState();
+  await persistState({ critical: false });
   return full;
 }
 

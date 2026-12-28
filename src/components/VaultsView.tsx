@@ -24,6 +24,11 @@ import {
 } from 'lucide-react';
 import { computeTermsSha256, escrowApi } from '../lib/api.ts';
 import {
+  calculateExternalWithdrawalQuote,
+  DEFAULT_EXTERNAL_FEE_RATE,
+  getNetworkGasFeeAndMin,
+} from '../lib/cryptoFees.ts';
+import {
   connectWalletProvider,
   signAndDepositEscrowOnchain,
   signEscrowBalanceLock,
@@ -648,7 +653,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
     e.preventDefault();
     if (withdrawCurrency !== 'ETB' && !selectedLinkedDestId) {
       setActionError(
-        `Zero-typing protection: link or scan your ${withdrawCurrency} receiver address in the Crypto Apps tab before withdrawing.`
+        `Zero-typing protection: link or scan your ${withdrawCurrency} receiver address in the Wallet tab before withdrawing.`
       );
       return;
     }
@@ -675,10 +680,14 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
       setWithdrawPin('');
       const netText =
         res.withdrawal.netAmount !== undefined && res.withdrawal.feeAmount
-          ? ` (Delivered: ${res.withdrawal.netAmount.toLocaleString()} ${res.withdrawal.currency} after ${Number(((res.withdrawal.feeRate ?? 0.015) * 100).toFixed(2))}% external fee)`
+          ? ` (Delivered: ${res.withdrawal.netAmount.toLocaleString()} ${res.withdrawal.currency} after ${Number(((res.withdrawal.feeRate ?? DEFAULT_EXTERNAL_FEE_RATE) * 100).toFixed(2))}% external fee${res.withdrawal.networkFeeAmount ? ` + ${res.withdrawal.networkFeeAmount} ${res.withdrawal.currency} gas` : ''})`
+          : '';
+      const delayNote =
+        withdrawCurrency !== 'ETB'
+          ? ' External transactions may be delayed up to 48 hours for security review and processing.'
           : '';
       setActionSuccess(
-        `Withdrew ${res.withdrawal.amount.toLocaleString()} ${res.withdrawal.currency} safely${netText}.`
+        `Submitted withdrawal of ${res.withdrawal.amount.toLocaleString()} ${res.withdrawal.currency}${netText}.${delayNote}`
       );
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Withdrawal failed');
@@ -832,7 +841,14 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                 <div>
                   <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
                     Verified {withdrawCurrency} App Destination (Zero-Typing ·{' '}
-                    {Number(((paymentConfig?.externalTransferFeeRate ?? 0.015) * 100).toFixed(2))}% external fee)
+                    {Number(((paymentConfig?.externalTransferFeeRate ?? DEFAULT_EXTERNAL_FEE_RATE) * 100).toFixed(2))}%
+                    {(() => {
+                      const sel = matchingCryptoDestinations.find((d) => d.id === selectedLinkedDestId);
+                      if (!sel) return ' + gas';
+                      const info = getNetworkGasFeeAndMin(sel.network, withdrawCurrency);
+                      return ` + ${info.gasFee} ${withdrawCurrency} gas, min ${info.minWithdraw}`;
+                    })()}
+                    )
                   </label>
                   {matchingCryptoDestinations.length > 0 ? (
                     <select
@@ -848,9 +864,12 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                     </select>
                   ) : (
                     <div className="mt-1 flex min-h-[42px] items-center rounded-lg border border-amber-300 bg-amber-50 px-3 text-[11px] font-medium text-amber-800 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-300">
-                      Link/scan your {withdrawCurrency} address in the Crypto Apps tab first
+                      Link/scan your {withdrawCurrency} address in the Wallet tab first
                     </div>
                   )}
+                  <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-300">
+                    External transactions may be delayed up to 48 hours for security review and processing.
+                  </p>
                 </div>
               )}
               {user.totpEnabled && (
@@ -872,12 +891,54 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
               <button
                 type="submit"
                 disabled={
-                  busyAction || (withdrawCurrency !== 'ETB' && matchingCryptoDestinations.length === 0)
+                  busyAction ||
+                  (withdrawCurrency !== 'ETB' &&
+                    (matchingCryptoDestinations.length === 0 ||
+                      (() => {
+                        const sel = matchingCryptoDestinations.find((d) => d.id === selectedLinkedDestId);
+                        const bal = nonZeroBalances.find(([c]) => c === withdrawCurrency)?.[1] ?? 0;
+                        if (!sel || bal <= 0) return true;
+                        const q = calculateExternalWithdrawalQuote({
+                          currency: withdrawCurrency,
+                          network: sel.network,
+                          grossAmount: bal,
+                          feeRate: paymentConfig?.externalTransferFeeRate ?? DEFAULT_EXTERNAL_FEE_RATE,
+                        });
+                        return !q.valid;
+                      })()))
                 }
                 className="min-h-[42px] rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50 whitespace-nowrap"
               >
                 Withdraw Now
               </button>
+              {withdrawCurrency !== 'ETB' &&
+                matchingCryptoDestinations.length > 0 &&
+                (() => {
+                  const sel = matchingCryptoDestinations.find((d) => d.id === selectedLinkedDestId);
+                  const bal = nonZeroBalances.find(([c]) => c === withdrawCurrency)?.[1] ?? 0;
+                  if (!sel || bal <= 0) return null;
+                  const q = calculateExternalWithdrawalQuote({
+                    currency: withdrawCurrency,
+                    network: sel.network,
+                    grossAmount: bal,
+                    feeRate: paymentConfig?.externalTransferFeeRate ?? DEFAULT_EXTERNAL_FEE_RATE,
+                  });
+                  return (
+                    <div className="w-full rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-[11px] dark:border-slate-800 dark:bg-slate-950">
+                      <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-slate-700 dark:text-slate-300">
+                        <span>Gross: {q.grossAmount} {withdrawCurrency}</span>
+                        <span>Fee ({Number((q.feeRate * 100).toFixed(2))}%): -{q.serviceFeeAmount}</span>
+                        <span>Gas: -{q.networkFeeAmount}</span>
+                        <span className="font-semibold text-emerald-700 dark:text-emerald-400">
+                          Net Delivered: {q.netAmount} {withdrawCurrency}
+                        </span>
+                      </div>
+                      {!q.valid && q.errorMessage && (
+                        <p className="mt-1 font-medium text-red-700 dark:text-red-400">{q.errorMessage}</p>
+                      )}
+                    </div>
+                  );
+                })()}
             </form>
           )}
         </div>

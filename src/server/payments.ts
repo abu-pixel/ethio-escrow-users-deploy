@@ -11,6 +11,7 @@ import {
 } from 'viem';
 import { arbitrum, base, polygon, polygonAmoy } from 'viem/chains';
 import { validateAndNormalizeCryptoAddress } from '../lib/cryptoAddress.ts';
+import { DEFAULT_EXTERNAL_FEE_RATE } from '../lib/cryptoFees.ts';
 import { getActiveHoldingAccount, getAdminSettings } from './store.ts';
 import type { CryptoTransferNetwork, CurrencyCode, EvmChainName, PaymentRail } from './types.ts';
 import type { DepositNetworkStatus } from '../types/escrow.ts';
@@ -177,7 +178,7 @@ export function getPublicPaymentCapabilities() {
     defaultSettlementMode: adminCfg.defaultSettlementMode,
     allowUserModeSelection: adminCfg.allowUserModeSelection,
     cryptoSellerFeeRate: adminCfg.cryptoSellerFeeRate,
-    externalTransferFeeRate: adminCfg.externalTransferFeeRate ?? 0.015,
+    externalTransferFeeRate: adminCfg.externalTransferFeeRate ?? DEFAULT_EXTERNAL_FEE_RATE,
     platformFrozen: Boolean(adminCfg.platformFrozen),
     platformFreezeReason: adminCfg.platformFreezeReason || '',
     allowSandboxDemo: Boolean(adminCfg.allowSandboxDemo),
@@ -544,6 +545,28 @@ export async function verifyTronTrc20DepositTx(input: {
  * directly on-chain, enforces anti-replay block timestamp checks, sums all matching
  * Transfer events, and returns the exact verified transferred amount.
  */
+async function fetchReceiptOrThrowNotFound(
+  client: ReturnType<typeof createPublicClient>,
+  hash: `0x${string}`
+) {
+  try {
+    const receipt = await client.getTransactionReceipt({ hash });
+    if (!receipt) throw new Error('TX_NOT_FOUND');
+    return receipt;
+  } catch (err) {
+    const e = err as { name?: string; message?: string; shortMessage?: string };
+    const msg = `${e?.name || ''} ${e?.shortMessage || ''} ${e?.message || ''}`;
+    if (
+      e?.message === 'TX_NOT_FOUND' ||
+      e?.name === 'TransactionReceiptNotFoundError' ||
+      /TransactionReceiptNotFoundError|could not be found|not found/i.test(msg)
+    ) {
+      throw new Error('TX_NOT_FOUND');
+    }
+    throw err;
+  }
+}
+
 export async function verifyEvmDepositTx(input: {
   network: CryptoTransferNetwork;
   txHash: `0x${string}`;
@@ -557,8 +580,7 @@ export async function verifyEvmDepositTx(input: {
   const client = createPublicClient({
     transport: fallback(cfg.rpcUrls.map((url) => http(url, { timeout: 8_000 }))),
   });
-  const receipt = await client.getTransactionReceipt({ hash: input.txHash });
-  if (!receipt) throw new Error('TX_NOT_FOUND');
+  const receipt = await fetchReceiptOrThrowNotFound(client, input.txHash);
   if (receipt.status !== 'success') throw new Error('TX_REVERTED');
 
   let blockTimestampMs: number | undefined;
@@ -691,10 +713,7 @@ export async function verifyOnchainEscrowTx(input: {
   }
 
   const client = createChainPublicClient(cfg);
-  const receipt = await client.getTransactionReceipt({ hash: input.txHash });
-  if (!receipt) {
-    throw new Error('TX_NOT_FOUND');
-  }
+  const receipt = await fetchReceiptOrThrowNotFound(client, input.txHash);
   if (receipt.status !== 'success') {
     throw new Error('TX_REVERTED');
   }

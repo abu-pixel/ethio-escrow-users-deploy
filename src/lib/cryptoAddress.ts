@@ -481,6 +481,55 @@ export function validateAndNormalizeCryptoAddress(
   return { valid: false, reason: 'Unsupported network address format.' };
 }
 
+/**
+ * Extracts a clean blockchain transaction hash (0x-prefixed 66-char EVM hash or 64-char TRON hex)
+ * from either a raw TXID or a pasted block explorer link (Tronscan, Polygonscan, Basescan, Arbiscan, BscScan, Etherscan).
+ */
+export function extractTxHashFromInput(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  const evmMatch = trimmed.match(/0x[a-fA-F0-9]{64}/);
+  if (evmMatch) return evmMatch[0];
+  const bareMatch = trimmed.match(/\b([a-fA-F0-9]{64})\b/);
+  if (bareMatch) return bareMatch[1];
+  return trimmed;
+}
+
+/**
+ * Builds a strict https:// block-explorer URL for a validated blockchain TXID.
+ * Returns null for internal/ledger references or invalid hashes.
+ */
+export function getTxExplorerUrl(
+  network: string | undefined,
+  txHash: string | undefined
+): string | null {
+  if (!network || !txHash) return null;
+  const clean = txHash.trim();
+  if (network === 'TRON_TRC20') {
+    const bare = clean.replace(/^0x/i, '');
+    return /^[0-9a-fA-F]{64}$/.test(bare)
+      ? `https://tronscan.org/#/transaction/${bare.toLowerCase()}`
+      : null;
+  }
+  if (network === 'BITCOIN') {
+    return /^[0-9a-fA-F]{64}$/.test(clean) ? `https://mempool.space/tx/${clean}` : null;
+  }
+  if (network === 'SOLANA') {
+    return /^[1-9A-HJ-NP-Za-km-z]{64,90}$/.test(clean) ? `https://solscan.io/tx/${clean}` : null;
+  }
+  if (!/^0x[0-9a-fA-F]{64}$/.test(clean)) return null;
+  const evmBase: Record<string, string> = {
+    POLYGON: 'https://polygonscan.com/tx/',
+    ARBITRUM: 'https://arbiscan.io/tx/',
+    BASE: 'https://basescan.org/tx/',
+    BSC: 'https://bscscan.com/tx/',
+    ETHEREUM: 'https://etherscan.io/tx/',
+  };
+  return Object.prototype.hasOwnProperty.call(evmBase, network)
+    ? `${evmBase[network]}${clean}`
+    : null;
+}
+
 // NOTE: Deterministic/hash-derived fallback custody address generation was intentionally removed
 // because those addresses have no private key and permanently burn real user deposits.
 // Always configure real operator wallet addresses via ETHIO_ESCROW_DEPOSIT_<NETWORK> env vars.

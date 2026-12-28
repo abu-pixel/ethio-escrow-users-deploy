@@ -3,6 +3,11 @@ import { Router, type Request, type Response } from 'express';
 import { getAddress, verifyMessage } from 'viem';
 import { z } from 'zod';
 import {
+  calculateExternalWithdrawalQuote,
+  DEFAULT_EXTERNAL_FEE_RATE,
+  EXTERNAL_NETWORK_FEE_POLICIES,
+} from '../lib/cryptoFees.ts';
+import {
   generateAuthenticationOptions,
   generateRegistrationOptions,
   verifyAuthenticationResponse,
@@ -88,15 +93,21 @@ import {
   adjustP2POfferLiquidity,
   allocateOnchainId,
   applyUserRating,
+  atomicCancelOrRefundEscrow,
+  atomicReleaseEscrow,
+  atomicResolveDisputeEscrow,
   banEntity,
   banUserAccount,
   clearAdminAuthStrikes,
   completeDepositIntent,
+  completeDepositIntentByAdmin,
   consumeLockedOfferBalance,
   createDepositIntent,
+  createFundedEscrowAtomic,
   createP2POffer,
   createUser,
   creditClaimableBalance,
+  debitClaimableBalanceToLock,
   deleteP2POffer,
   deleteP2POfferByAdmin,
   deleteUserAccount,
@@ -180,6 +191,7 @@ import {
 import {
   detectWalletPasteMistake,
   extractCryptoPayloadFromScanOrPaste,
+  extractTxHashFromInput,
   isAssetCompatibleWithNetwork,
   maskCryptoAddress,
   validateAndNormalizeCryptoAddress,
@@ -1562,6 +1574,23 @@ apiRouter.delete('/auth/me', requireAuth, async (req: AuthedRequest, res: Respon
     });
   }
 
+  const locked = getLockedBalances(user.id);
+  const hasLocked = Object.values(locked).some((v) => (v || 0) > 0);
+  if (hasLocked) {
+    return res.status(409).json({
+      error: 'You still have crypto locked in open Sell offers. Delete or close those offers first before deleting your account.',
+    });
+  }
+
+  const pendingWithdrawals = listWithdrawals(user.id).filter(
+    (w) => (w.status || 'PENDING_PAYOUT') === 'PENDING_PAYOUT'
+  );
+  if (pendingWithdrawals.length > 0) {
+    return res.status(409).json({
+      error: `You have ${pendingWithdrawals.length} pending withdrawal(s) waiting for payout (up to 48 hours). Wait until completed or refunded before deleting your account.`,
+    });
+  }
+
   await recordSecurityEvent({
     severity: 'LOW',
     type: 'USER_ACCOUNT_DELETED',
@@ -2744,8 +2773,8 @@ apiRouter.post(
       operatorHoldingStage:
         resolvedMode === 'OPERATOR_HOLDING' ? 'AWAITING_PAYMENT_TO_OPERATOR' : 'NONE',
       etbPaymentMemo: parsed.data.currency === 'ETB' ? buildEtbPaymentMemo(escrowId) : undefined,
-      custodyVerification: canImmediatelyFund ? 'LEDGER_RESERVED' : 'NONE',
-      status: canImmediatelyFund ? 'FUNDED' : 'CREATED',
+      custodyVerification: 'NONE',
+      status: 'CREATED',
       fundingDeadline: new Date(Date.now() + parsed.data.expiresInHours * 3600 * 1000).toISOString(),
       createdAt: now,
       updatedAt: now,
@@ -2769,6 +2798,25 @@ apiRouter.post(
         },
       ],
     };
+
+    if (canImmediatelyFund) {
+      const lockResult = await createFundedEscrowAtomic({
+        order,
+        lockFunderId: actor.id,
+      });
+      if (!lockResult.ok) {
+        return res.status(400).json({
+          error: `Insufficient ${order.currency} balance to fund immediately (${lockResult.available} ${order.currency} available, ${order.amount} ${order.currency} required). Deposit first or uncheck "Fund immediately".`,
+          availableBalance: lockResult.available,
+        });
+      }
+      return res.status(201).json({
+        escrow: lockResult.escrow,
+        claimableBalances: getClaimableBalances(actor.id),
+        lockedBalances: getLockedBalances(actor.id),
+        balanceBreakdown: getUserBalanceBreakdown(actor.id),
+      });
+    }
 
     await saveEscrow(order);
     return res.status(201).json({ escrow: order });
@@ -2824,16 +2872,31 @@ apiRouter.post(
           buyerNameMatchConfirmed,
         } = parsed.data;
 
+        let persistedAtomically = false;
         if (action === 'MARK_FUNDED') {
           if (current.status !== 'CREATED') throw new Error('INVALID_STATE');
           const requiredFunder = isP2P ? current.sellerId : current.buyerId;
           if (actor.id !== requiredFunder) {
             throw new Error(isP2P ? 'ONLY_SELLER_FUNDS_P2P' : 'ONLY_BUYER_FUNDS_UNIVERSAL');
           }
-          current.status = 'FUNDED';
-          if (!current.custodyVerification || current.custodyVerification === 'NONE') {
+          const alreadyBacked =
+            current.fundingSource === 'OFFER_LOCKED' ||
+            current.custodyVerification === 'ETB_SMS_VERIFIED' ||
+            current.custodyVerification === 'ONCHAIN_TX' ||
+            current.custodyVerification === 'OPERATOR_BANK_HELD';
+          if (!alreadyBacked) {
+            const lockRes = await debitClaimableBalanceToLock(
+              requiredFunder,
+              current.currency,
+              current.amount
+            );
+            if (!lockRes.ok) {
+              throw new Error('INSUFFICIENT_BALANCE');
+            }
+            current.fundingSource = 'DIRECT_LEDGER';
             current.custodyVerification = 'LEDGER_RESERVED';
           }
+          current.status = 'FUNDED';
         } else if (action === 'SUBMIT_PROOF') {
           if (current.status !== 'FUNDED') throw new Error('INVALID_STATE');
           const requiredProver = isP2P ? current.buyerId : current.sellerId;
@@ -2919,33 +2982,65 @@ apiRouter.post(
             current.operatorHoldingStage = 'DISPATCHED_TO_RECIPIENT';
             current.operatorDispatchedAt = now;
           }
-          if (current.fundingSource === 'OFFER_LOCKED') {
-            await consumeLockedOfferBalance(current.sellerId, current.currency, current.amount);
-          }
-          await creditClaimableBalance(recipientId, current.currency, payoutAmount);
+          current.updatedAt = now;
+          current.auditLogs.unshift({
+            id: crypto.randomUUID(),
+            escrowId: current.id,
+            actorId: actor.id,
+            actorName: actor.fullName,
+            action: `ESCROW_${action}`,
+            ipAddress: req.ip || '127.0.0.1',
+            metadata: {
+              newStatus: current.status,
+              proofReference: current.proofReference,
+            },
+            createdAt: now,
+          });
+          await atomicReleaseEscrow({
+            escrow: current,
+            recipientId,
+            payoutAmount,
+            feeEntry:
+              (current.sellerServiceFeeAmount || 0) > 0
+                ? {
+                    id: 'rev-' + crypto.randomUUID().slice(0, 8),
+                    escrowId: current.id,
+                    currency: current.currency,
+                    grossAmount: current.amount,
+                    feeRate: current.sellerServiceFeeRate ?? 0.01,
+                    feeAmount: current.sellerServiceFeeAmount!,
+                    netAmount: payoutAmount,
+                    sellerId: current.sellerId,
+                    sellerName: current.sellerName,
+                    createdAt: now,
+                  }
+                : undefined,
+          });
+          persistedAtomically = true;
           notifyUserTelegram(
             recipientId,
             `Ethio-Escrow Alert: ${payoutAmount} ${current.currency} has been released to your Available balance from trade ${current.id}.`
           );
-          if ((current.sellerServiceFeeAmount || 0) > 0) {
-            await recordFeeRevenue({
-              id: 'rev-' + crypto.randomUUID().slice(0, 8),
-              escrowId: current.id,
-              currency: current.currency,
-              grossAmount: current.amount,
-              feeRate: current.sellerServiceFeeRate ?? 0.01,
-              feeAmount: current.sellerServiceFeeAmount!,
-              netAmount: payoutAmount,
-              sellerId: current.sellerId,
-              sellerName: current.sellerName,
-              createdAt: now,
-            });
-          }
         } else if (action === 'CANCEL_OR_TIMEOUT') {
           const orderAgeMs = Date.now() - Date.parse(current.createdAt);
           if (current.status === 'CREATED') {
             current.status = 'CANCELLED';
-            await releaseLockedOrderFundsOnCancel(current);
+            current.updatedAt = now;
+            current.auditLogs.unshift({
+              id: crypto.randomUUID(),
+              escrowId: current.id,
+              actorId: actor.id,
+              actorName: actor.fullName,
+              action: `ESCROW_${action}`,
+              ipAddress: req.ip || '127.0.0.1',
+              metadata: {
+                newStatus: current.status,
+                proofReference: current.proofReference,
+              },
+              createdAt: now,
+            });
+            await atomicCancelOrRefundEscrow({ escrow: current });
+            persistedAtomically = true;
           } else if (current.status === 'FUNDED') {
             const funderId = isP2P ? current.sellerId : current.buyerId;
             const counterpartyId = isP2P ? current.buyerId : current.sellerId;
@@ -2962,7 +3057,22 @@ apiRouter.post(
               throw new Error('HOLDING_REQUIRES_ADMIN_REFUND');
             }
             current.status = 'REFUNDED';
-            await releaseLockedOrderFundsOnCancel(current);
+            current.updatedAt = now;
+            current.auditLogs.unshift({
+              id: crypto.randomUUID(),
+              escrowId: current.id,
+              actorId: actor.id,
+              actorName: actor.fullName,
+              action: `ESCROW_${action}`,
+              ipAddress: req.ip || '127.0.0.1',
+              metadata: {
+                newStatus: current.status,
+                proofReference: current.proofReference,
+              },
+              createdAt: now,
+            });
+            await atomicCancelOrRefundEscrow({ escrow: current });
+            persistedAtomically = true;
 
             // Escalating 3-strike anti-spam rule for unpaid P2P buyer cancels (grace window: 2 minutes)
             if (isP2P) {
@@ -2980,7 +3090,7 @@ apiRouter.post(
             }
             notifyUserTelegram(
               actor.id === current.buyerId ? current.sellerId : current.buyerId,
-              `Ethio-Escrow Alert: Trade ${current.id} (${current.amount} ${current.currency}) was cancelled/expired unpaid. Locked crypto has been safely returned to the seller.`
+              `Ethio-Escrow Alert: Trade ${current.id} (${current.amount} ${current.currency}) was cancelled/expired unpaid. Any locked funds have been safely returned.`
             );
           } else if (current.status === 'PROOF_SUBMITTED') {
             if (isP2P) {
@@ -2993,21 +3103,41 @@ apiRouter.post(
             }
             const payoutAmount = current.netRecipientAmount ?? current.amount;
             current.status = 'COMPLETED';
-            await creditClaimableBalance(current.sellerId, current.currency, payoutAmount);
-            if ((current.sellerServiceFeeAmount || 0) > 0) {
-              await recordFeeRevenue({
-                id: 'rev-' + crypto.randomUUID().slice(0, 8),
-                escrowId: current.id,
-                currency: current.currency,
-                grossAmount: current.amount,
-                feeRate: current.sellerServiceFeeRate ?? 0.01,
-                feeAmount: current.sellerServiceFeeAmount!,
-                netAmount: payoutAmount,
-                sellerId: current.sellerId,
-                sellerName: current.sellerName,
-                createdAt: now,
-              });
-            }
+            current.updatedAt = now;
+            current.auditLogs.unshift({
+              id: crypto.randomUUID(),
+              escrowId: current.id,
+              actorId: actor.id,
+              actorName: actor.fullName,
+              action: `ESCROW_${action}`,
+              ipAddress: req.ip || '127.0.0.1',
+              metadata: {
+                newStatus: current.status,
+                proofReference: current.proofReference,
+              },
+              createdAt: now,
+            });
+            await atomicReleaseEscrow({
+              escrow: current,
+              recipientId: current.sellerId,
+              payoutAmount,
+              feeEntry:
+                (current.sellerServiceFeeAmount || 0) > 0
+                  ? {
+                      id: 'rev-' + crypto.randomUUID().slice(0, 8),
+                      escrowId: current.id,
+                      currency: current.currency,
+                      grossAmount: current.amount,
+                      feeRate: current.sellerServiceFeeRate ?? 0.01,
+                      feeAmount: current.sellerServiceFeeAmount!,
+                      netAmount: payoutAmount,
+                      sellerId: current.sellerId,
+                      sellerName: current.sellerName,
+                      createdAt: now,
+                    }
+                  : undefined,
+            });
+            persistedAtomically = true;
           } else {
             throw new Error('INVALID_STATE');
           }
@@ -3032,22 +3162,23 @@ apiRouter.post(
           );
         }
 
-        current.updatedAt = now;
-        current.auditLogs.unshift({
-          id: crypto.randomUUID(),
-          escrowId: current.id,
-          actorId: actor.id,
-          actorName: actor.fullName,
-          action: `ESCROW_${action}`,
-          ipAddress: req.ip || '127.0.0.1',
-          metadata: {
-            newStatus: current.status,
-            proofReference: current.proofReference,
-          },
-          createdAt: now,
-        });
-
-        await saveEscrow(current);
+        if (!persistedAtomically) {
+          current.updatedAt = now;
+          current.auditLogs.unshift({
+            id: crypto.randomUUID(),
+            escrowId: current.id,
+            actorId: actor.id,
+            actorName: actor.fullName,
+            action: `ESCROW_${action}`,
+            ipAddress: req.ip || '127.0.0.1',
+            metadata: {
+              newStatus: current.status,
+              proofReference: current.proofReference,
+            },
+            createdAt: now,
+          });
+          await saveEscrow(current);
+        }
         recordUserActivity(
           actor,
           `TRADE_${action}`,
@@ -3160,6 +3291,10 @@ apiRouter.post(
         TIMEOUT_NOT_REACHED: [409, 'Deadline has not expired yet for timeout reclaim.'],
         P2P_REQUIRES_ARBITRATION: [409, 'P2P crypto never auto-releases on timeout. Raise a dispute for arbitration.'],
         MISSING_REASON: [400, 'A dispute reason (min 8 chars) is required.'],
+        INSUFFICIENT_BALANCE: [400, 'Insufficient available balance to fund this escrow. Deposit funds first.'],
+        UNBACKED_ESCROW: [409, 'This escrow has no verified locked/held funds backing it, so ledger funds cannot be released. Contact Admin.'],
+        STATE_CONFLICT: [409, 'Another update just finished at the same moment. Refresh and try again—your balance is safe.'],
+        DATABASE_WRITE_FAILED: [503, 'Database is temporarily busy. Nothing was charged or changed—please try again.'],
       };
       const [status, message] = errorMap[code] || [500, 'Unexpected state transition error.'];
       return res.status(status).json({ error: message });
@@ -3302,16 +3437,6 @@ apiRouter.post(
         const buyerShare = Number(((current.amount * parsed.data.buyerBps) / 10000).toFixed(8));
         const sellerShare = Number((current.amount - buyerShare).toFixed(8));
 
-        if (current.fundingSource === 'OFFER_LOCKED') {
-          await consumeLockedOfferBalance(current.sellerId, current.currency, current.amount);
-        }
-        if (buyerShare > 0) {
-          await creditClaimableBalance(current.buyerId, current.currency, buyerShare);
-        }
-        if (sellerShare > 0) {
-          await creditClaimableBalance(current.sellerId, current.currency, sellerShare);
-        }
-
         const now = new Date().toISOString();
         current.status = parsed.data.buyerBps === 10000 ? 'REFUNDED' : 'COMPLETED';
         current.updatedAt = now;
@@ -3337,7 +3462,11 @@ apiRouter.post(
           createdAt: now,
         });
 
-        await saveEscrow(current);
+        await atomicResolveDisputeEscrow({
+          escrow: current,
+          buyerShare,
+          sellerShare,
+        });
         return current;
       });
 
@@ -3350,6 +3479,15 @@ apiRouter.post(
       }
       if (code === 'TERMS_INTEGRITY_MISMATCH') {
         return res.status(409).json({ error: 'Escrow terms integrity mismatch. Escalated to Operator Admin.' });
+      }
+      if (code === 'UNBACKED_ESCROW') {
+        return res.status(409).json({ error: 'This escrow has no verified locked/held funds backing it, so ledger funds cannot be credited.' });
+      }
+      if (code === 'STATE_CONFLICT') {
+        return res.status(409).json({ error: 'Another update just finished at the same moment. Refresh and try again.' });
+      }
+      if (code === 'DATABASE_WRITE_FAILED') {
+        return res.status(503).json({ error: 'Database is temporarily busy. Nothing was credited—please try again.' });
       }
       if (code === 'INVALID_STATE') return res.status(409).json({ error: 'Escrow is not in DISPUTED state.' });
       return res.status(500).json({ error: 'Arbitration execution failed.' });
@@ -3456,7 +3594,7 @@ apiRouter.post(
         if (!parsed.data.linkedDestinationId) {
           return res.status(400).json({
             error:
-              'Direct typing of raw crypto addresses is blocked to prevent wiring mistakes. Select a verified QR/Wallet-linked destination or link one in Crypto Apps.',
+              'Direct typing of raw crypto addresses is blocked to prevent wiring mistakes. Select a verified QR/Wallet-linked destination or link one in Wallet.',
           });
         }
         const linked = listLinkedDestinations(actor.id).find(
@@ -3471,19 +3609,35 @@ apiRouter.post(
           });
         }
         const cfg = getAdminSettings();
-        const feeRate = cfg.externalTransferFeeRate ?? 0.015;
+        const feeRate = cfg.externalTransferFeeRate ?? DEFAULT_EXTERNAL_FEE_RATE;
+        const quote = calculateExternalWithdrawalQuote({
+          currency: parsed.data.currency,
+          network: linked.network,
+          grossAmount: available,
+          feeRate,
+        });
+        if (!quote.valid) {
+          return res.status(400).json({ error: quote.errorMessage || 'Withdrawal amount is too small.' });
+        }
         const { withdrawal } = await executeExternalCryptoTransfer({
           user: actor,
           destination: linked,
           amount: available,
           feeRate,
         });
+        recordUserActivity(
+          actor,
+          'WITHDRAWAL',
+          `Requested ${withdrawal.amount} ${parsed.data.currency} net withdrawal (${withdrawal.grossAmount} gross) to ${linked.appName} (${linked.maskedAddress})`,
+          getRequestIp(req)
+        );
+        await updateUser(actor);
         notifyUserTelegram(
           actor.id,
-          `Ethio-Escrow Alert: Withdrawal requested for ${withdrawal.amount} ${parsed.data.currency} to ${linked.appName} (${linked.maskedAddress}). Status: Pending operator payout.`
+          `Ethio-Escrow Alert: Withdrawal requested for ${withdrawal.amount} ${parsed.data.currency} net (${withdrawal.grossAmount} gross; ${withdrawal.feeAmount} total fee incl. ${withdrawal.networkFeeAmount ?? 0} gas) to ${linked.appName} (${linked.maskedAddress}). Status: Pending operator payout (may be delayed up to 48 hours).`
         );
         notifyAdminTelegram(
-          `PENDING WITHDRAWAL (${withdrawal.id}): ${actor.fullName} requested ${withdrawal.amount} ${parsed.data.currency} net (${withdrawal.grossAmount} gross) to ${linked.appName} (${linked.network}) ${linked.address}${linked.memoTag ? ` Memo: ${linked.memoTag}` : ''}. Open Admin → Mark Paid after sending.`
+          `PENDING WITHDRAWAL (${withdrawal.id}): ${actor.fullName} requested ${withdrawal.amount} ${parsed.data.currency} net (${withdrawal.grossAmount} gross; service ${withdrawal.serviceFeeAmount ?? 0} + gas ${withdrawal.networkFeeAmount ?? 0}) to ${linked.appName} (${linked.network}) ${linked.address}${linked.memoTag ? ` Memo: ${linked.memoTag}` : ''}. Open Admin → Mark Paid after sending.`
         );
         return res.json({
           withdrawal,
@@ -3524,6 +3678,15 @@ apiRouter.post(
       if (code === 'NO_BALANCE' || code === 'INSUFFICIENT_BALANCE') {
         return res.status(400).json({ error: 'No claimable balance available in that currency.' });
       }
+      if (code === 'BELOW_MINIMUM' || code === 'AMOUNT_TOO_SMALL') {
+        return res.status(400).json({ error: 'Withdrawal amount is too small for this network fee and minimum withdrawal.' });
+      }
+      if (code === 'STATE_CONFLICT') {
+        return res.status(409).json({ error: 'Another update just finished at the same moment. Refresh and try again—your balance is safe.' });
+      }
+      if (code === 'DATABASE_WRITE_FAILED') {
+        return res.status(503).json({ error: 'Database is temporarily busy. Nothing was deducted—please try again.' });
+      }
       return res.status(500).json({ error: 'Withdrawal failed.' });
     }
   }
@@ -3544,8 +3707,9 @@ apiRouter.get('/transfers/overview', requireAuth, (req: AuthedRequest, res: Resp
     balanceBreakdown: getUserBalanceBreakdown(user.id),
     feePolicy: {
       inAppFeeRate: cfg.cryptoSellerFeeRate,
-      externalTransferFeeRate: cfg.externalTransferFeeRate ?? 0.015,
+      externalTransferFeeRate: cfg.externalTransferFeeRate ?? DEFAULT_EXTERNAL_FEE_RATE,
       depositFeeRate: 0,
+      networkFeePolicies: EXTERNAL_NETWORK_FEE_POLICIES,
     },
     depositNetworks: getConfiguredDepositNetworks(false),
   });
@@ -3845,7 +4009,16 @@ apiRouter.post(
         });
       }
 
-      const feeRate = cfg.externalTransferFeeRate ?? 0.015; // default 1.5% external send-out fee
+      const feeRate = cfg.externalTransferFeeRate ?? DEFAULT_EXTERNAL_FEE_RATE; // default 6.0% external send-out fee + gas buffer
+      const quote = calculateExternalWithdrawalQuote({
+        currency: extData.currency,
+        network: dest.network,
+        grossAmount: extData.amount,
+        feeRate,
+      });
+      if (!quote.valid) {
+        return res.status(400).json({ error: quote.errorMessage || 'Transfer amount is too small.' });
+      }
       const { transfer, withdrawal } = await executeExternalCryptoTransfer({
         user: actor,
         destination: dest,
@@ -3862,10 +4035,10 @@ apiRouter.post(
       await updateUser(actor);
       notifyUserTelegram(
         actor.id,
-        `Ethio-Escrow Alert: External transfer of ${extData.amount} ${extData.currency} to ${dest.appName} (${dest.maskedAddress}) submitted. Status: Pending operator payout.`
+        `Ethio-Escrow Alert: External transfer of ${extData.amount} ${extData.currency} (${withdrawal.netAmount} net after ${withdrawal.feeAmount} total fee incl. ${withdrawal.networkFeeAmount ?? 0} gas) to ${dest.appName} (${dest.maskedAddress}) submitted. Status: Pending operator payout (may be delayed up to 48 hours).`
       );
       notifyAdminTelegram(
-        `PENDING EXTERNAL PAYOUT (${withdrawal.id}): ${actor.fullName} sent ${withdrawal.netAmount} ${extData.currency} net (${withdrawal.grossAmount} gross) to ${dest.appName} (${dest.network}) ${dest.address}${dest.memoTag ? ` Memo: ${dest.memoTag}` : ''}. Open Admin → Mark Paid after broadcasting.`
+        `PENDING EXTERNAL PAYOUT (${withdrawal.id}): ${actor.fullName} sent ${withdrawal.netAmount} ${extData.currency} net (${withdrawal.grossAmount} gross; service ${withdrawal.serviceFeeAmount ?? 0} + gas ${withdrawal.networkFeeAmount ?? 0}) to ${dest.appName} (${dest.network}) ${dest.address}${dest.memoTag ? ` Memo: ${dest.memoTag}` : ''}. Open Admin → Mark Paid after broadcasting.`
       );
 
       return res.status(201).json({
@@ -3879,8 +4052,8 @@ apiRouter.post(
       if (code === 'INSUFFICIENT_BALANCE') {
         return res.status(400).json({ error: 'Insufficient balance in your Ethio-Escrow vault.' });
       }
-      if (code === 'AMOUNT_TOO_SMALL') {
-        return res.status(400).json({ error: 'Transfer amount is too small after fee deduction.' });
+      if (code === 'BELOW_MINIMUM' || code === 'AMOUNT_TOO_SMALL') {
+        return res.status(400).json({ error: 'Transfer amount is too small for this network fee and minimum withdrawal.' });
       }
       return res.status(500).json({ error: 'Unable to execute transfer.' });
     }
@@ -3954,6 +4127,14 @@ apiRouter.post(
         error: `${currency} is not supported for automated deposit verification on ${network}. Supported assets: ${verifiableAssets.join(', ')}.`,
       });
     }
+    const activePending = listDepositIntents(actor.id).filter(
+      (i) => i.status === 'AWAITING_TX' && (!i.expiresAt || Date.parse(i.expiresAt) > Date.now())
+    );
+    if (activePending.length >= 10) {
+      return res.status(429).json({
+        error: 'You already have 10 active deposit instructions waiting. Select one of them below or wait for unused ones to expire.',
+      });
+    }
     const depositMemo = 'EE-DEP-' + crypto.randomBytes(4).toString('hex').toUpperCase();
     const nowMs = Date.now();
     const intent: DepositIntentRecord = {
@@ -3978,7 +4159,7 @@ apiRouter.post(
 
 const ConfirmDepositIntentSchema = z.object({
   intentId: z.string().min(4).max(80),
-  txHash: z.string().min(8).max(160),
+  txHash: z.string().min(8).max(240),
   amount: z.number().finite().positive().optional(),
   verificationMethod: z.enum(['EXCHANGE_WITHDRAWAL_RECEIPT', 'ONCHAIN_TX']).default('ONCHAIN_TX'),
 });
@@ -4027,7 +4208,7 @@ apiRouter.post(
       });
     }
 
-    const cleanTx = txHash.trim();
+    const cleanTx = extractTxHashFromInput(txHash);
     if (isDepositTxHashUsedGlobally(cleanTx)) {
       return res.status(409).json({ error: 'This transaction hash has already been credited.' });
     }
@@ -4042,6 +4223,7 @@ apiRouter.post(
       intent.network === 'ETHEREUM';
 
     let verifiedAmount = 0;
+    let verifiedTxHash = cleanTx;
     let explorerTxUrl = '';
 
     try {
@@ -4053,6 +4235,7 @@ apiRouter.post(
           minTimestampMs,
         });
         verifiedAmount = resTron.verifiedAmount;
+        verifiedTxHash = resTron.txHash;
         explorerTxUrl = resTron.explorerTxUrl;
       } else if (isEvmIntent) {
         if (!/^0x[a-fA-F0-9]{64}$/.test(cleanTx)) {
@@ -4068,6 +4251,7 @@ apiRouter.post(
           minTimestampMs,
         });
         verifiedAmount = resEvm.verifiedAmount;
+        verifiedTxHash = resEvm.txHash;
         explorerTxUrl = resEvm.explorerTxUrl;
       } else {
         return res.status(503).json({
@@ -4134,15 +4318,15 @@ apiRouter.post(
       const { intent: updatedIntent, transfer } = await completeDepositIntent({
         user: actor,
         intentId,
-        txHash: cleanTx,
+        txHash: verifiedTxHash,
         creditedAmount: verifiedAmount,
       });
       notifyUserTelegram(
         actor.id,
-        `Ethio-Escrow Deposit Verified: +${verifiedAmount} ${intent.currency} on ${intent.network} credited to your available balance.\nTX: ${explorerTxUrl || cleanTx}`
+        `Ethio-Escrow Deposit Verified: +${verifiedAmount} ${intent.currency} on ${intent.network} credited to your available balance.\nTX: ${explorerTxUrl || verifiedTxHash}`
       );
       notifyAdminTelegram(
-        `VERIFIED DEPOSIT (${intent.id}): ${actor.fullName} deposited +${verifiedAmount} ${intent.currency} on ${intent.network}.\nTX: ${explorerTxUrl || cleanTx}`
+        `VERIFIED DEPOSIT (${intent.id}): ${actor.fullName} deposited +${verifiedAmount} ${intent.currency} on ${intent.network}.\nTX: ${explorerTxUrl || verifiedTxHash}`
       );
       return res.json({
         intent: updatedIntent,
@@ -4159,7 +4343,13 @@ apiRouter.post(
         return res.status(409).json({ error: 'Transaction hash has already been used.' });
       }
       if (code === 'ALREADY_CREDITED') {
-        return res.status(409).json({ error: 'Deposit already credited.' });
+        return res.status(409).json({ error: 'This deposit instruction has already been credited.' });
+      }
+      if (code === 'STATE_CONFLICT') {
+        return res.status(409).json({ error: 'Another update just finished at the same moment. Refresh to check your deposit status before retrying.' });
+      }
+      if (code === 'DATABASE_WRITE_FAILED') {
+        return res.status(503).json({ error: 'Database is temporarily busy. Your deposit was not lost—please click Verify again in a moment.' });
       }
       return res.status(500).json({ error: 'Unable to credit external deposit.' });
     }
@@ -5712,7 +5902,7 @@ function sanitizeAdminSettings(settings: PlatformAdminSettings) {
     defaultSettlementMode: settings.defaultSettlementMode,
     allowUserModeSelection: settings.allowUserModeSelection,
     cryptoSellerFeeRate: settings.cryptoSellerFeeRate,
-    externalTransferFeeRate: settings.externalTransferFeeRate ?? 0.015,
+    externalTransferFeeRate: settings.externalTransferFeeRate ?? DEFAULT_EXTERNAL_FEE_RATE,
     adminSecurityLevel: settings.adminSecurityLevel || 'OPEN',
     allowAnyAdminDevice: settings.allowAnyAdminDevice !== false,
     hasRecoveryKey: Boolean(settings.recoveryCodeHash && settings.recoveryCodeSalt),
@@ -6546,12 +6736,30 @@ apiRouter.post('/admin/withdrawals/:id/settle', requireAdmin, async (req: Authed
       reason: parsed.data.reason,
     });
     if (parsed.data.action === 'MARK_PAID') {
+      await recordSecurityEvent({
+        type: 'ADMIN_WITHDRAWAL_PAID',
+        severity: 'LOW',
+        userId: withdrawal.userId,
+        ipAddress: getRequestIp(req),
+        path: req.originalUrl,
+        actionTaken: 'LOGGED',
+        details: `Admin marked withdrawal ${withdrawal.id} PAID (${withdrawal.amount} ${withdrawal.currency}), ref ${withdrawal.payoutTxRef}`,
+      });
       notifyUserTelegram(
         withdrawal.userId,
         `Ethio-Escrow Payout Sent: Your withdrawal (${withdrawal.id}) of ${withdrawal.amount} ${withdrawal.currency} has been sent.\nRef/TX: ${withdrawal.payoutTxRef}`
       );
     } else {
       const refundedAmt = withdrawal.grossAmount ?? withdrawal.amount + (withdrawal.feeAmount ?? 0);
+      await recordSecurityEvent({
+        type: 'ADMIN_WITHDRAWAL_REFUNDED',
+        severity: 'LOW',
+        userId: withdrawal.userId,
+        ipAddress: getRequestIp(req),
+        path: req.originalUrl,
+        actionTaken: 'LOGGED',
+        details: `Admin refunded withdrawal ${withdrawal.id} (+${refundedAmt} ${withdrawal.currency} gross). Reason: ${withdrawal.refundReason || 'Returned by operator'}`,
+      });
       notifyUserTelegram(
         withdrawal.userId,
         `Ethio-Escrow Withdrawal Refunded: ${refundedAmt} ${withdrawal.currency} (${withdrawal.id}) was returned to your available balance. Reason: ${withdrawal.refundReason || 'Returned by operator'}.`
@@ -6567,10 +6775,82 @@ apiRouter.post('/admin/withdrawals/:id/settle', requireAdmin, async (req: Authed
     const code = err instanceof Error ? err.message : '';
     if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Withdrawal not found.' });
     if (code === 'ALREADY_SETTLED') return res.status(409).json({ error: 'Withdrawal is already paid or refunded.' });
+    if (code === 'DUPLICATE_PAYOUT_REF') {
+      return res.status(409).json({ error: 'That TXID or bank reference was already used on another paid withdrawal. Check carefully before marking paid.' });
+    }
     if (code === 'PAYOUT_REF_REQUIRED') {
       return res.status(400).json({ error: 'Enter the real outbound blockchain TXID or bank reference (min 4 characters).' });
     }
+    if (code === 'STATE_CONFLICT') {
+      return res.status(409).json({ error: 'Another update just finished at the same moment. Refresh Withdrawals before settling.' });
+    }
+    if (code === 'DATABASE_WRITE_FAILED') {
+      return res.status(503).json({ error: 'Database is temporarily busy. Nothing was changed—try again in a moment.' });
+    }
     return res.status(500).json({ error: 'Unable to settle withdrawal.' });
+  }
+});
+
+const AdminManualCreditDepositSchema = z.object({
+  txHash: z.string().min(8).max(240),
+  creditedAmount: z.number().finite().positive(),
+  actualNetwork: z.enum(CRYPTO_NETWORKS).optional(),
+  reason: z.string().max(240).optional(),
+});
+
+apiRouter.post('/admin/deposits/:intentId/credit', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  await syncStateFromRemoteIfStale(true);
+  const parsed = AdminManualCreditDepositSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: 'Provide a valid TXID (min 8 chars) and positive verified amount.' });
+  }
+  const cleanTx = extractTxHashFromInput(parsed.data.txHash);
+  try {
+    const { intent, user: creditedUser } = await completeDepositIntentByAdmin({
+      intentId: req.params.intentId,
+      txHash: cleanTx,
+      creditedAmount: parsed.data.creditedAmount,
+      actualNetwork: parsed.data.actualNetwork,
+    });
+    await recordSecurityEvent({
+      type: 'ADMIN_DEPOSIT_MANUAL_CREDIT',
+      severity: 'LOW',
+      userId: creditedUser.id,
+      ipAddress: getRequestIp(req),
+      path: req.originalUrl,
+      actionTaken: 'LOGGED',
+      details: `Admin manually credited deposit ${intent.id} (${creditedUser.identifier}): +${intent.creditedAmount} ${intent.currency} (${intent.network}), TX ${intent.txHash}${parsed.data.reason ? ` · Note: ${parsed.data.reason.trim()}` : ''}`,
+    });
+    notifyUserTelegram(
+      creditedUser.id,
+      `Ethio-Escrow Deposit Credited: +${intent.creditedAmount} ${intent.currency} on ${intent.network} (${intent.id}) was verified and credited to your balance by Admin.\nTX: ${intent.txHash}`
+    );
+    return res.json({
+      intent,
+      depositIntents: listAllDepositIntentsForAdmin(100),
+      cryptoTransfers: listAllCryptoTransfersForAdmin(),
+    });
+  } catch (err) {
+    const code = err instanceof Error ? err.message : '';
+    if (code === 'INTENT_NOT_FOUND' || code === 'USER_NOT_FOUND') {
+      return res.status(404).json({ error: 'Deposit instruction not found.' });
+    }
+    if (code === 'ALREADY_CREDITED') {
+      return res.status(409).json({ error: 'This deposit instruction has already been credited.' });
+    }
+    if (code === 'DUPLICATE_TX_HASH') {
+      return res.status(409).json({ error: 'That TXID has already been used/credited on another deposit or trade.' });
+    }
+    if (code === 'INVALID_TX_HASH' || code === 'INVALID_AMOUNT') {
+      return res.status(400).json({ error: 'Provide a valid TXID and positive verified amount.' });
+    }
+    if (code === 'STATE_CONFLICT') {
+      return res.status(409).json({ error: 'Another update just finished at the same moment. Refresh Deposits before crediting.' });
+    }
+    if (code === 'DATABASE_WRITE_FAILED') {
+      return res.status(503).json({ error: 'Database is temporarily busy. Nothing was credited—try again in a moment.' });
+    }
+    return res.status(500).json({ error: 'Unable to manually credit deposit.' });
   }
 });
 
@@ -7420,6 +7700,7 @@ const AdminHoldingActionSchema = z.object({
 });
 
 apiRouter.post('/admin/escrows/:id/holding-action', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  await syncStateFromRemoteIfStale(true);
   const parsed = AdminHoldingActionSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: 'Invalid Admin holding action payload.' });
@@ -7486,26 +7767,7 @@ apiRouter.post('/admin/escrows/:id/holding-action', requireAdmin, async (req: Au
         current.operatorPayoutReference = parsed.data.payoutReference.trim();
         current.operatorDispatchedAt = now;
         current.status = 'COMPLETED';
-
-        if (current.fundingSource === 'OFFER_LOCKED') {
-          await consumeLockedOfferBalance(current.sellerId, current.currency, current.amount);
-        }
-        await creditClaimableBalance(recipientId, current.currency, payoutAmount);
-        if ((current.sellerServiceFeeAmount || 0) > 0) {
-          await recordFeeRevenue({
-            id: 'rev-' + crypto.randomUUID().slice(0, 8),
-            escrowId: current.id,
-            currency: current.currency,
-            grossAmount: current.amount,
-            feeRate: current.sellerServiceFeeRate ?? 0.01,
-            feeAmount: current.sellerServiceFeeAmount!,
-            netAmount: payoutAmount,
-            sellerId: current.sellerId,
-            sellerName: current.sellerName,
-            createdAt: now,
-          });
-        }
-
+        current.updatedAt = now;
         current.auditLogs.unshift({
           id: crypto.randomUUID(),
           escrowId: current.id,
@@ -7521,6 +7783,27 @@ apiRouter.post('/admin/escrows/:id/holding-action', requireAdmin, async (req: Au
           },
           createdAt: now,
         });
+        await atomicReleaseEscrow({
+          escrow: current,
+          recipientId,
+          payoutAmount,
+          feeEntry:
+            (current.sellerServiceFeeAmount || 0) > 0
+              ? {
+                  id: 'rev-' + crypto.randomUUID().slice(0, 8),
+                  escrowId: current.id,
+                  currency: current.currency,
+                  grossAmount: current.amount,
+                  feeRate: current.sellerServiceFeeRate ?? 0.01,
+                  feeAmount: current.sellerServiceFeeAmount!,
+                  netAmount: payoutAmount,
+                  sellerId: current.sellerId,
+                  sellerName: current.sellerName,
+                  createdAt: now,
+                }
+              : undefined,
+        });
+        return current;
       }
 
       current.updatedAt = now;
@@ -7533,6 +7816,15 @@ apiRouter.post('/admin/escrows/:id/holding-action', requireAdmin, async (req: Au
     const code = err instanceof Error ? err.message : 'UNKNOWN';
     if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });
     if (code === 'ALREADY_FINALIZED') return res.status(409).json({ error: 'Escrow is already finalized.' });
+    if (code === 'UNBACKED_ESCROW') {
+      return res.status(409).json({ error: 'Escrow has no verified locked/held funds backing it.' });
+    }
+    if (code === 'STATE_CONFLICT') {
+      return res.status(409).json({ error: 'Another update just finished at the same moment. Refresh before retrying.' });
+    }
+    if (code === 'DATABASE_WRITE_FAILED') {
+      return res.status(503).json({ error: 'Database is temporarily busy. Nothing was changed—try again in a moment.' });
+    }
     if (code === 'PAYOUT_REF_REQUIRED') {
       return res.status(400).json({ error: 'Provide the outbound bank / wallet TX reference (min 4 chars) to dispatch payout.' });
     }
@@ -7619,6 +7911,7 @@ apiRouter.post('/admin/escrows/:id/verify-receipt', requireAdmin, async (req: Au
 });
 
 apiRouter.post('/admin/escrows/:id/force-action', requireAdmin, async (req: AuthedAdminRequest, res: Response) => {
+  await syncStateFromRemoteIfStale(true);
   const parsed = AdminForceActionSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: 'Invalid Admin force-action payload.' });
@@ -7660,7 +7953,19 @@ apiRouter.post('/admin/escrows/:id/force-action', requireAdmin, async (req: Auth
           current.operatorHoldingStage = 'DISPATCHED_TO_RECIPIENT';
           current.operatorDispatchedAt = now;
         }
-        await releaseLockedOrderFundsOnCancel(current);
+        current.updatedAt = now;
+        current.auditLogs.unshift({
+          id: crypto.randomUUID(),
+          escrowId: current.id,
+          actorId: 'admin_operator',
+          actorName: req.admin?.adminLabel || 'Master Operator Admin',
+          action: `ADMIN_${parsed.data.action}`,
+          ipAddress: getRequestIp(req),
+          metadata: { notes: note },
+          createdAt: now,
+        });
+        await atomicCancelOrRefundEscrow({ escrow: current });
+        return current;
       } else if (parsed.data.action === 'FORCE_RELEASE_PAYOUT') {
         const recipientId = isP2P ? current.buyerId : current.sellerId;
         const payoutAmount = current.netRecipientAmount ?? current.amount;
@@ -7669,24 +7974,38 @@ apiRouter.post('/admin/escrows/:id/force-action', requireAdmin, async (req: Auth
           current.operatorHoldingStage = 'DISPATCHED_TO_RECIPIENT';
           current.operatorDispatchedAt = now;
         }
-        if (current.fundingSource === 'OFFER_LOCKED') {
-          await consumeLockedOfferBalance(current.sellerId, current.currency, current.amount);
-        }
-        await creditClaimableBalance(recipientId, current.currency, payoutAmount);
-        if ((current.sellerServiceFeeAmount || 0) > 0) {
-          await recordFeeRevenue({
-            id: 'rev-' + crypto.randomUUID().slice(0, 8),
-            escrowId: current.id,
-            currency: current.currency,
-            grossAmount: current.amount,
-            feeRate: current.sellerServiceFeeRate ?? 0.01,
-            feeAmount: current.sellerServiceFeeAmount!,
-            netAmount: payoutAmount,
-            sellerId: current.sellerId,
-            sellerName: current.sellerName,
-            createdAt: now,
-          });
-        }
+        current.updatedAt = now;
+        current.auditLogs.unshift({
+          id: crypto.randomUUID(),
+          escrowId: current.id,
+          actorId: 'admin_operator',
+          actorName: req.admin?.adminLabel || 'Master Operator Admin',
+          action: `ADMIN_${parsed.data.action}`,
+          ipAddress: getRequestIp(req),
+          metadata: { notes: note },
+          createdAt: now,
+        });
+        await atomicReleaseEscrow({
+          escrow: current,
+          recipientId,
+          payoutAmount,
+          feeEntry:
+            (current.sellerServiceFeeAmount || 0) > 0
+              ? {
+                  id: 'rev-' + crypto.randomUUID().slice(0, 8),
+                  escrowId: current.id,
+                  currency: current.currency,
+                  grossAmount: current.amount,
+                  feeRate: current.sellerServiceFeeRate ?? 0.01,
+                  feeAmount: current.sellerServiceFeeAmount!,
+                  netAmount: payoutAmount,
+                  sellerId: current.sellerId,
+                  sellerName: current.sellerName,
+                  createdAt: now,
+                }
+              : undefined,
+        });
+        return current;
       }
 
       current.updatedAt = now;
@@ -7721,6 +8040,15 @@ apiRouter.post('/admin/escrows/:id/force-action', requireAdmin, async (req: Auth
     if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });
     if (code === 'ALREADY_FINALIZED') return res.status(409).json({ error: 'Escrow is already finalized.' });
     if (code === 'INVALID_STATE') return res.status(409).json({ error: 'Cannot approve proof from current state.' });
+    if (code === 'UNBACKED_ESCROW') {
+      return res.status(409).json({ error: 'Escrow has no verified locked/held funds backing it.' });
+    }
+    if (code === 'STATE_CONFLICT') {
+      return res.status(409).json({ error: 'Another update just finished at the same moment. Refresh before retrying.' });
+    }
+    if (code === 'DATABASE_WRITE_FAILED') {
+      return res.status(503).json({ error: 'Database is temporarily busy. Nothing was changed—try again in a moment.' });
+    }
     return res.status(500).json({ error: 'Failed to execute Admin force action.' });
   }
 });

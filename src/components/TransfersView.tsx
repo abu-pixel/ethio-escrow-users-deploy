@@ -21,7 +21,15 @@ import {
 } from 'lucide-react';
 import { escrowApi } from '../lib/api.ts';
 import {
+  calculateExternalWithdrawalQuote,
+  DEFAULT_EXTERNAL_FEE_RATE,
+  DEFAULT_IN_APP_FEE_RATE,
+  getNetworkGasFeeAndMin,
+} from '../lib/cryptoFees.ts';
+import {
   extractCryptoPayloadFromScanOrPaste,
+  extractTxHashFromInput,
+  getTxExplorerUrl,
   isAssetCompatibleWithNetwork,
   maskCryptoAddress,
   validateAndNormalizeCryptoAddress,
@@ -86,12 +94,12 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  // Balanced fee policy (default 1% in-app / 1.5% external transfer out)
+  // Balanced fee policy (default 1% in-app / 6% external transfer out + network gas buffer)
   const [inAppFeeRate, setInAppFeeRate] = useState<number>(
-    paymentConfig?.cryptoSellerFeeRate ?? 0.01
+    paymentConfig?.cryptoSellerFeeRate ?? DEFAULT_IN_APP_FEE_RATE
   );
   const [externalFeeRate, setExternalFeeRate] = useState<number>(
-    paymentConfig?.externalTransferFeeRate ?? 0.015
+    paymentConfig?.externalTransferFeeRate ?? DEFAULT_EXTERNAL_FEE_RATE
   );
 
   // Send state
@@ -144,7 +152,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
   useEffect(() => {
     if (paymentConfig) {
       setInAppFeeRate(paymentConfig.cryptoSellerFeeRate);
-      setExternalFeeRate(paymentConfig.externalTransferFeeRate ?? 0.015);
+      setExternalFeeRate(paymentConfig.externalTransferFeeRate ?? DEFAULT_EXTERNAL_FEE_RATE);
     }
   }, [paymentConfig]);
 
@@ -179,7 +187,15 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
         if (firstLive) {
           setRecNetwork((curr) => {
             const currObj = res.depositNetworks?.find((n) => n.network === curr);
-            return currObj?.configured && currObj?.autoVerifySupported ? curr : firstLive.network;
+            const targetNet = currObj?.configured && currObj?.autoVerifySupported ? currObj : firstLive;
+            if (targetNet.supportedDepositAssets?.length) {
+              setRecAsset((currAsset) =>
+                targetNet.supportedDepositAssets!.includes(currAsset)
+                  ? currAsset
+                  : targetNet.supportedDepositAssets![0]
+              );
+            }
+            return targetNet.network;
           });
         }
       } else if (Array.isArray(paymentConfig?.depositNetworks)) {
@@ -216,7 +232,12 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
   }, [initialSubView, initialSubViewSeq]);
 
   const historyItems = useMemo(() => {
-    const transferRefs = new Set(transfers.map((t) => t.txReference).filter(Boolean));
+    const normRef = (val?: string) => {
+      if (!val) return '';
+      const lower = val.trim().toLowerCase();
+      return /^0x[0-9a-f]{64}$/.test(lower) ? lower.slice(2) : lower;
+    };
+    const transferRefs = new Set(transfers.map((t) => normRef(t.txReference)).filter(Boolean));
     const items: Array<{
       id: string;
       kind: 'DEPOSIT' | 'WITHDRAW' | 'TRANSFER';
@@ -227,11 +248,12 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
       status: string;
       statusTone: 'emerald' | 'amber' | 'red' | 'slate';
       refText: string;
+      explorerUrl?: string | null;
       createdAt: string;
     }> = [];
 
     for (const d of depositIntents) {
-      if (d.txHash && transferRefs.has(d.txHash)) continue;
+      if (d.txHash && transferRefs.has(normRef(d.txHash))) continue;
       items.push({
         id: `dep_${d.id}`,
         kind: 'DEPOSIT',
@@ -248,6 +270,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
         statusTone:
           d.status === 'CREDITED' ? 'emerald' : d.status === 'EXPIRED' ? 'slate' : 'amber',
         refText: d.txHash || d.depositMemo || d.id,
+        explorerUrl: getTxExplorerUrl(d.network, d.txHash),
         createdAt: d.creditedAt || d.createdAt,
       });
     }
@@ -267,22 +290,28 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
         amountText: isDeposit
           ? `+${tr.netAmount} ${tr.currency}`
           : `-${tr.grossAmount} ${tr.currency} (net ${tr.netAmount})`,
-        feeText: tr.feeAmount > 0 ? `${Number((tr.feeRate * 100).toFixed(2))}% (${tr.feeAmount})` : '0%',
+        feeText:
+          tr.feeAmount > 0
+            ? tr.networkFeeAmount && tr.networkFeeAmount > 0
+              ? `${Number((tr.feeRate * 100).toFixed(2))}% + ${tr.networkFeeAmount} gas (${tr.feeAmount})`
+              : `${Number((tr.feeRate * 100).toFixed(2))}% (${tr.feeAmount})`
+            : '0%',
         status:
           tr.status === 'PENDING_PAYOUT'
-            ? 'Pending Payout'
+            ? 'Pending (up to 48h)'
             : tr.status === 'REFUNDED'
               ? 'Refunded'
               : 'Completed',
         statusTone:
           tr.status === 'PENDING_PAYOUT' ? 'amber' : tr.status === 'REFUNDED' ? 'red' : 'emerald',
         refText: tr.txReference,
+        explorerUrl: getTxExplorerUrl(tr.network, tr.txReference),
         createdAt: tr.createdAt,
       });
     }
 
     for (const wd of withdrawals) {
-      if (wd.txReference && transferRefs.has(wd.txReference)) continue;
+      if (wd.txReference && transferRefs.has(normRef(wd.txReference))) continue;
       items.push({
         id: `wd_${wd.id}`,
         kind: 'WITHDRAW',
@@ -292,13 +321,14 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
         feeText: wd.feeAmount ? `${wd.feeAmount}` : '—',
         status:
           wd.status === 'PENDING_PAYOUT'
-            ? 'Pending Payout'
+            ? 'Pending (up to 48h)'
             : wd.status === 'REFUNDED'
               ? 'Refunded'
               : 'Paid',
         statusTone:
           wd.status === 'PENDING_PAYOUT' ? 'amber' : wd.status === 'REFUNDED' ? 'red' : 'emerald',
         refText: wd.payoutTxRef || wd.txReference,
+        explorerUrl: getTxExplorerUrl(wd.network, wd.payoutTxRef || wd.txReference),
         createdAt: wd.settledAt || wd.createdAt,
       });
     }
@@ -654,7 +684,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
       setSecurityPin('');
       setNotice(
         sendRoute === 'EXTERNAL_APP'
-          ? `Sent ${res.transfer.netAmount} ${res.transfer.currency} to ${res.transfer.appName} (${Number((res.transfer.feeRate * 100).toFixed(2))}% external fee applied). Ref: ${res.transfer.txReference}`
+          ? `Submitted withdrawal of ${res.transfer.netAmount} ${res.transfer.currency} net to ${res.transfer.appName} (${Number((res.transfer.feeRate * 100).toFixed(2))}% external fee${res.transfer.networkFeeAmount ? ` + ${res.transfer.networkFeeAmount} ${res.transfer.currency} gas` : ''} applied). External transactions may be delayed up to 48 hours for security review and processing. Ref: ${res.transfer.txReference}`
           : `Transferred ${res.transfer.netAmount} ${res.transfer.currency} to ${res.transfer.recipientUserName} (${Number((res.transfer.feeRate * 100).toFixed(2))}% in-app fee applied). Ref: ${res.transfer.txReference}`
       );
     } catch (err) {
@@ -680,7 +710,8 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
       });
       setActiveIntent(res.intent);
       setDepositIntents(res.depositIntents);
-      if (exp > 0) setConfirmAmountInput(String(exp));
+      setConfirmTxHash('');
+      setConfirmAmountInput(exp > 0 ? String(exp) : '');
       setNotice(`Generated ${res.intent.network} deposit address for ${res.intent.sourceAppName}.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to generate deposit address.');
@@ -704,7 +735,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
     try {
       const res = await escrowApi.confirmDepositIntent(token, {
         intentId: activeIntent.id,
-        txHash: confirmTxHash.trim(),
+        txHash: extractTxHashFromInput(confirmTxHash),
         amount: amt,
         verificationMethod: 'ONCHAIN_TX',
         evmChain: confirmChain,
@@ -754,9 +785,33 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
   }
 
   const grossSendNum = Number(sendAmountInput) || 0;
+  const externalQuote =
+    sendRoute === 'EXTERNAL_APP' && selectedDestination
+      ? calculateExternalWithdrawalQuote({
+          currency: sendCurrency,
+          network: selectedDestination.network,
+          grossAmount: grossSendNum,
+          feeRate: externalFeeRate,
+        })
+      : null;
+  const selectedNetworkPolicy =
+    sendRoute === 'EXTERNAL_APP' && selectedDestination
+      ? getNetworkGasFeeAndMin(selectedDestination.network, sendCurrency)
+      : null;
   const activeFeeRate = sendRoute === 'EXTERNAL_APP' ? externalFeeRate : inAppFeeRate;
-  const computedFee = Number((grossSendNum * activeFeeRate).toFixed(6));
-  const computedNet = Number(Math.max(0, grossSendNum - computedFee).toFixed(6));
+  const computedServiceFee =
+    sendRoute === 'EXTERNAL_APP'
+      ? (externalQuote?.serviceFeeAmount ?? Number((grossSendNum * externalFeeRate).toFixed(6)))
+      : Number((grossSendNum * activeFeeRate).toFixed(6));
+  const computedNetworkFee =
+    sendRoute === 'EXTERNAL_APP' ? (externalQuote?.networkFeeAmount ?? 0) : 0;
+  const computedNet =
+    sendRoute === 'EXTERNAL_APP' && externalQuote
+      ? externalQuote.netAmount
+      : Number(Math.max(0, grossSendNum - computedServiceFee).toFixed(6));
+  const belowExternalMin = Boolean(
+    sendRoute === 'EXTERNAL_APP' && externalQuote && grossSendNum > 0 && !externalQuote.valid
+  );
   const currentAssetBalance = claimableBalances[sendCurrency] ?? 0;
 
   return (
@@ -791,7 +846,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
           <div className="px-2">
             <div className="text-slate-500 dark:text-slate-400">External App Out</div>
             <div className="mt-0.5 font-mono text-sm font-bold text-amber-700 dark:text-amber-400">
-              {Number((externalFeeRate * 100).toFixed(2))}% Fee
+              {Number((externalFeeRate * 100).toFixed(2))}% + Gas
             </div>
           </div>
         </div>
@@ -894,7 +949,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                     : 'text-slate-600 dark:text-slate-400'
                 }`}
               >
-                To External Crypto App ({(externalFeeRate * 100).toFixed(0)}% Fee)
+                To External Crypto App ({Number((externalFeeRate * 100).toFixed(2))}% + Gas)
               </button>
               <button
                 type="button"
@@ -945,6 +1000,12 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                   placeholder="e.g. 50"
                   className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-sm tabular-nums dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
+                {selectedNetworkPolicy && (
+                  <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                    Min: <strong>{selectedNetworkPolicy.minWithdraw} {sendCurrency}</strong> · Gas buffer:{' '}
+                    <strong>{selectedNetworkPolicy.gasFee} {sendCurrency}</strong>
+                  </p>
+                )}
               </div>
             </div>
 
@@ -1030,8 +1091,12 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                       />
                       <span>
                         I confirm this {selectedDestination?.appName || 'external'} ({selectedDestination?.network})
-                        receiver address is mine and matches {sendCurrency}, and I accept the{' '}
-                        <strong>{(externalFeeRate * 100).toFixed(0)}%</strong> external send fee.
+                        receiver address is mine and matches {sendCurrency}, I accept the{' '}
+                        <strong>{Number((externalFeeRate * 100).toFixed(2))}%</strong> external fee
+                        {selectedNetworkPolicy
+                          ? ` plus the ${selectedNetworkPolicy.gasFee} ${sendCurrency} network gas fee`
+                          : ''}, and I understand external transactions may be delayed up to{' '}
+                        <strong>48 hours</strong> for security review and processing.
                       </span>
                     </label>
                   </>
@@ -1091,25 +1156,69 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
               <div className="flex justify-between text-slate-600 dark:text-slate-400">
                 <span>
                   {sendRoute === 'EXTERNAL_APP'
-                    ? `External Crypto App Fee (${(externalFeeRate * 100).toFixed(1)}%)`
-                    : `In-App Transfer Service Fee (${(inAppFeeRate * 100).toFixed(1)}%)`}
+                    ? `External Service Fee (${Number((externalFeeRate * 100).toFixed(2))}%)`
+                    : `In-App Transfer Service Fee (${Number((inAppFeeRate * 100).toFixed(2))}%)`}
                 </span>
                 <span className="font-mono tabular-nums text-amber-700 dark:text-amber-400">
-                  -{computedFee.toLocaleString()} {sendCurrency}
+                  -{computedServiceFee.toLocaleString()} {sendCurrency}
                 </span>
               </div>
+              {sendRoute === 'EXTERNAL_APP' && computedNetworkFee > 0 && (
+                <div className="flex justify-between text-slate-600 dark:text-slate-400">
+                  <span>
+                    Network Gas Fee ({selectedDestination?.network.replace(/_/g, ' ')})
+                  </span>
+                  <span className="font-mono tabular-nums text-amber-700 dark:text-amber-400">
+                    -{computedNetworkFee.toLocaleString()} {sendCurrency}
+                  </span>
+                </div>
+              )}
               <div className="flex justify-between border-t border-slate-200 pt-1.5 font-semibold text-slate-900 dark:border-slate-800 dark:text-slate-100">
                 <span>Net Delivered to Receiver</span>
                 <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
                   {computedNet.toLocaleString()} {sendCurrency}
                 </span>
               </div>
+              {selectedNetworkPolicy && (
+                <p className="pt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                  {selectedNetworkPolicy.gasNote}
+                </p>
+              )}
+              {sendRoute === 'EXTERNAL_APP' && (
+                <p className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
+                  Processing time: External transactions may be delayed up to <strong>48 hours</strong> for security
+                  review and manual payout.
+                </p>
+              )}
+              {belowExternalMin && externalQuote?.errorMessage && (
+                <p className="rounded-md bg-red-50 px-2.5 py-1.5 text-[11px] font-medium text-red-700 dark:bg-red-950/50 dark:text-red-300">
+                  {externalQuote.errorMessage}
+                </p>
+              )}
+              {grossSendNum > currentAssetBalance + 1e-8 && (
+                <p className="rounded-md bg-red-50 px-2.5 py-1.5 text-[11px] font-medium text-red-700 dark:bg-red-950/50 dark:text-red-300">
+                  Insufficient balance: you have {currentAssetBalance.toLocaleString()} {sendCurrency} available.
+                </p>
+              )}
             </div>
+
+            {error && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
+                {error}
+              </div>
+            )}
+            {notice && (
+              <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
+                {notice}
+              </div>
+            )}
 
             <button
               type="submit"
               disabled={
                 sending ||
+                belowExternalMin ||
+                grossSendNum > currentAssetBalance + 1e-8 ||
                 (sendRoute === 'EXTERNAL_APP' && (!selectedDestId || !confirmOwnership)) ||
                 (sendRoute === 'INTERNAL_USER' && !selectedRecipientId)
               }
@@ -1145,9 +1254,13 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                 Prevents sending BTC over TRC-20 or using invalid EIP-55 / Base58 / Bech32 checksums.
               </li>
               <li>
-                <strong className="text-slate-900 dark:text-slate-200">Transparent Dual Fee:</strong>{' '}
-                In-app trades &amp; peer transfers carry a fair {Number((inAppFeeRate * 100).toFixed(2))}% fee; sending out to external crypto exchanges
-                or wallets carries a {Number((externalFeeRate * 100).toFixed(2))}% fee.
+                <strong className="text-slate-900 dark:text-slate-200">Transparent Dual Fee + Gas Buffer:</strong>{' '}
+                In-app trades &amp; peer transfers carry a {Number((inAppFeeRate * 100).toFixed(2))}% fee; sending out to external crypto exchanges
+                or wallets carries a {Number((externalFeeRate * 100).toFixed(2))}% fee plus a small per-network gas fee (lowest on Base &amp; Polygon).
+              </li>
+              <li>
+                <strong className="text-slate-900 dark:text-slate-200">Processing Window (Up to 48 Hours):</strong>{' '}
+                External withdrawals are reviewed and settled manually and may be delayed up to 48 hours before appearing on-chain.
               </li>
             </ul>
           </div>
@@ -1188,10 +1301,8 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                 <>
                   {depositNetworks.length > 0 && liveNets.length === 0 && (
                     <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-[11px] font-medium text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-                      Deposits are temporarily paused until the operator configures a real receiving wallet on the
-                      server (<span className="font-mono">ETHIO_ESCROW_DEPOSIT_TRON_TRC20</span> or{' '}
-                      <span className="font-mono">ETHIO_ESCROW_DEPOSIT_POLYGON</span>). No fake or fallback addresses
-                      are ever shown.
+                      Deposits are temporarily paused while the operator activates a live receiving wallet. Please
+                      check back soon — no placeholder or unverified deposit addresses are ever shown.
                     </div>
                   )}
                   <div className="grid grid-cols-2 gap-3">
@@ -1410,6 +1521,17 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                     </div>
                   </div>
 
+                  {error && (
+                    <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
+                      {error}
+                    </div>
+                  )}
+                  {notice && (
+                    <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
+                      {notice}
+                    </div>
+                  )}
+
                   <button
                     type="submit"
                     disabled={depositBusy}
@@ -1444,7 +1566,11 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                         ) : (
                           <button
                             type="button"
-                            onClick={() => setActiveIntent(intent)}
+                            onClick={() => {
+                              setActiveIntent(intent);
+                              setConfirmTxHash('');
+                              setConfirmAmountInput(intent.expectedAmount ? String(intent.expectedAmount) : '');
+                            }}
                             className="shrink-0 font-semibold text-emerald-700 hover:underline dark:text-emerald-400"
                           >
                             Select
@@ -1827,7 +1953,19 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                         {item.createdAt ? new Date(item.createdAt).toLocaleString() : '—'}
                       </td>
                       <td className="px-3 py-2.5 font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                        {item.refText}
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="break-all">{item.refText}</span>
+                          {item.explorerUrl && (
+                            <a
+                              href={item.explorerUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="shrink-0 font-sans text-[10px] font-semibold text-emerald-700 hover:underline dark:text-emerald-400"
+                            >
+                              Verify TX ↗
+                            </a>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}

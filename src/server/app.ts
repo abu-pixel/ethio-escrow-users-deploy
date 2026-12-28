@@ -209,7 +209,7 @@ export function createExpressApp(options: ExpressAppOptions = {}) {
     '/api',
     async (req, res, next) => {
       syncStoreFromDisk();
-      await syncStateFromRemoteIfStale();
+      await syncStateFromRemoteIfStale(req.method !== 'GET' && req.method !== 'HEAD');
 
       if (
         req.path === '/health' ||
@@ -253,6 +253,16 @@ export function createExpressApp(options: ExpressAppOptions = {}) {
       }
       if (err?.type === 'entity.too.large') {
         return res.status(413).json({ error: 'That message or upload is too large. Please make it shorter.' });
+      }
+      if (err?.message === 'STATE_CONFLICT') {
+        return res.status(409).json({
+          error: 'Another update just finished at the same moment. Please refresh and try again—your balance and trades are safe.',
+        });
+      }
+      if (err?.message === 'DATABASE_WRITE_FAILED') {
+        return res.status(503).json({
+          error: 'Database is temporarily busy. Nothing was charged or changed—please try again in a few seconds.',
+        });
       }
       const status = typeof err?.status === 'number' && err.status >= 400 && err.status < 600 ? err.status : 500;
       return res.status(status).json({

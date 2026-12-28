@@ -1119,7 +1119,7 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
                   <span className="font-mono font-semibold tabular-nums">{selectedAssetAvailable}</span>.{' '}
                   {selectedAssetAvailable > 0
                     ? `Only the amount you offer gets locked — the rest stays free to trade or withdraw.`
-                    : `Deposit ${newAsset} first in Crypto Apps before posting a Sell offer.`}
+                    : `Deposit ${newAsset} first in Wallet before posting a Sell offer.`}
                 </div>
               )}
               {newSide === 'BUY_CRYPTO' && (

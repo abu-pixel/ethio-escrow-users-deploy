@@ -494,7 +494,7 @@ export function buildAdminDatabaseExport(
               defaultSettlementMode: state.adminSettings?.defaultSettlementMode ?? 'DIRECT_P2P',
               allowUserModeSelection: state.adminSettings?.allowUserModeSelection ?? true,
               cryptoSellerFeeRate: state.adminSettings?.cryptoSellerFeeRate ?? 0.01,
-              externalTransferFeeRate: state.adminSettings?.externalTransferFeeRate ?? 0.015,
+              externalTransferFeeRate: state.adminSettings?.externalTransferFeeRate ?? 0.06,
               platformFrozen: Boolean(state.adminSettings?.platformFrozen),
             },
           };

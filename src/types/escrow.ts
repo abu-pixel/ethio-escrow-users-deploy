@@ -501,6 +501,8 @@ export interface WithdrawalItem {
   grossAmount?: number;
   feeRate?: number;
   feeAmount?: number;
+  serviceFeeAmount?: number;
+  networkFeeAmount?: number;
   netAmount?: number;
   linkedDestinationId?: string;
   appName?: string;
@@ -579,6 +581,8 @@ export interface CryptoTransferRecord {
   grossAmount: number;
   feeRate: number;
   feeAmount: number;
+  serviceFeeAmount?: number;
+  networkFeeAmount?: number;
   netAmount: number;
   destinationAddress?: string;
   maskedDestination?: string;
@@ -632,6 +636,8 @@ export interface SmsBridgeEvent {
 export interface AdminWithdrawalItem extends WithdrawalItem {
   userName: string;
   userIdentifier: string;
+  destinationAddress?: string;
+  memoTag?: string;
 }
 
 export interface AdminSessionItem {

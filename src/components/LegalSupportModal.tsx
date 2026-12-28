@@ -163,8 +163,9 @@ export const LegalSupportModal: React.FC<LegalSupportModalProps> = ({
                 <li>
                   <strong>Clear Fees Before You Confirm:</strong> In-app trades and member transfers charge{' '}
                   <strong>1%</strong>, sending crypto out to outside apps (such as Bybit, Binance, or MEXC) charges{' '}
-                  <strong>1.5%</strong>, and bringing crypto in is <strong>0%</strong> (always shown before you tap
-                  confirm).
+                  <strong>6%</strong> plus a small per-network gas fee (varies by chain — Base and Polygon are lowest),
+                  and bringing crypto in is <strong>0%</strong> (always shown before you tap confirm). External
+                  transactions may be delayed up to <strong>48 hours</strong> for security review and processing.
                 </li>
               </ul>
             </>

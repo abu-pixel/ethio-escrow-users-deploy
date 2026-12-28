@@ -77,7 +77,7 @@ export const SelfServiceHelpView: React.FC<SelfServiceHelpViewProps> = ({
   } | null>(null);
 
   const inAppPct = Number(((paymentConfig?.cryptoSellerFeeRate ?? 0.01) * 100).toFixed(2));
-  const outPct = Number(((paymentConfig?.externalTransferFeeRate ?? 0.015) * 100).toFixed(2));
+  const outPct = Number(((paymentConfig?.externalTransferFeeRate ?? 0.06) * 100).toFixed(2));
 
   const faqs: FaqItem[] = useMemo(
     () => [
@@ -109,7 +109,7 @@ export const SelfServiceHelpView: React.FC<SelfServiceHelpViewProps> = ({
         id: 'faq-fees',
         category: 'Fees & Limits',
         question: 'How much are the fees and are there any transfer limits?',
-        answer: `Fees are simple and shown before you tap confirm: ${inAppPct}% for in-app P2P trades, other deals, and peer sends; ${outPct}% when sending crypto out to external apps (Binance, Bybit, MEXC, or personal wallets); and 0% (free) when receiving deposits. There are no maximum transfer limits.`,
+        answer: `Fees are simple and shown before you tap confirm: ${inAppPct}% for in-app P2P trades, other deals, and peer sends; ${outPct}% plus a small per-network gas fee when sending crypto out to external apps (Binance, Bybit, MEXC, or personal wallets); and 0% (free) when receiving deposits. External transactions may be delayed up to 48 hours for security review and processing.`,
         keywords: 'fee fees cost limit maximum amount transfer withdraw deposit percent',
       },
       {
