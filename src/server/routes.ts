@@ -375,7 +375,7 @@ const RegisterSchema = z.object({
   fullName: z.string().min(2).max(80),
   password: z.string().min(8).max(128),
   role: z.enum(['TRADER', 'MERCHANT']).default('TRADER'),
-  kycTier: z.union([z.literal(0), z.literal(1)]).default(1),
+  kycTier: z.union([z.literal(0), z.literal(1), z.literal(2)]).default(2),
   supportProfile: SupportProfileSchema.optional(),
   replaceAbandonedSetup: z.boolean().optional(),
 });
@@ -1665,7 +1665,7 @@ apiRouter.post('/auth/security', requireAuth, async (req: AuthedRequest, res) =>
       })()
     : user.receivingRails;
 
-  const idLockedByAdmin = user.kycTier >= 2;
+  const idLockedByAdmin = user.kycTier >= 2 && Boolean(user.supportProfile?.idNumberRef?.trim());
   const nextSupportProfile = parsed.data.supportProfile
     ? {
         ...(user.supportProfile || {}),
@@ -3895,7 +3895,13 @@ apiRouter.delete(
 const SendCryptoTransferSchema = z.discriminatedUnion('routeType', [
   z.object({
     routeType: z.literal('EXTERNAL_APP'),
-    linkedDestinationId: z.string().min(4).max(80),
+    linkedDestinationId: z.string().min(4).max(80).optional(),
+    directAddress: z.string().min(10).max(300).optional(),
+    network: z.enum(CRYPTO_NETWORKS).optional(),
+    appId: z.enum(CRYPTO_APPS).optional(),
+    memoTag: z.string().max(120).optional(),
+    label: z.string().max(80).optional(),
+    saveAddress: z.boolean().optional(),
     currency: z.enum(CRYPTO_ASSETS),
     amount: z.number().finite().positive(),
     confirmReceiverOwnership: z.literal(true),
@@ -3921,7 +3927,7 @@ apiRouter.post(
     if (!parsed.success) {
       return res.status(400).json({
         error:
-          'Invalid transfer request. Confirm receiver ownership and choose a verified destination (no manual typing allowed).',
+          'Please check the amount, pick your network, paste a valid wallet address, and tick the confirmation box.',
       });
     }
 
@@ -3983,45 +3989,149 @@ apiRouter.post(
       }
 
       const extData = parsed.data;
-      const dest = listLinkedDestinations(actor.id).find(
-        (d) => d.id === extData.linkedDestinationId
-      );
-      if (!dest) {
-        return res.status(404).json({
-          error: 'Verified external crypto destination not found. Link it via QR scan or Web3 wallet first.',
-        });
-      }
-      if (dest.asset !== extData.currency) {
+      let dest: LinkedCryptoDestinationRecord | undefined;
+      let savedDestinations: LinkedCryptoDestinationRecord[] | undefined;
+
+      if (extData.linkedDestinationId) {
+        dest = listLinkedDestinations(actor.id).find(
+          (d) => d.id === extData.linkedDestinationId
+        );
+        if (!dest) {
+          return res.status(404).json({
+            error: 'That saved wallet address was not found. Paste your wallet address directly or pick another saved one.',
+          });
+        }
+        if (dest.asset !== extData.currency) {
+          return res.status(400).json({
+            error: `That saved address is for ${dest.asset}, not ${extData.currency}. Please match the coin and address.`,
+          });
+        }
+      } else if (extData.directAddress) {
+        if (!extData.network) {
+          return res.status(400).json({
+            error: 'Please choose the network for your wallet address first.',
+          });
+        }
+        if (!isAssetCompatibleWithNetwork(extData.currency, extData.network)) {
+          return res.status(400).json({
+            error: `${extData.currency} cannot be sent on ${extData.network.replace(/_/g, ' ')}. Pick a matching network.`,
+          });
+        }
+        const mistake = detectWalletPasteMistake(extData.directAddress);
+        if (mistake) {
+          return res.status(400).json({ error: mistake.message });
+        }
+        const extracted = extractCryptoPayloadFromScanOrPaste(extData.directAddress);
+        const targetAddressRaw = extracted?.address || extData.directAddress.trim();
+        const check = validateAndNormalizeCryptoAddress(targetAddressRaw, extData.network);
+        if (!check.valid || !check.normalizedAddress) {
+          return res.status(400).json({
+            error:
+              check.reason ||
+              `That does not look like a valid ${extData.network.replace(/_/g, ' ')} wallet address. Double-check every character.`,
+          });
+        }
+        const normalizedAddress = check.normalizedAddress;
+        if (isConfiguredPlatformDepositAddress(normalizedAddress, extData.network)) {
+          return res.status(400).json({
+            error:
+              'That is the app deposit address, not your personal wallet. Paste your own wallet or exchange address.',
+          });
+        }
+        const globalOwner = findGlobalAddressOwner(normalizedAddress, extData.network);
+        if (globalOwner && globalOwner.ownerUserId !== actor.id) {
+          await recordSecurityEvent({
+            severity: 'HIGH',
+            type: 'CROSS_USER_ADDRESS_COLLISION_BLOCKED',
+            ipAddress: getRequestIp(req),
+            userId: actor.id,
+            deviceFingerprintHash: getDeviceFingerprintHash(req),
+            path: req.originalUrl,
+            details: `Blocked direct withdrawal by ${actor.fullName} to an address linked to ${globalOwner.ownerName}.`,
+            actionTaken: 'BLOCKED',
+          });
+          return res.status(409).json({
+            error:
+              'That wallet address belongs to another account. Use In-App Send instead or paste your own wallet address.',
+          });
+        }
+        const safeMemo = (extData.memoTag?.trim() || extracted?.memoTag || '')
+          .replace(/[\r\n\t\x00-\x1f]/g, '')
+          .trim()
+          .slice(0, 120);
+        const appId = extData.appId || 'OTHER_CRYPTO_APP';
+        const appName = getCryptoAppName(appId);
+        const createdDest: LinkedCryptoDestinationRecord = {
+          id: 'dir_' + crypto.randomUUID().slice(0, 10),
+          userId: actor.id,
+          appId,
+          appName,
+          label: (extData.label?.trim() || `${appName} ${extData.currency}`).slice(0, 80),
+          network: extData.network,
+          asset: extData.currency,
+          address: normalizedAddress,
+          maskedAddress: maskCryptoAddress(normalizedAddress),
+          memoTag: safeMemo || undefined,
+          verificationMethod: 'CLIPBOARD_VERIFIED',
+          createdAt: new Date().toISOString(),
+        };
+        dest = createdDest;
+
+        if (extData.saveAddress) {
+          try {
+            savedDestinations = await addLinkedDestination({
+              ...createdDest,
+              id: 'dst_' + crypto.randomUUID().slice(0, 10),
+            });
+          } catch (saveErr) {
+            if (!(saveErr instanceof Error && saveErr.message === 'ALREADY_LINKED_SELF')) {
+              // Non-fatal: still proceed with the validated withdrawal
+            }
+          }
+        }
+      } else {
         return res.status(400).json({
-          error: `Asset mismatch blocked: destination is locked to ${dest.asset}, not ${extData.currency}.`,
+          error: 'Paste or type your wallet address, or choose one of your saved addresses.',
         });
       }
-      const recheck = validateAndNormalizeCryptoAddress(dest.address, dest.network);
+
+      if (!dest) {
+        return res.status(400).json({
+          error: 'Paste or type your wallet address, or choose one of your saved addresses.',
+        });
+      }
+      const finalDest = dest;
+      const recheck = validateAndNormalizeCryptoAddress(finalDest.address, finalDest.network);
       if (!recheck.valid) {
         return res.status(400).json({
-          error: recheck.reason || 'Destination address failed checksum verification.',
+          error: recheck.reason || 'That wallet address failed our safety check. Please check it again.',
         });
       }
-      const owner = findGlobalAddressOwner(dest.address, dest.network);
+      if (isConfiguredPlatformDepositAddress(finalDest.address, finalDest.network)) {
+        return res.status(400).json({
+          error: 'Cannot withdraw to the app deposit address. Paste your own personal wallet address.',
+        });
+      }
+      const owner = findGlobalAddressOwner(finalDest.address, finalDest.network);
       if (owner && owner.ownerUserId !== actor.id) {
         return res.status(409).json({
-          error: 'Destination address belongs to another user account and is blocked.',
+          error: 'That wallet address belongs to another user account and is blocked.',
         });
       }
 
       const feeRate = cfg.externalTransferFeeRate ?? DEFAULT_EXTERNAL_FEE_RATE; // default 6.0% external send-out fee + gas buffer
       const quote = calculateExternalWithdrawalQuote({
         currency: extData.currency,
-        network: dest.network,
+        network: finalDest.network,
         grossAmount: extData.amount,
         feeRate,
       });
       if (!quote.valid) {
-        return res.status(400).json({ error: quote.errorMessage || 'Transfer amount is too small.' });
+        return res.status(400).json({ error: quote.errorMessage || 'Amount is too small for this network fee.' });
       }
       const { transfer, withdrawal } = await executeExternalCryptoTransfer({
         user: actor,
-        destination: dest,
+        destination: finalDest,
         amount: extData.amount,
         feeRate,
       });
@@ -4029,33 +4139,40 @@ apiRouter.post(
       recordUserActivity(
         actor,
         'TRANSFER_EXTERNAL',
-        `Sent ${extData.amount} ${extData.currency} externally to ${dest.appName} (${dest.maskedAddress})`,
+        `Withdrew ${extData.amount} ${extData.currency} to ${finalDest.appName} (${finalDest.maskedAddress})`,
         getRequestIp(req)
       );
       await updateUser(actor);
       notifyUserTelegram(
         actor.id,
-        `Ethio-Escrow Alert: External transfer of ${extData.amount} ${extData.currency} (${withdrawal.netAmount} net after ${withdrawal.feeAmount} total fee incl. ${withdrawal.networkFeeAmount ?? 0} gas) to ${dest.appName} (${dest.maskedAddress}) submitted. Status: Pending operator payout (may be delayed up to 48 hours).`
+        `Ethio-Escrow Alert: Withdrawal of ${extData.amount} ${extData.currency} (${withdrawal.netAmount} received after ${withdrawal.feeAmount} total fee incl. ${withdrawal.networkFeeAmount ?? 0} gas) to ${finalDest.appName} (${finalDest.maskedAddress}) submitted. It may take up to 48 hours for safety review and payout.`
       );
       notifyAdminTelegram(
-        `PENDING EXTERNAL PAYOUT (${withdrawal.id}): ${actor.fullName} sent ${withdrawal.netAmount} ${extData.currency} net (${withdrawal.grossAmount} gross; service ${withdrawal.serviceFeeAmount ?? 0} + gas ${withdrawal.networkFeeAmount ?? 0}) to ${dest.appName} (${dest.network}) ${dest.address}${dest.memoTag ? ` Memo: ${dest.memoTag}` : ''}. Open Admin → Mark Paid after broadcasting.`
+        `PENDING EXTERNAL PAYOUT (${withdrawal.id}): ${actor.fullName} withdrew ${withdrawal.netAmount} ${extData.currency} net (${withdrawal.grossAmount} gross; service ${withdrawal.serviceFeeAmount ?? 0} + gas ${withdrawal.networkFeeAmount ?? 0}) to ${finalDest.appName} (${finalDest.network}) ${finalDest.address}${finalDest.memoTag ? ` Memo: ${finalDest.memoTag}` : ''}. Open Admin → Mark Paid after broadcasting.`
       );
 
       return res.status(201).json({
         transfer,
         withdrawal,
         transfers: listCryptoTransfers(actor.id),
+        linkedDestinations: savedDestinations || listLinkedDestinations(actor.id),
         claimableBalances: getClaimableBalances(actor.id),
       });
     } catch (err) {
       const code = err instanceof Error ? err.message : '';
       if (code === 'INSUFFICIENT_BALANCE') {
-        return res.status(400).json({ error: 'Insufficient balance in your Ethio-Escrow vault.' });
+        return res.status(400).json({ error: 'You do not have enough available balance for this amount.' });
       }
       if (code === 'BELOW_MINIMUM' || code === 'AMOUNT_TOO_SMALL') {
-        return res.status(400).json({ error: 'Transfer amount is too small for this network fee and minimum withdrawal.' });
+        return res.status(400).json({ error: 'Amount is too small after the app fee and network gas fee.' });
       }
-      return res.status(500).json({ error: 'Unable to execute transfer.' });
+      if (code === 'STATE_CONFLICT') {
+        return res.status(409).json({ error: 'Your balance updated at the same moment. Please try again.' });
+      }
+      if (code === 'DATABASE_WRITE_FAILED') {
+        return res.status(503).json({ error: 'Temporary database issue. Nothing was deducted — please try again.' });
+      }
+      return res.status(500).json({ error: 'Unable to send your withdrawal right now. Please try again.' });
     }
   }
 );
@@ -4073,9 +4190,8 @@ function buildDepositQrPayload(
   memo: string,
   expectedAmount?: number
 ): string {
-  if (network === 'TRON_TRC20') {
-    return `tron:${depositAddress}`;
-  }
+  // Exchange QR scanners (Binance, Bybit, OKX, KuCoin, MEXC, Bitget) expect the plain raw address
+  // for TRON and EVM chains; URI prefixes like "ethereum:" or "tron:" often fail to scan.
   if (network === 'BITCOIN') {
     return expectedAmount ? `bitcoin:${depositAddress}?amount=${expectedAmount}` : `bitcoin:${depositAddress}`;
   }
@@ -4085,7 +4201,7 @@ function buildDepositQrPayload(
   if (network === 'TON') {
     return `ton://transfer/${depositAddress}?text=${encodeURIComponent(memo)}`;
   }
-  return `ethereum:${depositAddress}`;
+  return depositAddress;
 }
 
 apiRouter.post(
@@ -4127,12 +4243,25 @@ apiRouter.post(
         error: `${currency} is not supported for automated deposit verification on ${network}. Supported assets: ${verifiableAssets.join(', ')}.`,
       });
     }
-    const activePending = listDepositIntents(actor.id).filter(
+    const allIntents = listDepositIntents(actor.id);
+    const activePending = allIntents.filter(
       (i) => i.status === 'AWAITING_TX' && (!i.expiresAt || Date.parse(i.expiresAt) > Date.now())
     );
+    // Double-tap / repeat-click protection: reuse an existing fresh matching deposit instruction
+    const reusable = activePending.find(
+      (i) =>
+        i.sourceAppId === sourceAppId &&
+        i.network === network &&
+        i.currency === currency &&
+        i.depositAddress === depositAddress &&
+        (i.expectedAmount ?? null) === (expectedAmount ?? null)
+    );
+    if (reusable) {
+      return res.status(200).json({ intent: reusable, depositIntents: allIntents, reused: true });
+    }
     if (activePending.length >= 10) {
       return res.status(429).json({
-        error: 'You already have 10 active deposit instructions waiting. Select one of them below or wait for unused ones to expire.',
+        error: 'You already have 10 open deposit instructions waiting. Tap Open on one of them below, or wait for old ones to expire.',
       });
     }
     const depositMemo = 'EE-DEP-' + crypto.randomBytes(4).toString('hex').toUpperCase();
@@ -4173,7 +4302,7 @@ apiRouter.post(
   async (req: AuthedRequest, res: Response) => {
     const parsed = ConfirmDepositIntentSchema.safeParse(req.body);
     if (!parsed.success) {
-      return res.status(400).json({ error: 'Provide intent ID and a valid blockchain transaction hash (TXID).' });
+      return res.status(400).json({ error: 'Please paste your full transaction ID from your wallet or exchange.' });
     }
     const actor = findUserById(req.user!.userId);
     if (!actor) return res.status(404).json({ error: 'User not found.' });
@@ -4181,15 +4310,15 @@ apiRouter.post(
     const { intentId, txHash, amount, verificationMethod } = parsed.data;
     const intent = findDepositIntent(actor.id, intentId);
     if (!intent) {
-      return res.status(404).json({ error: 'Deposit instruction not found.' });
+      return res.status(404).json({ error: 'That deposit screen could not be found. Please start a fresh deposit.' });
     }
     if (intent.status === 'CREDITED') {
-      return res.status(409).json({ error: 'This deposit instruction has already been credited.' });
+      return res.status(409).json({ error: 'Good news — this deposit was already added to your balance!' });
     }
     const expiresMs = intent.expiresAt ? Date.parse(intent.expiresAt) : NaN;
     if (intent.status === 'EXPIRED' || (Number.isFinite(expiresMs) && expiresMs < Date.now())) {
       return res.status(400).json({
-        error: 'This deposit instruction has expired (over 24 hours old). Generate a fresh deposit instruction before sending funds. If you already sent funds, contact Admin with your TXID.',
+        error: 'This deposit address expired (over 24 hours old). Please make a new one before sending money. If you already sent money, message support with your transaction ID and we will help you.',
       });
     }
 
@@ -4197,30 +4326,38 @@ apiRouter.post(
     const liveDepositAddress = getPlatformDepositAddress(intent.network);
     if (!liveDepositAddress || liveDepositAddress !== intent.depositAddress) {
       return res.status(503).json({
-        error: 'This deposit address is no longer active or not backed by a live treasury wallet. Contact Admin before sending funds.',
+        error: 'This deposit address is paused right now. Please pick a live network before sending any money.',
       });
     }
 
     // Block unverified self-crediting via internal exchange withdrawal IDs
     if (verificationMethod === 'EXCHANGE_WITHDRAWAL_RECEIPT') {
       return res.status(400).json({
-        error: 'Internal exchange withdrawal IDs cannot auto-credit balances. Paste the real blockchain transaction hash (TXID) from your wallet/exchange withdrawal receipt so we can verify it on-chain.',
+        error: 'Order numbers cannot add money automatically. Please paste your real transaction ID from your withdrawal details.',
       });
     }
 
-    const cleanTx = extractTxHashFromInput(txHash);
-    if (isDepositTxHashUsedGlobally(cleanTx)) {
-      return res.status(409).json({ error: 'This transaction hash has already been credited.' });
-    }
-
-    const createdMs = Date.parse(intent.createdAt);
-    const minTimestampMs = Number.isFinite(createdMs) ? createdMs : undefined;
+    const rawExtracted = extractTxHashFromInput(txHash);
     const isEvmIntent =
       intent.network === 'POLYGON' ||
       intent.network === 'ARBITRUM' ||
       intent.network === 'BASE' ||
       intent.network === 'BSC' ||
       intent.network === 'ETHEREUM';
+    // Forgiving normalization: add missing "0x" for EVM 64-hex hashes, strip extra "0x" for TRON 64-hex hashes
+    const cleanTx =
+      isEvmIntent && /^[a-fA-F0-9]{64}$/.test(rawExtracted)
+        ? `0x${rawExtracted}`
+        : intent.network === 'TRON_TRC20' && /^0x[a-fA-F0-9]{64}$/i.test(rawExtracted)
+        ? rawExtracted.slice(2)
+        : rawExtracted;
+
+    if (isDepositTxHashUsedGlobally(cleanTx)) {
+      return res.status(409).json({ error: 'This transaction ID has already been used and added before.' });
+    }
+
+    const createdMs = Date.parse(intent.createdAt);
+    const minTimestampMs = Number.isFinite(createdMs) ? createdMs : undefined;
 
     let verifiedAmount = 0;
     let verifiedTxHash = cleanTx;
@@ -4240,7 +4377,7 @@ apiRouter.post(
       } else if (isEvmIntent) {
         if (!/^0x[a-fA-F0-9]{64}$/.test(cleanTx)) {
           return res.status(400).json({
-            error: `On-chain verification on ${intent.network} requires a 66-character 0x transaction hash.`,
+            error: `That does not look like a complete transaction ID for ${intent.network.replace(/_/g, ' ')}. Open your wallet's History, tap the payment you sent, and copy the long transaction ID (or link).`,
           });
         }
         const resEvm = await verifyEvmDepositTx({
@@ -4255,22 +4392,24 @@ apiRouter.post(
         explorerTxUrl = resEvm.explorerTxUrl;
       } else {
         return res.status(503).json({
-          error: `Automated on-chain verification is not enabled for ${intent.network} yet.`,
+          error: `Automatic payment checking is not turned on for ${intent.network.replace(/_/g, ' ')} yet. Please pick a live network.`,
         });
       }
     } catch (err) {
       const code = err instanceof Error ? err.message : '';
       if (code === 'INVALID_TRON_TX_HASH') {
-        return res.status(400).json({ error: 'TRON TRC-20 transaction hash (TXID) must be 64 hex characters.' });
+        return res.status(400).json({
+          error: 'That does not look like a complete TRON transaction ID. Open your wallet History, tap the payment you sent, and copy the long transaction ID (or Tronscan link).',
+        });
       }
       if (code === 'TX_TOO_OLD') {
         return res.status(400).json({
-          error: 'This transaction was confirmed before this deposit instruction was created. Generate a fresh instruction before sending — old transactions cannot be replayed.',
+          error: 'That payment happened before you opened this deposit screen. Please make a fresh deposit address first, then send your payment.',
         });
       }
       if (code === 'TX_INDEXING') {
         return res.status(409).json({
-          error: 'Transaction is confirmed on TRON, but TronGrid is still indexing the token transfer event. Wait 20–30 seconds and click Verify again.',
+          error: 'We see your payment on TRON! It just needs 20–30 more seconds to finish syncing. Wait a moment and tap Check My Payment again.',
         });
       }
       if (code === 'TX_NOT_FOUND' || code === 'RECIPIENT_MISMATCH') {
@@ -4282,34 +4421,42 @@ apiRouter.post(
           }).catch(() => null);
           if (otherChain) {
             return res.status(400).json({
-              error: `Wrong network detected: we found your ${intent.currency} transfer on ${otherChain.label}, NOT ${intent.network}. Do not resend — contact Admin with TXID ${cleanTx} to credit it manually.`,
+              error: `Don't worry — we found your ${intent.currency} payment on ${otherChain.label} instead of ${intent.network.replace(/_/g, ' ')}. Please DO NOT send again. Message support with your transaction ID (${cleanTx}) and we will add it for you.`,
               detectedNetwork: otherChain.network,
               explorerTxUrl: otherChain.explorerTxUrl,
             });
           }
         }
         if (code === 'TX_NOT_FOUND') {
-          return res.status(404).json({ error: 'Transaction not found on the blockchain yet. Wait 1–2 minutes for confirmation and try again.' });
+          return res.status(404).json({
+            error: 'Your payment is not showing up yet — this is normal right after sending. Wait 1–2 minutes and tap Check My Payment again.',
+          });
         }
         return res.status(400).json({
-          error: `Transaction did not send ${intent.currency} on ${intent.network} to the exact deposit address shown on this instruction.`,
+          error: `We checked that transaction ID, and it did not send ${intent.currency} on ${intent.network.replace(/_/g, ' ')} to the deposit address shown above. Double-check you copied the right payment.`,
         });
       }
       if (code === 'TX_REVERTED') {
-        return res.status(400).json({ error: 'That blockchain transaction failed/reverted and cannot be credited.' });
+        return res.status(400).json({
+          error: 'That payment failed inside your wallet app and never left. Nothing was charged from us — please check your wallet and try sending again.',
+        });
       }
       if (code === 'UNSUPPORTED_TOKEN') {
-        return res.status(400).json({ error: `${intent.currency} is not supported for automatic verification on ${intent.network}.` });
+        return res.status(400).json({
+          error: `${intent.currency} cannot be checked automatically on ${intent.network.replace(/_/g, ' ')}. Please pick one of the supported coins.`,
+        });
       }
-      return res.status(502).json({ error: 'Unable to reach the blockchain verifier right now. Try again in a moment.' });
+      return res.status(502).json({
+        error: 'The network checker is briefly busy. Your money is safe — wait a few seconds and tap Check My Payment again.',
+      });
     }
 
     if (!Number.isFinite(verifiedAmount) || verifiedAmount <= 0) {
-      return res.status(400).json({ error: 'Verified on-chain deposit amount was zero.' });
+      return res.status(400).json({ error: 'We checked that payment, and the amount received was 0.' });
     }
     if (amount !== undefined && amount > verifiedAmount + 0.01) {
       return res.status(400).json({
-        error: `Entered amount (${amount} ${intent.currency}) exceeds the real on-chain transfer (${verifiedAmount} ${intent.currency}).`,
+        error: `The amount you typed (${amount} ${intent.currency}) is higher than what arrived (${verifiedAmount} ${intent.currency}). You can leave the amount box empty and we will read the exact amount automatically.`,
       });
     }
 
@@ -4323,7 +4470,7 @@ apiRouter.post(
       });
       notifyUserTelegram(
         actor.id,
-        `Ethio-Escrow Deposit Verified: +${verifiedAmount} ${intent.currency} on ${intent.network} credited to your available balance.\nTX: ${explorerTxUrl || verifiedTxHash}`
+        `Ethio-Escrow Deposit Verified: +${verifiedAmount} ${intent.currency} on ${intent.network} added to your balance (0% fee).\nLink: ${explorerTxUrl || verifiedTxHash}`
       );
       notifyAdminTelegram(
         `VERIFIED DEPOSIT (${intent.id}): ${actor.fullName} deposited +${verifiedAmount} ${intent.currency} on ${intent.network}.\nTX: ${explorerTxUrl || verifiedTxHash}`
@@ -4340,18 +4487,18 @@ apiRouter.post(
     } catch (err) {
       const code = err instanceof Error ? err.message : '';
       if (code === 'DUPLICATE_TX_HASH') {
-        return res.status(409).json({ error: 'Transaction hash has already been used.' });
+        return res.status(409).json({ error: 'This transaction ID has already been used.' });
       }
       if (code === 'ALREADY_CREDITED') {
-        return res.status(409).json({ error: 'This deposit instruction has already been credited.' });
+        return res.status(409).json({ error: 'Good news — this deposit was already added to your balance!' });
       }
       if (code === 'STATE_CONFLICT') {
-        return res.status(409).json({ error: 'Another update just finished at the same moment. Refresh to check your deposit status before retrying.' });
+        return res.status(409).json({ error: 'Another update just finished at the same moment. Refresh to check your balance before trying again.' });
       }
       if (code === 'DATABASE_WRITE_FAILED') {
-        return res.status(503).json({ error: 'Database is temporarily busy. Your deposit was not lost—please click Verify again in a moment.' });
+        return res.status(503).json({ error: 'Our server is briefly busy. Your money was NOT lost — tap Check My Payment again in a few seconds.' });
       }
-      return res.status(500).json({ error: 'Unable to credit external deposit.' });
+      return res.status(500).json({ error: 'We could not finish adding your deposit right now. Please try again in a moment.' });
     }
   }
 );

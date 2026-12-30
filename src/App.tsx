@@ -98,6 +98,28 @@ function readCachedPublicSnapshot(): {
   }
 }
 
+type ThemeMode = 'light' | 'dark' | 'system';
+const THEME_STORAGE_KEY = 'ethio-escrow-theme-v1';
+const HIDE_BALANCES_KEY = 'ethio-escrow-hide-balances-v1';
+
+function readStoredTheme(): ThemeMode {
+  try {
+    const raw = localStorage.getItem(THEME_STORAGE_KEY);
+    if (raw === 'light' || raw === 'dark' || raw === 'system') return raw;
+  } catch {
+    // ignore storage errors
+  }
+  return 'light';
+}
+
+function readStoredHideBalances(): boolean {
+  try {
+    return localStorage.getItem(HIDE_BALANCES_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
 export default function App() {
   const cached = React.useMemo(() => readCachedPublicSnapshot(), []);
   const initialSession = React.useMemo(() => readPersistedSessionSync(), []);
@@ -108,7 +130,13 @@ export default function App() {
     view: 'receive',
     seq: 0,
   });
-  const [darkMode, setDarkMode] = useState(false);
+  const [themeMode, setThemeMode] = useState<ThemeMode>(() => readStoredTheme());
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return false;
+    return window.matchMedia('(prefers-color-scheme: dark)').matches;
+  });
+  const darkMode = themeMode === 'dark' || (themeMode === 'system' && systemPrefersDark);
+  const [hideBalances, setHideBalances] = useState<boolean>(() => readStoredHideBalances());
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [legalModalOpen, setLegalModalOpen] = useState(false);
   const [legalInitialTab, setLegalInitialTab] = useState<LegalSectionTab>('privacy');
@@ -139,8 +167,40 @@ export default function App() {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
 
   useEffect(() => {
+    if (typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = (e: MediaQueryListEvent) => setSystemPrefersDark(e.matches);
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, []);
+
+  useEffect(() => {
     document.documentElement.classList.toggle('dark', darkMode);
-  }, [darkMode]);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, themeMode);
+    } catch {
+      // ignore storage errors
+    }
+  }, [darkMode, themeMode]);
+
+  const handleToggleHideBalances = useCallback(() => {
+    setHideBalances((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(HIDE_BALANCES_KEY, next ? '1' : '0');
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleQuickTheme = useCallback(() => {
+    setThemeMode((prev) => {
+      const currentlyDark = prev === 'dark' || (prev === 'system' && systemPrefersDark);
+      return currentlyDark ? 'light' : 'dark';
+    });
+  }, [systemPrefersDark]);
 
   // Request persistent storage & restore session from IndexedDB if Android ever cleared localStorage
   useEffect(() => {
@@ -404,7 +464,7 @@ export default function App() {
         isInstallable={isInstallable}
         isIOS={isIOS}
         darkMode={darkMode}
-        onToggleDarkMode={() => setDarkMode((d) => !d)}
+        onToggleDarkMode={handleToggleQuickTheme}
         onInstall={install}
       />
     );
@@ -479,7 +539,7 @@ export default function App() {
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setDarkMode((d) => !d)}
+              onClick={handleToggleQuickTheme}
               aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
               className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800 whitespace-nowrap"
             >
@@ -619,6 +679,8 @@ export default function App() {
                 paymentConfig={paymentConfig}
                 claimableBalances={claimableBalances}
                 balanceBreakdown={balanceBreakdown}
+                hideBalances={hideBalances}
+                onToggleHideBalances={handleToggleHideBalances}
                 onRequireAuth={() => setAuthModalOpen(true)}
                 onOrderCreated={handleOrderCreated}
                 onOfferCreated={(offer, breakdown, balances) => {
@@ -643,6 +705,7 @@ export default function App() {
                 user={user}
                 token={token}
                 paymentConfig={paymentConfig}
+                claimableBalances={claimableBalances}
                 onRequireAuth={() => setAuthModalOpen(true)}
                 onEscrowCreated={handleOrderCreated}
               />
@@ -653,6 +716,9 @@ export default function App() {
                 token={token}
                 counterparties={counterparties}
                 claimableBalances={claimableBalances}
+                balanceBreakdown={balanceBreakdown}
+                hideBalances={hideBalances}
+                onToggleHideBalances={handleToggleHideBalances}
                 paymentConfig={paymentConfig}
                 withdrawals={withdrawals}
                 initialSubView={walletSubView.view}
@@ -840,6 +906,8 @@ export default function App() {
             isInstalledApp={isInstalled}
             isInstallable={isInstallable}
             allowSandboxDemo={Boolean(paymentConfig?.allowSandboxDemo)}
+            themeMode={themeMode}
+            onChangeThemeMode={setThemeMode}
             onAuthenticated={handleAuthenticated}
             onSignOut={handleSignOut}
             onOpenAccountDeletion={() => openLegal('delete')}

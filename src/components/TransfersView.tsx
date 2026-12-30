@@ -8,6 +8,8 @@ import {
   Camera,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ClipboardPaste,
   Copy,
   History,
@@ -19,7 +21,12 @@ import {
   Upload,
   Wallet,
 } from 'lucide-react';
+import { BalanceHeroPanel } from './BalanceHeroPanel.tsx';
 import { escrowApi } from '../lib/api.ts';
+import {
+  getDepositNetworkRecommendation,
+  getExchangeTxidGuide,
+} from '../lib/depositGuides.ts';
 import {
   calculateExternalWithdrawalQuote,
   DEFAULT_EXTERNAL_FEE_RATE,
@@ -27,6 +34,7 @@ import {
   getNetworkGasFeeAndMin,
 } from '../lib/cryptoFees.ts';
 import {
+  detectWalletPasteMistake,
   extractCryptoPayloadFromScanOrPaste,
   extractTxHashFromInput,
   getTxExplorerUrl,
@@ -38,6 +46,7 @@ import { connectInjectedWallet } from '../lib/web3.ts';
 import {
   CRYPTO_APP_CATALOG,
   CRYPTO_NETWORK_CATALOG,
+  type BalanceBreakdown,
   type CounterpartySummary,
   type CryptoAppId,
   type CryptoTransferNetwork,
@@ -57,6 +66,9 @@ interface TransfersViewProps {
   token: string | null;
   counterparties: CounterpartySummary[];
   claimableBalances: Partial<Record<CurrencyCode, number>>;
+  balanceBreakdown?: BalanceBreakdown | null;
+  hideBalances?: boolean;
+  onToggleHideBalances?: () => void;
   paymentConfig: PaymentCapabilities | null;
   withdrawals?: WithdrawalItem[];
   initialSubView?: SubView;
@@ -77,6 +89,9 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
   token,
   counterparties = [],
   claimableBalances = {},
+  balanceBreakdown = null,
+  hideBalances = false,
+  onToggleHideBalances,
   paymentConfig,
   withdrawals = [],
   initialSubView,
@@ -102,9 +117,16 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
     paymentConfig?.externalTransferFeeRate ?? DEFAULT_EXTERNAL_FEE_RATE
   );
 
-  // Send state
+  // Send / Withdraw state
   const [sendRoute, setSendRoute] = useState<SendRouteType>('EXTERNAL_APP');
+  const [sendAddrMode, setSendAddrMode] = useState<'DIRECT' | 'SAVED'>('DIRECT');
   const [sendCurrency, setSendCurrency] = useState<CurrencyCode>('USDT');
+  const [sendNetwork, setSendNetwork] = useState<CryptoTransferNetwork>('POLYGON');
+  const [sendAppId, setSendAppId] = useState<CryptoAppId>('BINANCE');
+  const [sendDirectAddress, setSendDirectAddress] = useState('');
+  const [sendMemoTag, setSendMemoTag] = useState('');
+  const [sendSaveAddress, setSendSaveAddress] = useState(false);
+  const [sendDirectWarning, setSendDirectWarning] = useState<string | null>(null);
   const [selectedDestId, setSelectedDestId] = useState<string>('');
   const [selectedRecipientId, setSelectedRecipientId] = useState<string>('');
   const [recipientSearch, setRecipientSearch] = useState('');
@@ -136,18 +158,28 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   // Receive / Deposit state
-  const [recAppId, setRecAppId] = useState<CryptoAppId>('BYBIT');
+  const [recAppId, setRecAppId] = useState<CryptoAppId>('BINANCE');
   const [recAsset, setRecAsset] = useState<Exclude<CurrencyCode, 'ETB'>>('USDT');
-  const [recNetwork, setRecNetwork] = useState<CryptoTransferNetwork>('TRON_TRC20');
+  const [recNetwork, setRecNetwork] = useState<CryptoTransferNetwork>('POLYGON');
   const [recExpectedAmount, setRecExpectedAmount] = useState('');
   const [activeIntent, setActiveIntent] = useState<DepositIntentRecord | null>(null);
   const [depositQrDataUrl, setDepositQrDataUrl] = useState<string>('');
   const [copiedField, setCopiedField] = useState<'addr' | 'memo' | null>(null);
   const [confirmTxHash, setConfirmTxHash] = useState('');
   const [confirmAmountInput, setConfirmAmountInput] = useState('');
+  const [showOptionalAmount, setShowOptionalAmount] = useState(false);
+  const [showTxidGuide, setShowTxidGuide] = useState(true);
   const [confirmMethod] = useState<'ONCHAIN_TX'>('ONCHAIN_TX');
   const [confirmChain, setConfirmChain] = useState<EvmChainName>('Polygon');
   const [depositBusy, setDepositBusy] = useState(false);
+  const [depositTxWarning, setDepositTxWarning] = useState<string | null>(null);
+  const depositStep2Ref = useRef<HTMLDivElement | null>(null);
+
+  const scrollToDepositStep2 = useCallback(() => {
+    setTimeout(() => {
+      depositStep2Ref.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 80);
+  }, []);
 
   useEffect(() => {
     if (paymentConfig) {
@@ -181,13 +213,18 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
       setDepositIntents(intents);
       if (Array.isArray(res.depositNetworks)) {
         setDepositNetworks(res.depositNetworks);
-        const firstLive = res.depositNetworks.find(
-          (n) => n.configured && n.autoVerifySupported && (n.supportedDepositAssets?.length ?? 0) > 0
-        );
-        if (firstLive) {
+        const liveSorted = res.depositNetworks
+          .filter((n) => n.configured && n.autoVerifySupported && (n.supportedDepositAssets?.length ?? 0) > 0)
+          .sort(
+            (a, b) =>
+              getDepositNetworkRecommendation(a.network).sortRank -
+              getDepositNetworkRecommendation(b.network).sortRank
+          );
+        const cheapestLive = liveSorted[0];
+        if (cheapestLive) {
           setRecNetwork((curr) => {
             const currObj = res.depositNetworks?.find((n) => n.network === curr);
-            const targetNet = currObj?.configured && currObj?.autoVerifySupported ? currObj : firstLive;
+            const targetNet = currObj?.configured && currObj?.autoVerifySupported ? currObj : cheapestLive;
             if (targetNet.supportedDepositAssets?.length) {
               setRecAsset((currAsset) =>
                 targetNet.supportedDepositAssets!.includes(currAsset)
@@ -369,11 +406,23 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
     }
   }, [compatibleLinkNetworks, linkNetwork]);
 
-  // Ensure selected network matches asset for Receive form
-  const compatibleReceiveNetworks = useMemo(
-    () => CRYPTO_NETWORK_CATALOG.filter((n) => n.supportedAssets.includes(recAsset)),
-    [recAsset]
-  );
+  // Ensure selected network matches asset for Receive form — always rank live + lowest-fee networks first
+  const compatibleReceiveNetworks = useMemo(() => {
+    const filtered = CRYPTO_NETWORK_CATALOG.filter((n) => n.supportedAssets.includes(recAsset));
+    return [...filtered].sort((a, b) => {
+      if (depositNetworks.length > 0) {
+        const aStatus = depositNetworks.find((d) => d.network === a.id);
+        const bStatus = depositNetworks.find((d) => d.network === b.id);
+        const aLive = Boolean(aStatus?.configured && aStatus?.autoVerifySupported);
+        const bLive = Boolean(bStatus?.configured && bStatus?.autoVerifySupported);
+        if (aLive !== bLive) return aLive ? -1 : 1;
+      }
+      return (
+        getDepositNetworkRecommendation(a.id).sortRank -
+        getDepositNetworkRecommendation(b.id).sortRank
+      );
+    });
+  }, [recAsset, depositNetworks]);
 
   useEffect(() => {
     if (!compatibleReceiveNetworks.some((n) => n.id === recNetwork) && compatibleReceiveNetworks[0]) {
@@ -403,6 +452,110 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
     () => linkedDestinations.find((d) => d.id === selectedDestId) || null,
     [linkedDestinations, selectedDestId]
   );
+
+  // Compatible networks for Withdraw — always ranked cheapest gas fee first
+  const compatibleWithdrawNetworks = useMemo(() => {
+    const asset: Exclude<CurrencyCode, 'ETB'> =
+      sendCurrency === 'ETB' ? 'USDT' : sendCurrency;
+    const filtered = CRYPTO_NETWORK_CATALOG.filter((n) => n.supportedAssets.includes(asset));
+    return [...filtered].sort(
+      (a, b) =>
+        getDepositNetworkRecommendation(a.id).sortRank -
+        getDepositNetworkRecommendation(b.id).sortRank
+    );
+  }, [sendCurrency]);
+
+  useEffect(() => {
+    if (
+      !compatibleWithdrawNetworks.some((n) => n.id === sendNetwork) &&
+      compatibleWithdrawNetworks[0]
+    ) {
+      setSendNetwork(compatibleWithdrawNetworks[0].id);
+    }
+  }, [compatibleWithdrawNetworks, sendNetwork]);
+
+  // If user switches to SAVED mode when no saved address exists, stay cleanly in DIRECT mode
+  useEffect(() => {
+    if (sendAddrMode === 'SAVED' && matchingSendDestinations.length === 0) {
+      setSendAddrMode('DIRECT');
+    }
+  }, [sendAddrMode, matchingSendDestinations.length]);
+
+  // Live plain-English safety validation for direct typed/pasted withdrawal address
+  const directWithdrawCheck = useMemo(() => {
+    const raw = sendDirectAddress.trim();
+    if (!raw) return null;
+    const mistake = detectWalletPasteMistake(raw);
+    if (mistake) {
+      return {
+        valid: false as const,
+        fatal: mistake.kind === 'SEED_PHRASE' || mistake.kind === 'TX_OR_PRIVATE_KEY',
+        reason: mistake.message,
+        normalizedAddress: undefined as string | undefined,
+      };
+    }
+    const extracted = extractCryptoPayloadFromScanOrPaste(raw);
+    const candidate = extracted?.address || raw;
+    const res = validateAndNormalizeCryptoAddress(candidate, sendNetwork);
+    return {
+      valid: res.valid,
+      fatal: false,
+      reason: res.valid
+        ? undefined
+        : res.reason || 'This does not look like a valid address for the chosen network.',
+      normalizedAddress: res.normalizedAddress,
+      extractedMemo: extracted?.memoTag,
+    };
+  }, [sendDirectAddress, sendNetwork]);
+
+  const applyWithdrawAddressInput = useCallback(
+    (rawVal: string) => {
+      setSendDirectWarning(null);
+      setError(null);
+      const trimmed = rawVal.trim();
+      if (!trimmed) {
+        setSendDirectAddress('');
+        return;
+      }
+      const mistake = detectWalletPasteMistake(trimmed);
+      if (mistake && (mistake.kind === 'SEED_PHRASE' || mistake.kind === 'TX_OR_PRIVATE_KEY')) {
+        // Clear dangerous secret/wrong-type pastes immediately so they are never submitted or left visible
+        setSendDirectAddress('');
+        setSendDirectWarning(mistake.message);
+        return;
+      }
+      const extracted = extractCryptoPayloadFromScanOrPaste(trimmed);
+      if (extracted) {
+        const asset: Exclude<CurrencyCode, 'ETB'> =
+          sendCurrency === 'ETB' ? 'USDT' : sendCurrency;
+        if (extracted.detectedNetwork && isAssetCompatibleWithNetwork(asset, extracted.detectedNetwork)) {
+          setSendNetwork(extracted.detectedNetwork);
+        }
+        if (extracted.memoTag && !sendMemoTag) {
+          setSendMemoTag(extracted.memoTag);
+        }
+        setSendDirectAddress(extracted.address);
+      } else {
+        setSendDirectAddress(rawVal);
+      }
+    },
+    [sendCurrency, sendMemoTag]
+  );
+
+  const handlePasteWithdrawAddress = async () => {
+    setError(null);
+    setSendDirectWarning(null);
+    try {
+      const clip = await navigator.clipboard?.readText();
+      if (!clip || !clip.trim()) {
+        setError('Your clipboard is empty. Copy your wallet Receive address first, then tap Paste.');
+        return;
+      }
+      applyWithdrawAddressInput(clip);
+    } catch {
+      setError('Long-press inside the address box and tap Paste to drop your wallet address.');
+    }
+  };
 
   const filteredRecipients = useMemo(() => {
     const q = recipientSearch.trim().toLowerCase();
@@ -651,24 +804,55 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
     if (!token) return;
     const gross = Number(sendAmountInput);
     if (!Number.isFinite(gross) || gross <= 0) {
-      setError('Enter a valid amount greater than 0.');
+      setError('Please enter an amount greater than 0.');
       return;
+    }
+
+    if (sendRoute === 'EXTERNAL_APP' && sendAddrMode === 'DIRECT') {
+      if (!sendDirectAddress.trim()) {
+        setError('Please type or paste the wallet address where you want your money sent.');
+        return;
+      }
+      if (!directWithdrawCheck?.valid) {
+        setError(
+          directWithdrawCheck?.reason ||
+            'Please check your wallet address and make sure it matches the network you picked.'
+        );
+        return;
+      }
     }
 
     setSending(true);
     setError(null);
     setNotice(null);
+    setSendDirectWarning(null);
     try {
       const res =
         sendRoute === 'EXTERNAL_APP'
-          ? await escrowApi.sendCryptoTransfer(token, {
-              routeType: 'EXTERNAL_APP',
-              linkedDestinationId: selectedDestId,
-              currency: sendCurrency as Exclude<CurrencyCode, 'ETB'>,
-              amount: gross,
-              confirmReceiverOwnership: true,
-              securityPin: securityPin || undefined,
-            })
+          ? await escrowApi.sendCryptoTransfer(
+              token,
+              sendAddrMode === 'SAVED' && selectedDestId
+                ? {
+                    routeType: 'EXTERNAL_APP',
+                    linkedDestinationId: selectedDestId,
+                    currency: sendCurrency as Exclude<CurrencyCode, 'ETB'>,
+                    amount: gross,
+                    confirmReceiverOwnership: true,
+                    securityPin: securityPin || undefined,
+                  }
+                : {
+                    routeType: 'EXTERNAL_APP',
+                    directAddress: directWithdrawCheck?.normalizedAddress || sendDirectAddress.trim(),
+                    network: sendNetwork,
+                    appId: sendAppId,
+                    memoTag: sendMemoTag.trim() || undefined,
+                    saveAddress: sendSaveAddress,
+                    currency: sendCurrency as Exclude<CurrencyCode, 'ETB'>,
+                    amount: gross,
+                    confirmReceiverOwnership: true,
+                    securityPin: securityPin || undefined,
+                  }
+            )
           : await escrowApi.sendCryptoTransfer(token, {
               routeType: 'INTERNAL_USER',
               recipientUserId: selectedRecipientId,
@@ -678,17 +862,23 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
             });
 
       setTransfers(res.transfers);
+      if (Array.isArray(res.linkedDestinations)) {
+        setLinkedDestinations(res.linkedDestinations);
+      }
       onBalancesUpdated(res.claimableBalances, res.withdrawal);
       setSendAmountInput('');
+      setSendDirectAddress('');
+      setSendMemoTag('');
+      setSendSaveAddress(false);
       setConfirmOwnership(false);
       setSecurityPin('');
       setNotice(
         sendRoute === 'EXTERNAL_APP'
-          ? `Submitted withdrawal of ${res.transfer.netAmount} ${res.transfer.currency} net to ${res.transfer.appName} (${Number((res.transfer.feeRate * 100).toFixed(2))}% external fee${res.transfer.networkFeeAmount ? ` + ${res.transfer.networkFeeAmount} ${res.transfer.currency} gas` : ''} applied). External transactions may be delayed up to 48 hours for security review and processing. Ref: ${res.transfer.txReference}`
-          : `Transferred ${res.transfer.netAmount} ${res.transfer.currency} to ${res.transfer.recipientUserName} (${Number((res.transfer.feeRate * 100).toFixed(2))}% in-app fee applied). Ref: ${res.transfer.txReference}`
+          ? `Withdrawal sent! You will receive ${res.transfer.netAmount} ${res.transfer.currency} to ${res.transfer.appName || 'your wallet'} (app fee: ${Number((res.transfer.feeRate * 100).toFixed(2))}%${res.transfer.networkFeeAmount ? ` + ${res.transfer.networkFeeAmount} ${res.transfer.currency} network fee` : ''}). We check every outside payout for safety — it may take up to 48 hours. Ref: ${res.transfer.txReference}`
+          : `Sent ${res.transfer.netAmount} ${res.transfer.currency} to ${res.transfer.recipientUserName} (${Number((res.transfer.feeRate * 100).toFixed(2))}% app fee). Ref: ${res.transfer.txReference}`
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Crypto transfer failed.');
+      setError(err instanceof Error ? err.message : 'Transfer could not be completed. Please try again.');
     } finally {
       setSending(false);
     }
@@ -700,6 +890,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
     setDepositBusy(true);
     setError(null);
     setNotice(null);
+    setDepositTxWarning(null);
     try {
       const exp = Number(recExpectedAmount);
       const res = await escrowApi.createDepositIntent(token, {
@@ -712,30 +903,125 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
       setDepositIntents(res.depositIntents);
       setConfirmTxHash('');
       setConfirmAmountInput(exp > 0 ? String(exp) : '');
-      setNotice(`Generated ${res.intent.network} deposit address for ${res.intent.sourceAppName}.`);
+      setNotice(
+        `Your ${res.intent.currency} deposit address is ready! Send on ${res.intent.network.replace(/_/g, ' ')} only (0% fee).`
+      );
+      scrollToDepositStep2();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to generate deposit address.');
+      setError(err instanceof Error ? err.message : 'Could not prepare your deposit address. Please try again.');
     } finally {
       setDepositBusy(false);
     }
   };
 
+  // Live mistake detector for the "paste your transaction ID" box
+  const depositTxCheck = useMemo(() => {
+    const raw = confirmTxHash.trim();
+    if (!raw || !activeIntent) return null;
+    const mistake = detectWalletPasteMistake(raw);
+    if (mistake && mistake.kind === 'SEED_PHRASE') {
+      return {
+        status: 'ERROR' as const,
+        message: mistake.message,
+      };
+    }
+    const extracted = extractTxHashFromInput(raw);
+    // Catch people accidentally pasting a wallet address instead of a transaction ID
+    if (
+      /^0x[a-fA-F0-9]{40}$/.test(raw) ||
+      /^T[1-9A-HJ-NP-Za-km-z]{33}$/.test(raw) ||
+      /^(?:bc1|[13])[a-zA-HJ-NP-Z0-9]{25,62}$/.test(raw) ||
+      /^(?:UQ|EQ)[A-Za-z0-9_-]{46}$/.test(raw)
+    ) {
+      return {
+        status: 'ERROR' as const,
+        message:
+          'Oops — that is a wallet address, not your transaction ID. Open your wallet History, tap the payment you sent, and copy the long transaction ID.',
+      };
+    }
+    const isEvm =
+      activeIntent.network === 'POLYGON' ||
+      activeIntent.network === 'ARBITRUM' ||
+      activeIntent.network === 'BASE' ||
+      activeIntent.network === 'BSC' ||
+      activeIntent.network === 'ETHEREUM';
+    const normalized =
+      isEvm && /^[a-fA-F0-9]{64}$/.test(extracted)
+        ? `0x${extracted}`
+        : activeIntent.network === 'TRON_TRC20' && /^0x[a-fA-F0-9]{64}$/i.test(extracted)
+        ? extracted.slice(2)
+        : extracted;
+    if (isEvm && /^0x[a-fA-F0-9]{64}$/.test(normalized)) {
+      return {
+        status: 'OK' as const,
+        normalized,
+        message: 'Looks like a real transaction ID! Tap Check My Payment below.',
+      };
+    }
+    if (activeIntent.network === 'TRON_TRC20' && /^[a-fA-F0-9]{64}$/.test(normalized)) {
+      return {
+        status: 'OK' as const,
+        normalized,
+        message: 'Looks like a real TRON transaction ID! Tap Check My Payment below.',
+      };
+    }
+    if (raw.length < 40) {
+      return {
+        status: 'WARN' as const,
+        message:
+          'That looks too short to be a transaction ID (it may be an Order ID). Copy the long code or the full link from your withdrawal details.',
+      };
+    }
+    return {
+      status: 'WARN' as const,
+      message:
+        'Could not spot a complete transaction ID inside that text yet. Make sure you copied the full ID or explorer link.',
+    };
+  }, [confirmTxHash, activeIntent]);
+
+  const applyDepositTxInput = useCallback((rawVal: string) => {
+    setDepositTxWarning(null);
+    setError(null);
+    const trimmed = rawVal.trim();
+    if (!trimmed) {
+      setConfirmTxHash('');
+      return;
+    }
+    const mistake = detectWalletPasteMistake(trimmed);
+    if (mistake && mistake.kind === 'SEED_PHRASE') {
+      // Never leave secret recovery words sitting in the input box
+      setConfirmTxHash('');
+      setDepositTxWarning(mistake.message);
+      return;
+    }
+    setConfirmTxHash(extractTxHashFromInput(trimmed));
+  }, []);
+
   const handleConfirmDeposit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!token || !activeIntent) return;
+    if (depositTxCheck?.status === 'ERROR') {
+      setError(depositTxCheck.message);
+      return;
+    }
     const rawAmt = confirmAmountInput.trim();
     const amt = rawAmt ? Number(rawAmt) : undefined;
     if (amt !== undefined && (!Number.isFinite(amt) || amt <= 0)) {
-      setError('Enter a valid positive amount, or leave blank to auto-detect from the blockchain.');
+      setError('Enter a valid amount, or leave it blank so we read the exact amount automatically.');
       return;
     }
     setDepositBusy(true);
     setError(null);
     setNotice(null);
+    setDepositTxWarning(null);
     try {
+      const cleanTx =
+        depositTxCheck && 'normalized' in depositTxCheck && depositTxCheck.normalized
+          ? depositTxCheck.normalized
+          : extractTxHashFromInput(confirmTxHash);
       const res = await escrowApi.confirmDepositIntent(token, {
         intentId: activeIntent.id,
-        txHash: extractTxHashFromInput(confirmTxHash),
+        txHash: cleanTx,
         amount: amt,
         verificationMethod: 'ONCHAIN_TX',
         evmChain: confirmChain,
@@ -747,10 +1033,10 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
       setConfirmTxHash('');
       setConfirmAmountInput('');
       setNotice(
-        `Verified on-chain and credited ${res.verifiedAmount ?? res.transfer.netAmount} ${res.transfer.currency} (0% deposit fee).`
+        `Success! We added +${res.verifiedAmount ?? res.transfer.netAmount} ${res.transfer.currency} to your balance (0% fee).`
       );
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to verify deposit on-chain.');
+      setError(err instanceof Error ? err.message : 'We could not check your payment yet. Wait 1 minute and try again.');
     } finally {
       setDepositBusy(false);
     }
@@ -760,6 +1046,21 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
     navigator.clipboard?.writeText(val).catch(() => undefined);
     setCopiedField(which);
     setTimeout(() => setCopiedField(null), 1800);
+  };
+
+  const handlePasteTxHash = async () => {
+    setError(null);
+    setDepositTxWarning(null);
+    try {
+      const clip = await navigator.clipboard?.readText();
+      if (!clip || !clip.trim()) {
+        setError('Your clipboard is empty. Copy your transaction ID (or link) from your wallet first, then tap Paste.');
+        return;
+      }
+      applyDepositTxInput(clip);
+    } catch {
+      setError('Long-press inside the box and tap Paste to drop your copied transaction ID.');
+    }
   };
 
   if (!user || !token) {
@@ -785,18 +1086,30 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
   }
 
   const grossSendNum = Number(sendAmountInput) || 0;
+  const activeWithdrawNetwork: CryptoTransferNetwork | null =
+    sendRoute === 'EXTERNAL_APP'
+      ? sendAddrMode === 'SAVED' && selectedDestination
+        ? selectedDestination.network
+        : sendNetwork
+      : null;
+  const activeWithdrawAppName =
+    sendRoute === 'EXTERNAL_APP'
+      ? sendAddrMode === 'SAVED' && selectedDestination
+        ? selectedDestination.appName
+        : CRYPTO_APP_CATALOG.find((a) => a.id === sendAppId)?.name || 'your wallet'
+      : 'Ethio-Escrow user';
   const externalQuote =
-    sendRoute === 'EXTERNAL_APP' && selectedDestination
+    sendRoute === 'EXTERNAL_APP' && activeWithdrawNetwork
       ? calculateExternalWithdrawalQuote({
           currency: sendCurrency,
-          network: selectedDestination.network,
+          network: activeWithdrawNetwork,
           grossAmount: grossSendNum,
           feeRate: externalFeeRate,
         })
       : null;
   const selectedNetworkPolicy =
-    sendRoute === 'EXTERNAL_APP' && selectedDestination
-      ? getNetworkGasFeeAndMin(selectedDestination.network, sendCurrency)
+    sendRoute === 'EXTERNAL_APP' && activeWithdrawNetwork
+      ? getNetworkGasFeeAndMin(activeWithdrawNetwork, sendCurrency)
       : null;
   const activeFeeRate = sendRoute === 'EXTERNAL_APP' ? externalFeeRate : inAppFeeRate;
   const computedServiceFee =
@@ -804,7 +1117,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
       ? (externalQuote?.serviceFeeAmount ?? Number((grossSendNum * externalFeeRate).toFixed(6)))
       : Number((grossSendNum * activeFeeRate).toFixed(6));
   const computedNetworkFee =
-    sendRoute === 'EXTERNAL_APP' ? (externalQuote?.networkFeeAmount ?? 0) : 0;
+    sendRoute === 'EXTERNAL_APP' ? (externalQuote?.networkFeeAmount ?? selectedNetworkPolicy?.gasFee ?? 0) : 0;
   const computedNet =
     sendRoute === 'EXTERNAL_APP' && externalQuote
       ? externalQuote.netAmount
@@ -813,6 +1126,14 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
     sendRoute === 'EXTERNAL_APP' && externalQuote && grossSendNum > 0 && !externalQuote.valid
   );
   const currentAssetBalance = claimableBalances[sendCurrency] ?? 0;
+  const directAddressReady =
+    sendAddrMode === 'DIRECT' && Boolean(sendDirectAddress.trim()) && Boolean(directWithdrawCheck?.valid);
+  const withdrawTargetReady =
+    sendRoute === 'INTERNAL_USER'
+      ? Boolean(selectedRecipientId)
+      : sendAddrMode === 'SAVED'
+      ? Boolean(selectedDestId)
+      : directAddressReady;
 
   return (
     <div className="space-y-6">
@@ -852,20 +1173,18 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
         </div>
       </section>
 
-      {/* Wallet Balances Bar */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-        {(['USDT', 'USDC', 'ETH', 'BTC', 'ETB'] as CurrencyCode[]).map((curr) => (
-          <div
-            key={curr}
-            className="rounded-xl border border-slate-200 bg-white p-3.5 dark:border-slate-800 dark:bg-slate-900"
-          >
-            <div className="text-xs font-medium text-slate-500 dark:text-slate-400">{curr} Balance</div>
-            <div className="mt-1 font-mono text-base font-bold text-slate-900 tabular-nums dark:text-slate-100">
-              {(claimableBalances[curr] ?? 0).toLocaleString()}
-            </div>
-          </div>
-        ))}
-      </div>
+      {/* Big, Bold Balance Hero (Funded assets prominent, zero-balance assets quiet below, hide/unhide toggle) */}
+      <BalanceHeroPanel
+        title="Available Wallet Balance"
+        subtitle="Deposit with 0% fee. We recommend low-gas networks (Base, Polygon, Arbitrum, BSC)."
+        assets={['USDT', 'USDC', 'ETH', 'BTC', 'ETB']}
+        claimableBalances={claimableBalances}
+        balanceBreakdown={balanceBreakdown}
+        hideBalances={hideBalances}
+        onToggleHideBalances={() => onToggleHideBalances?.()}
+        signedIn={Boolean(user && token)}
+        showActions={false}
+      />
 
       {error && (
         <div className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-xs font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300">
@@ -932,63 +1251,91 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
         </button>
       </div>
 
-      {/* SUBVIEW 1: SEND CRYPTO */}
+      {/* SUBVIEW 1: WITHDRAW / SEND CRYPTO — DIRECT ADDRESS + ZERO HIDDEN FEES */}
       {subView === 'send' && (
         <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
           <form
             onSubmit={handleSendSubmit}
-            className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 lg:col-span-7"
+            className="space-y-5 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6 lg:col-span-7"
           >
-            <div className="grid grid-cols-2 gap-2 rounded-lg bg-slate-100 p-1 dark:bg-slate-800">
+            <div>
+              <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
+                Withdraw or Send Money
+              </h2>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                Every fee is shown clearly before you send. Zero hidden charges.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
               <button
                 type="button"
                 onClick={() => setSendRoute('EXTERNAL_APP')}
-                className={`min-h-[40px] rounded-md px-3 text-xs font-semibold transition-colors ${
+                className={`min-h-[42px] rounded-lg px-3 text-xs font-semibold transition-colors ${
                   sendRoute === 'EXTERNAL_APP'
                     ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
                     : 'text-slate-600 dark:text-slate-400'
                 }`}
               >
-                To External Crypto App ({Number((externalFeeRate * 100).toFixed(2))}% + Gas)
+                To My Wallet / Exchange
               </button>
               <button
                 type="button"
                 onClick={() => setSendRoute('INTERNAL_USER')}
-                className={`min-h-[40px] rounded-md px-3 text-xs font-semibold transition-colors ${
+                className={`min-h-[42px] rounded-lg px-3 text-xs font-semibold transition-colors ${
                   sendRoute === 'INTERNAL_USER'
                     ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-slate-100'
                     : 'text-slate-600 dark:text-slate-400'
                 }`}
               >
-                To Ethio-Escrow User ({Number((inAppFeeRate * 100).toFixed(2))}% Fee)
+                To Another User ({Number((inAppFeeRate * 100).toFixed(2))}%)
               </button>
             </div>
 
+            {/* Coin + Amount with quick 25% / 50% / Max buttons */}
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Currency
+                  1. Pick Coin
                 </label>
                 <select
                   value={sendCurrency}
                   onChange={(e) => setSendCurrency(e.target.value as CurrencyCode)}
-                  className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs font-semibold dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-sm font-semibold text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 >
                   {(sendRoute === 'EXTERNAL_APP'
                     ? (['USDT', 'USDC', 'ETH', 'BTC'] as CurrencyCode[])
                     : (['USDT', 'USDC', 'ETH', 'BTC', 'ETB'] as CurrencyCode[])
                   ).map((c) => (
                     <option key={c} value={c}>
-                      {c} (Avail: {(claimableBalances[c] ?? 0).toLocaleString()})
+                      {c} — Available: {(claimableBalances[c] ?? 0).toLocaleString()}
                     </option>
                   ))}
                 </select>
               </div>
 
               <div>
-                <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Amount ({sendCurrency})
-                </label>
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                    2. Amount ({sendCurrency})
+                  </label>
+                  <div className="flex items-center gap-1">
+                    {([0.25, 0.5, 1] as const).map((pct) => (
+                      <button
+                        key={pct}
+                        type="button"
+                        disabled={currentAssetBalance <= 0}
+                        onClick={() => {
+                          const val = Number((currentAssetBalance * pct).toFixed(6));
+                          setSendAmountInput(val > 0 ? String(val) : '');
+                        }}
+                        className="rounded-md border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 transition-colors hover:bg-emerald-50 hover:text-emerald-800 disabled:opacity-40 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-300 dark:hover:bg-emerald-950/50 dark:hover:text-emerald-300"
+                      >
+                        {pct === 1 ? 'Max' : `${pct * 100}%`}
+                      </button>
+                    ))}
+                  </div>
+                </div>
                 <input
                   type="number"
                   step="any"
@@ -998,11 +1345,11 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                   value={sendAmountInput}
                   onChange={(e) => setSendAmountInput(e.target.value)}
                   placeholder="e.g. 50"
-                  className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-sm tabular-nums dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  className="mt-1 min-h-[44px] w-full rounded-xl border border-slate-200 bg-white px-3 font-mono text-sm tabular-nums text-slate-900 focus:border-emerald-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
                 {selectedNetworkPolicy && (
                   <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                    Min: <strong>{selectedNetworkPolicy.minWithdraw} {sendCurrency}</strong> · Gas buffer:{' '}
+                    Smallest allowed: <strong>{selectedNetworkPolicy.minWithdraw} {sendCurrency}</strong> · Network fee:{' '}
                     <strong>{selectedNetworkPolicy.gasFee} {sendCurrency}</strong>
                   </p>
                 )}
@@ -1010,47 +1357,204 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
             </div>
 
             {sendRoute === 'EXTERNAL_APP' ? (
-              <div className="space-y-3">
-                <div className="flex items-center justify-between">
-                  <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    Verified External Crypto Receiver (Zero-Typing)
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() => setSubView('link')}
-                    className="text-xs font-semibold text-emerald-700 hover:underline dark:text-emerald-400"
-                  >
-                    + Link / Scan New App
-                  </button>
-                </div>
-
-                {matchingSendDestinations.length === 0 ? (
-                  <div className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-xs text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-                    <div className="font-semibold">
-                      No verified {sendCurrency} receiver destination saved yet
-                    </div>
-                    <p className="mt-1">
-                      For your protection against address typos or sending to another person, manual address
-                      typing is disabled. Link your Bybit, MEXC, Binance, or wallet address via QR scan or Web3
-                      signature first.
-                    </p>
+              <div className="space-y-4">
+                {/* Optional mode switcher only when user has saved addresses */}
+                {matchingSendDestinations.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
                     <button
                       type="button"
-                      onClick={() => {
-                        setLinkAsset(sendCurrency as Exclude<CurrencyCode, 'ETB'>);
-                        setSubView('link');
-                      }}
-                      className="mt-3 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800"
+                      onClick={() => setSendAddrMode('DIRECT')}
+                      className={`min-h-[36px] rounded-lg border px-3 font-semibold transition-colors ${
+                        sendAddrMode === 'DIRECT'
+                          ? 'border-emerald-700 bg-emerald-50 text-emerald-900 dark:border-emerald-500 dark:bg-emerald-950/40 dark:text-emerald-200'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
+                      }`}
                     >
-                      Scan / Link {sendCurrency} Receiver Now
+                      Type / Paste Address
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSendAddrMode('SAVED')}
+                      className={`min-h-[36px] rounded-lg border px-3 font-semibold transition-colors ${
+                        sendAddrMode === 'SAVED'
+                          ? 'border-emerald-700 bg-emerald-50 text-emerald-900 dark:border-emerald-500 dark:bg-emerald-950/40 dark:text-emerald-200'
+                          : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
+                      }`}
+                    >
+                      Use Saved Address ({matchingSendDestinations.length})
                     </button>
                   </div>
+                )}
+
+                {sendAddrMode === 'DIRECT' ? (
+                  <div className="space-y-4">
+                    {/* Step 3: Network cards sorted cheapest first */}
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-medium text-slate-700 dark:text-slate-300">
+                          3. Pick Network (cheapest first)
+                        </span>
+                        <span className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                          Lower fee = you keep more
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                        {compatibleWithdrawNetworks.map((n) => {
+                          const rec = getDepositNetworkRecommendation(n.id);
+                          const pol = getNetworkGasFeeAndMin(n.id, sendCurrency);
+                          const isSelected = sendNetwork === n.id;
+                          return (
+                            <button
+                              key={n.id}
+                              type="button"
+                              onClick={() => setSendNetwork(n.id)}
+                              className={`flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5 text-left transition-colors ${
+                                isSelected
+                                  ? 'border-emerald-700 bg-emerald-50/70 dark:border-emerald-500 dark:bg-emerald-950/35'
+                                  : 'border-slate-200 bg-white hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-950/60 dark:hover:bg-slate-800/50'
+                              }`}
+                            >
+                              <div className="min-w-0">
+                                <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                                  {n.label}
+                                </div>
+                                <div
+                                  className={`text-[10px] font-medium ${
+                                    rec.tier === 'BEST' || rec.tier === 'LOW'
+                                      ? 'text-emerald-700 dark:text-emerald-400'
+                                      : rec.tier === 'HIGH'
+                                      ? 'text-red-700 dark:text-red-400'
+                                      : 'text-amber-700 dark:text-amber-400'
+                                  }`}
+                                >
+                                  {rec.tier === 'BEST'
+                                    ? 'Cheapest fee'
+                                    : rec.tier === 'LOW'
+                                    ? 'Low fee'
+                                    : rec.tier === 'HIGH'
+                                    ? 'High network fee'
+                                    : 'Higher fee'}
+                                </div>
+                              </div>
+                              <div className="shrink-0 text-right font-mono text-[11px] font-semibold tabular-nums text-slate-800 dark:text-slate-200">
+                                {pol.gasFee} {sendCurrency}
+                                <div className="text-[10px] font-normal text-slate-500 dark:text-slate-400">
+                                  gas fee
+                                </div>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    {/* Step 4: Direct Wallet Address input (type OR paste) */}
+                    <div className="space-y-2">
+                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                        4. Type or Paste Your Wallet Address
+                      </label>
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          required
+                          autoComplete="off"
+                          spellCheck={false}
+                          value={sendDirectAddress}
+                          onChange={(e) => applyWithdrawAddressInput(e.target.value)}
+                          placeholder={
+                            sendNetwork === 'TRON_TRC20'
+                              ? 'Paste T... wallet address here'
+                              : sendNetwork === 'BITCOIN'
+                              ? 'Paste bc1... / 1... / 3... address'
+                              : sendNetwork === 'SOLANA'
+                              ? 'Paste Solana wallet address'
+                              : sendNetwork === 'TON'
+                              ? 'Paste UQ... / EQ... TON address'
+                              : 'Paste 0x... wallet address here'
+                          }
+                          className="min-h-[48px] min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3.5 font-mono text-xs text-slate-900 focus:border-emerald-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                        />
+                        <button
+                          type="button"
+                          onClick={handlePasteWithdrawAddress}
+                          className="inline-flex min-h-[48px] shrink-0 items-center gap-1.5 rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+                        >
+                          <ClipboardPaste className="h-4 w-4" />
+                          Paste
+                        </button>
+                      </div>
+
+                      {sendDirectWarning && (
+                        <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300">
+                          {sendDirectWarning}
+                        </div>
+                      )}
+
+                      {sendDirectAddress.trim() && directWithdrawCheck && (
+                        directWithdrawCheck.valid ? (
+                          <div className="flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
+                            <span>
+                              Address looks good for <strong>{sendNetwork.replace(/_/g, ' ')}</strong>. Double-check the first 6 and last 4 characters.
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="flex items-start gap-1.5 text-xs font-medium text-red-700 dark:text-red-400">
+                            <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                            <span>{directWithdrawCheck.reason}</span>
+                          </div>
+                        )
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          Which app is this? (optional)
+                        </label>
+                        <select
+                          value={sendAppId}
+                          onChange={(e) => setSendAppId(e.target.value as CryptoAppId)}
+                          className="mt-1 min-h-[40px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                        >
+                          {CRYPTO_APP_CATALOG.map((app) => (
+                            <option key={app.id} value={app.id}>
+                              {app.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-slate-600 dark:text-slate-400">
+                          Memo / Tag (only if your app asks for one)
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={64}
+                          value={sendMemoTag}
+                          onChange={(e) => setSendMemoTag(e.target.value)}
+                          placeholder="Leave empty if not needed"
+                          className="mt-1 min-h-[40px] w-full rounded-xl border border-slate-200 bg-white px-3 font-mono text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                        />
+                      </div>
+                    </div>
+
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-600 dark:text-slate-400">
+                      <input
+                        type="checkbox"
+                        checked={sendSaveAddress}
+                        onChange={(e) => setSendSaveAddress(e.target.checked)}
+                        className="h-4 w-4 rounded border-slate-300 text-emerald-700"
+                      />
+                      <span>Save this address so I can pick it in 1 tap next time</span>
+                    </label>
+                  </div>
                 ) : (
-                  <>
+                  <div className="space-y-3">
                     <select
                       value={selectedDestId}
                       onChange={(e) => setSelectedDestId(e.target.value)}
-                      className="min-h-[44px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                     >
                       {matchingSendDestinations.map((d) => (
                         <option key={d.id} value={d.id}>
@@ -1060,14 +1564,14 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                     </select>
 
                     {selectedDestination && (
-                      <div className="rounded-lg border border-emerald-200 bg-emerald-50/60 p-3.5 text-xs dark:border-emerald-900/50 dark:bg-emerald-950/20">
+                      <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-3.5 text-xs dark:border-emerald-900/50 dark:bg-emerald-950/20">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <span className="font-semibold text-slate-900 dark:text-slate-100">
-                            {selectedDestination.appName} · {selectedDestination.network}
+                            {selectedDestination.appName} · {selectedDestination.network.replace(/_/g, ' ')}
                           </span>
                           <span className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
                             <ShieldCheck className="h-3.5 w-3.5" />
-                            {selectedDestination.verificationMethod.replace('_', ' ')}
+                            Saved
                           </span>
                         </div>
                         <div className="mt-1 break-all font-mono text-[11px] text-slate-700 dark:text-slate-300">
@@ -1080,48 +1584,44 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                         )}
                       </div>
                     )}
-
-                    <label className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-200 p-3 text-xs text-slate-700 dark:border-slate-800 dark:text-slate-300">
-                      <input
-                        type="checkbox"
-                        required
-                        checked={confirmOwnership}
-                        onChange={(e) => setConfirmOwnership(e.target.checked)}
-                        className="mt-0.5 h-4 w-4 rounded border-slate-300 text-emerald-700"
-                      />
-                      <span>
-                        I confirm this {selectedDestination?.appName || 'external'} ({selectedDestination?.network})
-                        receiver address is mine and matches {sendCurrency}, I accept the{' '}
-                        <strong>{Number((externalFeeRate * 100).toFixed(2))}%</strong> external fee
-                        {selectedNetworkPolicy
-                          ? ` plus the ${selectedNetworkPolicy.gasFee} ${sendCurrency} network gas fee`
-                          : ''}, and I understand external transactions may be delayed up to{' '}
-                        <strong>48 hours</strong> for security review and processing.
-                      </span>
-                    </label>
-                  </>
+                  </div>
                 )}
+
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-200 bg-slate-50/70 p-3 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-950/50 dark:text-slate-300">
+                  <input
+                    type="checkbox"
+                    required
+                    checked={confirmOwnership}
+                    onChange={(e) => setConfirmOwnership(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-emerald-700"
+                  />
+                  <span>
+                    I checked my wallet address and network (
+                    <strong>{(activeWithdrawNetwork || sendNetwork).replace(/_/g, ' ')}</strong>), I see the exact fees below, and I know outside payouts can take up to{' '}
+                    <strong>48 hours</strong> while we review them for safety.
+                  </span>
+                </label>
               </div>
             ) : (
               <div className="space-y-2.5">
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Select Verified Ethio-Escrow Recipient
+                  Pick the person you want to send to
                 </label>
                 <input
                   type="text"
                   value={recipientSearch}
                   onChange={(e) => setRecipientSearch(e.target.value)}
-                  placeholder="Filter recipient by name or role..."
-                  className="min-h-[38px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  placeholder="Search by name..."
+                  className="min-h-[40px] w-full rounded-xl border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
                 <select
                   value={selectedRecipientId}
                   onChange={(e) => setSelectedRecipientId(e.target.value)}
-                  className="min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  className="min-h-[44px] w-full rounded-xl border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 >
                   {filteredRecipients.map((r) => (
                     <option key={r.id} value={r.id}>
-                      {r.fullName} ({r.role} · KYC Tier {r.kycTier})
+                      {r.fullName} ({r.role})
                     </option>
                   ))}
                 </select>
@@ -1131,7 +1631,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
             {user.totpEnabled && (
               <div>
                 <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                  6-Digit Security PIN
+                  Your 6-Digit Security PIN
                 </label>
                 <input
                   type="password"
@@ -1140,75 +1640,80 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                   value={securityPin}
                   onChange={(e) => setSecurityPin(e.target.value)}
                   placeholder="••••••"
-                  className="mt-1 min-h-[42px] w-40 rounded-lg border border-slate-200 bg-white px-3 font-mono text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  className="mt-1 min-h-[44px] w-40 rounded-xl border border-slate-200 bg-white px-3 font-mono text-sm dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
               </div>
             )}
 
-            {/* Live Fee Breakdown */}
-            <div className="space-y-1.5 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs dark:border-slate-800 dark:bg-slate-950">
+            {/* 100% Transparent, Zero-Hidden-Fee Summary */}
+            <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 p-4 text-xs dark:border-slate-800 dark:bg-slate-950">
+              <div className="flex items-center justify-between border-b border-slate-200 pb-2 dark:border-slate-800">
+                <span className="font-semibold text-slate-900 dark:text-slate-100">
+                  Full Cost Breakdown
+                </span>
+                <span className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                  No hidden fees
+                </span>
+              </div>
               <div className="flex justify-between text-slate-600 dark:text-slate-400">
-                <span>Gross Transfer Amount</span>
+                <span>You send</span>
                 <span className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
                   {grossSendNum.toLocaleString()} {sendCurrency}
                 </span>
               </div>
               <div className="flex justify-between text-slate-600 dark:text-slate-400">
                 <span>
-                  {sendRoute === 'EXTERNAL_APP'
-                    ? `External Service Fee (${Number((externalFeeRate * 100).toFixed(2))}%)`
-                    : `In-App Transfer Service Fee (${Number((inAppFeeRate * 100).toFixed(2))}%)`}
+                  App fee ({Number((activeFeeRate * 100).toFixed(2))}%)
                 </span>
                 <span className="font-mono tabular-nums text-amber-700 dark:text-amber-400">
                   -{computedServiceFee.toLocaleString()} {sendCurrency}
                 </span>
               </div>
-              {sendRoute === 'EXTERNAL_APP' && computedNetworkFee > 0 && (
-                <div className="flex justify-between text-slate-600 dark:text-slate-400">
+              {sendRoute === 'EXTERNAL_APP' && (
+                <div className="flex justify-between gap-3 text-slate-600 dark:text-slate-400">
                   <span>
-                    Network Gas Fee ({selectedDestination?.network.replace(/_/g, ' ')})
+                    Network fee (gas) · {(activeWithdrawNetwork || sendNetwork).replace(/_/g, ' ')}
+                    <span className="block text-[10px] text-slate-500 dark:text-slate-500">
+                      Goes to the blockchain network — not a hidden fee
+                    </span>
                   </span>
-                  <span className="font-mono tabular-nums text-amber-700 dark:text-amber-400">
+                  <span className="shrink-0 font-mono tabular-nums text-amber-700 dark:text-amber-400">
                     -{computedNetworkFee.toLocaleString()} {sendCurrency}
                   </span>
                 </div>
               )}
-              <div className="flex justify-between border-t border-slate-200 pt-1.5 font-semibold text-slate-900 dark:border-slate-800 dark:text-slate-100">
-                <span>Net Delivered to Receiver</span>
-                <span className="font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+              <div className="flex items-baseline justify-between border-t border-slate-200 pt-2.5 dark:border-slate-800">
+                <span className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  You will receive
+                </span>
+                <span className="font-mono text-lg font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
                   {computedNet.toLocaleString()} {sendCurrency}
                 </span>
               </div>
-              {selectedNetworkPolicy && (
-                <p className="pt-1 text-[11px] text-slate-500 dark:text-slate-400">
-                  {selectedNetworkPolicy.gasNote}
-                </p>
-              )}
               {sendRoute === 'EXTERNAL_APP' && (
-                <p className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
-                  Processing time: External transactions may be delayed up to <strong>48 hours</strong> for security
-                  review and manual payout.
+                <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] font-medium text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200">
+                  Time to arrive: We check every outside payout to keep your account safe. Most finish faster, and it can take up to <strong>48 hours</strong>.
                 </p>
               )}
               {belowExternalMin && externalQuote?.errorMessage && (
-                <p className="rounded-md bg-red-50 px-2.5 py-1.5 text-[11px] font-medium text-red-700 dark:bg-red-950/50 dark:text-red-300">
+                <p className="rounded-lg bg-red-50 px-3 py-2 text-[11px] font-medium text-red-700 dark:bg-red-950/50 dark:text-red-300">
                   {externalQuote.errorMessage}
                 </p>
               )}
               {grossSendNum > currentAssetBalance + 1e-8 && (
-                <p className="rounded-md bg-red-50 px-2.5 py-1.5 text-[11px] font-medium text-red-700 dark:bg-red-950/50 dark:text-red-300">
-                  Insufficient balance: you have {currentAssetBalance.toLocaleString()} {sendCurrency} available.
+                <p className="rounded-lg bg-red-50 px-3 py-2 text-[11px] font-medium text-red-700 dark:bg-red-950/50 dark:text-red-300">
+                  Not enough balance: you have {currentAssetBalance.toLocaleString()} {sendCurrency} available right now.
                 </p>
               )}
             </div>
 
             {error && (
-              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
+              <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
                 {error}
               </div>
             )}
             {notice && (
-              <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
                 {notice}
               </div>
             )}
@@ -1217,382 +1722,631 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
               type="submit"
               disabled={
                 sending ||
+                grossSendNum <= 0 ||
                 belowExternalMin ||
                 grossSendNum > currentAssetBalance + 1e-8 ||
-                (sendRoute === 'EXTERNAL_APP' && (!selectedDestId || !confirmOwnership)) ||
-                (sendRoute === 'INTERNAL_USER' && !selectedRecipientId)
+                !withdrawTargetReady ||
+                (sendRoute === 'EXTERNAL_APP' && !confirmOwnership)
               }
-              className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+              className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-700 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-800 disabled:opacity-50"
             >
               <ArrowUpRight className="h-4 w-4" />
               {sending
-                ? 'Processing Verified Transfer...'
+                ? 'Sending Safely...'
                 : sendRoute === 'EXTERNAL_APP'
-                ? `Send ${sendCurrency} to External App`
-                : `Send ${sendCurrency} to User`}
+                ? `Withdraw ${grossSendNum > 0 ? `${computedNet.toLocaleString()} ` : ''}${sendCurrency} to ${activeWithdrawAppName}`
+                : `Send ${grossSendNum > 0 ? `${computedNet.toLocaleString()} ` : ''}${sendCurrency} to User`}
             </button>
           </form>
 
-          {/* Protection Rules Side Card */}
-          <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 text-xs dark:border-slate-800 dark:bg-slate-900 lg:col-span-5">
+          {/* Simple Expectations & Safety Side Card */}
+          <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-6 text-xs dark:border-slate-800 dark:bg-slate-900 lg:col-span-5">
             <div className="flex items-center gap-2 font-display text-base font-semibold text-slate-900 dark:text-slate-100">
               <Lock className="h-5 w-5 text-emerald-700 dark:text-emerald-400" />
-              Anti-Mistake Wiring Guarantees
+              What to Expect (Simple &amp; Clear)
             </div>
-            <ul className="space-y-2.5 text-slate-600 dark:text-slate-400">
+            <ul className="space-y-3 text-slate-600 dark:text-slate-400">
               <li>
-                <strong className="text-slate-900 dark:text-slate-200">Zero Manual Typing:</strong> Crypto
-                addresses cannot be typed character-by-character, eliminating swapped digits or typos.
+                <strong className="text-slate-900 dark:text-slate-200">No Hidden Fees:</strong> You always see the app fee ({Number((externalFeeRate * 100).toFixed(2))}%) and the exact blockchain network fee before you tap Send.
               </li>
               <li>
-                <strong className="text-slate-900 dark:text-slate-200">Cross-Account Ownership Guard:</strong>{' '}
-                The server checks every external receiver globally and blocks wiring to an address already
-                owned by another Ethio-Escrow user.
+                <strong className="text-slate-900 dark:text-slate-200">Save Money on Network Fees:</strong> Base, Polygon, Arbitrum, and BSC cost far less than TRON or Ethereum.
               </li>
               <li>
-                <strong className="text-slate-900 dark:text-slate-200">Network &amp; Checksum Lock:</strong>{' '}
-                Prevents sending BTC over TRC-20 or using invalid EIP-55 / Base58 / Bech32 checksums.
+                <strong className="text-slate-900 dark:text-slate-200">Type or Paste Safely:</strong> We automatically catch typos, wrong networks, secret recovery words, private keys, and transaction IDs pasted in the wrong box.
               </li>
               <li>
-                <strong className="text-slate-900 dark:text-slate-200">Transparent Dual Fee + Gas Buffer:</strong>{' '}
-                In-app trades &amp; peer transfers carry a {Number((inAppFeeRate * 100).toFixed(2))}% fee; sending out to external crypto exchanges
-                or wallets carries a {Number((externalFeeRate * 100).toFixed(2))}% fee plus a small per-network gas fee (lowest on Base &amp; Polygon).
+                <strong className="text-slate-900 dark:text-slate-200">Account Protection:</strong> You cannot accidentally send money to our deposit wallet or another user&apos;s personal wallet address.
               </li>
               <li>
-                <strong className="text-slate-900 dark:text-slate-200">Processing Window (Up to 48 Hours):</strong>{' '}
-                External withdrawals are reviewed and settled manually and may be delayed up to 48 hours before appearing on-chain.
+                <strong className="text-slate-900 dark:text-slate-200">Up to 48 Hours for Outside Payouts:</strong> Every withdrawal is double-checked for safety before it hits the blockchain. You can track it live in <strong>History</strong>.
               </li>
             </ul>
           </div>
         </div>
       )}
 
-      {/* SUBVIEW 2: RECEIVE FROM CRYPTO APP (0% FEE) */}
-      {subView === 'receive' && (
-        <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-          <form
-            onSubmit={handleCreateDepositIntent}
-            className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 lg:col-span-5"
-          >
-            <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-              01. Generate Custody Deposit Address (0% Fee)
-            </h2>
-            <div>
-              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                Sending From App / Wallet
-              </label>
-              <select
-                value={recAppId}
-                onChange={(e) => setRecAppId(e.target.value as CryptoAppId)}
-                className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-              >
-                {CRYPTO_APP_CATALOG.map((app) => (
-                  <option key={app.id} value={app.id}>
-                    {app.name} ({app.category})
-                  </option>
-                ))}
-              </select>
-            </div>
-            {(() => {
-              const liveNets = depositNetworks.filter((n) => n.configured && n.autoVerifySupported);
-              const selectedStatus = depositNetworks.find((n) => n.network === recNetwork);
-              const selectedIsLive = Boolean(selectedStatus?.configured && selectedStatus?.autoVerifySupported);
-              return (
-                <>
-                  {depositNetworks.length > 0 && liveNets.length === 0 && (
-                    <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-[11px] font-medium text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
-                      Deposits are temporarily paused while the operator activates a live receiving wallet. Please
-                      check back soon — no placeholder or unverified deposit addresses are ever shown.
-                    </div>
-                  )}
-                  <div className="grid grid-cols-2 gap-3">
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                        Asset
-                      </label>
-                      <select
-                        value={recAsset}
-                        onChange={(e) => setRecAsset(e.target.value as Exclude<CurrencyCode, 'ETB'>)}
-                        className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                      >
-                        {(['USDT', 'USDC', 'ETH', 'BTC'] as const).map((a) => {
-                          const supported = selectedStatus?.supportedDepositAssets;
-                          const verifiableOnNet =
-                            !selectedStatus || !selectedIsLive || !supported || supported.length === 0 || supported.includes(a);
-                          return (
-                            <option key={a} value={a} disabled={!verifiableOnNet}>
-                              {a}{!verifiableOnNet ? ' (Not on this network)' : ''}
-                            </option>
-                          );
-                        })}
-                      </select>
-                    </div>
-                    <div>
-                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                        Network
-                      </label>
-                      <select
-                        value={recNetwork}
-                        onChange={(e) => {
-                          const nextNet = e.target.value as CryptoTransferNetwork;
-                          setRecNetwork(nextNet);
-                          const st = depositNetworks.find((d) => d.network === nextNet);
-                          if (st?.supportedDepositAssets?.length && !st.supportedDepositAssets.includes(recAsset)) {
-                            setRecAsset(st.supportedDepositAssets[0]);
-                          }
-                        }}
-                        className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                      >
-                        {compatibleReceiveNetworks.map((n) => {
-                          const st = depositNetworks.find((d) => d.network === n.id);
-                          const live = Boolean(st?.configured && st?.autoVerifySupported);
-                          return (
-                            <option key={n.id} value={n.id}>
-                              {n.label} {depositNetworks.length > 0 ? (live ? '· LIVE' : '· PAUSED') : ''}
-                            </option>
-                          );
-                        })}
-                      </select>
-                    </div>
+      {/* SUBVIEW 2: RECEIVE / DEPOSIT CRYPTO (0% FEE · <15s GUIDED FLOW) */}
+      {subView === 'receive' && (() => {
+        const liveNets = depositNetworks.filter((n) => n.configured && n.autoVerifySupported);
+        const selectedStatus = depositNetworks.find((n) => n.network === recNetwork);
+        const selectedIsLive = Boolean(selectedStatus?.configured && selectedStatus?.autoVerifySupported);
+        const selectedRec = getDepositNetworkRecommendation(recNetwork);
+        const exchangeGuide = getExchangeTxidGuide(activeIntent?.sourceAppId || recAppId);
+        const stepNumber = !activeIntent ? 1 : confirmTxHash.trim().length >= 8 ? 3 : 2;
+        const activeRec = activeIntent ? getDepositNetworkRecommendation(activeIntent.network) : selectedRec;
+
+        return (
+          <div className="space-y-5">
+            {/* Calm 3-step visual tracker — easy for first-time users, instant to scan for pros */}
+            <div className="grid grid-cols-3 gap-2 rounded-xl border border-slate-200 bg-white p-2.5 text-xs dark:border-slate-800 dark:bg-slate-900 sm:p-3">
+              {[
+                { num: 1, label: 'Pick app & network' },
+                { num: 2, label: 'Copy address & send' },
+                { num: 3, label: 'Paste your transaction ID' },
+              ].map((st) => {
+                const isDone = stepNumber > st.num;
+                const isCurrent = stepNumber === st.num;
+                return (
+                  <div
+                    key={st.num}
+                    className={`flex items-center gap-2 rounded-lg px-2.5 py-2 transition-colors ${
+                      isCurrent
+                        ? 'bg-emerald-50 text-emerald-900 dark:bg-emerald-950/50 dark:text-emerald-200'
+                        : isDone
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    <span
+                      className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full font-mono text-[11px] font-bold ${
+                        isCurrent || isDone
+                          ? 'bg-emerald-700 text-white'
+                          : 'bg-slate-200 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                      }`}
+                    >
+                      {isDone ? <Check className="h-3.5 w-3.5" /> : st.num}
+                    </span>
+                    <span className="truncate font-medium">{st.label}</span>
                   </div>
-                  {selectedIsLive &&
-                    selectedStatus?.supportedDepositAssets &&
-                    selectedStatus.supportedDepositAssets.length > 0 &&
-                    !selectedStatus.supportedDepositAssets.includes(recAsset) && (
-                      <div className="rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-[11px] font-medium text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
-                        {recAsset} is not supported for automated deposits on {selectedStatus.label}. Choose{' '}
-                        {selectedStatus.supportedDepositAssets.join(' or ')} instead.
-                      </div>
-                    )}
-                  {depositNetworks.length > 0 && !selectedIsLive && selectedStatus && (
-                    <div className="rounded-lg border border-red-200 bg-red-50 p-2.5 text-[11px] font-medium text-red-900 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-200">
-                      {selectedStatus.label} deposits are currently paused (
-                      {!selectedStatus.configured
-                        ? `operator wallet not configured yet`
-                        : 'automated blockchain verification not enabled yet'}
-                      ). Do NOT send funds on this network.
-                    </div>
-                  )}
+                );
+              })}
+            </div>
+
+            <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+              {/* LEFT: Step 1 — Choose App, Asset & Low-Gas Network */}
+              <form
+                onSubmit={handleCreateDepositIntent}
+                className="space-y-5 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6 lg:col-span-5"
+              >
+                <div>
+                  <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
+                    1. Choose App &amp; Low-Fee Network
+                  </h2>
+                  <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                    Cheapest live networks are shown first so you keep more of your money. 0% deposit fee.
+                  </p>
+                </div>
+
+                {depositNetworks.length > 0 && liveNets.length === 0 && (
+                  <div className="rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs font-medium text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
+                    Deposits are temporarily paused while a live receiving wallet is activated. No placeholder
+                    addresses are ever shown.
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-1">
                   <div>
                     <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                      Expected Amount (Optional)
+                      Where are you sending from?
                     </label>
-                    <input
-                      type="number"
-                      step="any"
-                      min="0"
-                      value={recExpectedAmount}
-                      onChange={(e) => setRecExpectedAmount(e.target.value)}
-                      placeholder="e.g. 250"
-                      className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={
-                      depositBusy ||
-                      (depositNetworks.length > 0 && !selectedIsLive) ||
-                      Boolean(
-                        selectedIsLive &&
-                          selectedStatus?.supportedDepositAssets?.length &&
-                          !selectedStatus.supportedDepositAssets.includes(recAsset)
-                      )
-                    }
-                    className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
-                  >
-                    <QrCode className="h-4 w-4" />
-                    {depositBusy
-                      ? 'Loading...'
-                      : depositNetworks.length > 0 && !selectedIsLive
-                      ? 'Network Paused — No Live Wallet'
-                      : 'Show Real Deposit Address & QR'}
-                  </button>
-                </>
-              );
-            })()}
-          </form>
-
-          <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-6 dark:border-slate-800 dark:bg-slate-900 lg:col-span-7">
-            <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-              02. Deposit Coordinates &amp; Verification
-            </h2>
-
-            {!activeIntent ? (
-              <div className="rounded-lg bg-slate-50 p-6 text-center text-xs text-slate-500 dark:bg-slate-950 dark:text-slate-400">
-                Generate a network-matched deposit instruction on the left to view the platform custody address,
-                QR code, and reference memo.
-              </div>
-            ) : (
-              <div className="space-y-4">
-                <div className="flex flex-col items-start gap-4 rounded-lg border border-emerald-200 bg-emerald-50/50 p-4 sm:flex-row dark:border-emerald-900/50 dark:bg-emerald-950/20">
-                  {depositQrDataUrl && (
-                    <img
-                      src={depositQrDataUrl}
-                      alt="Deposit QR code"
-                      className="h-36 w-36 shrink-0 rounded-lg border border-slate-200 bg-white p-1.5"
-                    />
-                  )}
-                  <div className="min-w-0 flex-1 space-y-2 text-xs">
-                    <div className="rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-[11px] font-semibold text-red-900 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200">
-                      ONLY send {activeIntent.currency} on {activeIntent.network} to this{' '}
-                      {activeIntent.network === 'TRON_TRC20' ? 'T...' : '0x...'} address. Sending on any other network
-                      or sending the wrong coin will permanently lose your funds.
+                    <div className="mt-1.5 grid grid-cols-3 gap-1.5">
+                      {([
+                        { id: 'BINANCE', label: 'Binance' },
+                        { id: 'BYBIT', label: 'Bybit' },
+                        { id: 'OKX', label: 'OKX' },
+                        { id: 'TRUST_WALLET', label: 'Trust' },
+                        { id: 'METAMASK', label: 'MetaMask' },
+                        { id: 'OTHER_CRYPTO_APP', label: 'Other' },
+                      ] as Array<{ id: CryptoAppId; label: string }>).map((tile) => {
+                        const active = recAppId === tile.id;
+                        return (
+                          <button
+                            key={tile.id}
+                            type="button"
+                            onClick={() => setRecAppId(tile.id)}
+                            className={`min-h-[38px] rounded-lg border px-2 text-xs font-semibold transition-colors ${
+                              active
+                                ? 'border-emerald-700 bg-emerald-50 text-emerald-900 dark:border-emerald-500 dark:bg-emerald-950/50 dark:text-emerald-200'
+                                : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
+                            }`}
+                          >
+                            {tile.label}
+                          </button>
+                        );
+                      })}
                     </div>
-                    <div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Verified Platform Treasury Address ({activeIntent.network}):
-                      </div>
-                      <div className="mt-0.5 flex items-center gap-2">
-                        <code className="break-all font-mono text-xs font-semibold text-slate-900 dark:text-slate-100">
-                          {activeIntent.depositAddress}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() => copyText(activeIntent.depositAddress, 'addr')}
-                          className="shrink-0 rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
-                        >
-                          {copiedField === 'addr' ? (
-                            <Check className="inline h-3 w-3 text-emerald-600" />
-                          ) : (
-                            <Copy className="inline h-3 w-3" />
-                          )}{' '}
-                          Copy
-                        </button>
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-[11px] text-slate-500 dark:text-slate-400">
-                        Reference Memo (for your records):
-                      </div>
-                      <div className="mt-0.5 flex items-center gap-2">
-                        <code className="font-mono text-xs font-bold text-emerald-800 dark:text-emerald-300">
-                          {activeIntent.depositMemo}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() => copyText(activeIntent.depositMemo, 'memo')}
-                          className="rounded border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
-                        >
-                          {copiedField === 'memo' ? 'Copied' : 'Copy Memo'}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                <form onSubmit={handleConfirmDeposit} className="space-y-3 border-t border-slate-200 pt-4 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-600 dark:text-slate-400">
-                    After sending from {activeIntent.sourceAppName}, paste the real <strong>blockchain TXID</strong> below. Our server
-                    checks {activeIntent.network === 'TRON_TRC20' ? 'TronGrid (TRON TRC-20)' : `${activeIntent.network} RPC`}{' '}
-                    directly and credits the exact confirmed amount automatically.
-                  </div>
-                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                    <div className="sm:col-span-2">
-                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                        Blockchain Transaction Hash (TXID)
-                      </label>
-                      <input
-                        type="text"
-                        required
-                        minLength={8}
-                        value={confirmTxHash}
-                        onChange={(e) => setConfirmTxHash(e.target.value)}
-                        placeholder={
-                          activeIntent.network === 'TRON_TRC20'
-                            ? '64-character TRON TXID (no 0x prefix)'
-                            : '0x... 66-character EVM transaction hash'
-                        }
-                        className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                      />
-                    </div>
-                    <div className="sm:col-span-2">
-                      <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                        Expected Amount ({activeIntent.currency}, optional — exact on-chain amount is always credited)
-                      </label>
-                      <input
-                        type="number"
-                        step="any"
-                        min="0.0001"
-                        value={confirmAmountInput}
-                        onChange={(e) => setConfirmAmountInput(e.target.value)}
-                        placeholder="Leave blank to read exact amount from blockchain"
-                        className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-200 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
-                      />
-                    </div>
-                  </div>
-
-                  {error && (
-                    <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
-                      {error}
-                    </div>
-                  )}
-                  {notice && (
-                    <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
-                      {notice}
-                    </div>
-                  )}
-
-                  <button
-                    type="submit"
-                    disabled={depositBusy}
-                    className="min-h-[42px] w-full rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 dark:bg-slate-100 dark:text-slate-900"
-                  >
-                    {depositBusy ? 'Checking Blockchain...' : 'Verify On-Chain & Credit Balance (0% Deposit Fee)'}
-                  </button>
-                </form>
-              </div>
-            )}
-
-            {depositIntents.length > 0 && (
-              <div className="border-t border-slate-200 pt-3 dark:border-slate-800">
-                <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                  Recent Deposit Instructions ({depositIntents.length})
-                </div>
-                <div className="mt-2 max-h-40 space-y-1.5 overflow-y-auto text-xs">
-                  {depositIntents.map((intent) => (
-                    <div
-                      key={intent.id}
-                      className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-800 dark:bg-slate-950"
+                    <select
+                      aria-label="Full list of apps and wallets"
+                      value={recAppId}
+                      onChange={(e) => setRecAppId(e.target.value as CryptoAppId)}
+                      className="mt-2 min-h-[42px] w-full rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-medium text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                     >
-                      <div className="min-w-0 truncate">
-                        <span className="font-mono font-semibold">{intent.id}</span> ·{' '}
-                        {intent.sourceAppName} ({intent.currency} / {intent.network})
+                      {CRYPTO_APP_CATALOG.map((app) => (
+                        <option key={app.id} value={app.id}>
+                          {app.name} ({app.category === 'EXCHANGE' ? 'Exchange' : 'Wallet'})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Coin to Deposit
+                    </label>
+                    <div className="mt-1 grid grid-cols-4 gap-1.5 rounded-xl bg-slate-100 p-1 dark:bg-slate-800">
+                      {(['USDT', 'USDC', 'ETH', 'BTC'] as const).map((a) => {
+                        const active = recAsset === a;
+                        return (
+                          <button
+                            key={a}
+                            type="button"
+                            onClick={() => setRecAsset(a)}
+                            className={`min-h-[38px] rounded-lg px-2 text-xs font-semibold transition-colors ${
+                              active
+                                ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white'
+                                : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                            }`}
+                          >
+                            {a}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                </div>
+
+                {/* Clickable Network Cards sorted by lowest gas fee first */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between text-xs">
+                    <span className="font-medium text-slate-700 dark:text-slate-300">
+                      Network (cheapest first)
+                    </span>
+                    <span className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                      Save on gas
+                    </span>
+                  </div>
+                  <div className="space-y-1.5">
+                    {compatibleReceiveNetworks.map((n) => {
+                      const st = depositNetworks.find((d) => d.network === n.id);
+                      const hasStatus = depositNetworks.length > 0;
+                      const live = !hasStatus || Boolean(st?.configured && st?.autoVerifySupported);
+                      const supported = st?.supportedDepositAssets;
+                      const assetOk = !hasStatus || !live || !supported?.length || supported.includes(recAsset);
+                      const rec = getDepositNetworkRecommendation(n.id);
+                      const isSelected = recNetwork === n.id;
+
+                      return (
+                        <button
+                          key={n.id}
+                          type="button"
+                          onClick={() => {
+                            setRecNetwork(n.id);
+                            if (supported?.length && !supported.includes(recAsset)) {
+                              setRecAsset(supported[0]);
+                            }
+                          }}
+                          className={`flex w-full items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors ${
+                            isSelected
+                              ? 'border-emerald-700 bg-emerald-50/70 dark:border-emerald-500 dark:bg-emerald-950/35'
+                              : 'border-slate-200 bg-white hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-950/60 dark:hover:bg-slate-800/50'
+                          } ${!live ? 'opacity-60' : ''}`}
+                        >
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs">
+                              <span className="font-semibold text-slate-900 dark:text-slate-100">
+                                {n.label}
+                              </span>
+                              {!live ? (
+                                <span className="text-[11px] font-medium text-red-700 dark:text-red-400">
+                                  Paused
+                                </span>
+                              ) : !assetOk ? (
+                                <span className="text-[11px] text-amber-700 dark:text-amber-400">
+                                  {supported?.join('/') || 'Check asset'}
+                                </span>
+                              ) : (
+                                <span
+                                  className={`text-[11px] font-medium ${
+                                    rec.tier === 'BEST' || rec.tier === 'LOW'
+                                      ? 'text-emerald-700 dark:text-emerald-400'
+                                      : rec.tier === 'HIGH'
+                                      ? 'text-red-700 dark:text-red-400'
+                                      : 'text-amber-700 dark:text-amber-400'
+                                  }`}
+                                >
+                                  {rec.badgeLabel}
+                                </span>
+                              )}
+                            </div>
+                            <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                              {live ? rec.helperTip : 'Do not send funds on this network right now.'}
+                            </div>
+                          </div>
+                          <div className="shrink-0 text-right font-mono text-[11px] font-semibold text-slate-700 tabular-nums dark:text-slate-300">
+                            {rec.feeSummary}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {selectedIsLive &&
+                  selectedStatus?.supportedDepositAssets &&
+                  selectedStatus.supportedDepositAssets.length > 0 &&
+                  !selectedStatus.supportedDepositAssets.includes(recAsset) && (
+                    <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs font-medium text-amber-900 dark:border-amber-800 dark:bg-amber-950/30 dark:text-amber-200">
+                      {recAsset} is not supported on {selectedStatus.label}. Switch to{' '}
+                      <strong>{selectedStatus.supportedDepositAssets.join(' or ')}</strong>.
+                    </div>
+                  )}
+
+                {depositNetworks.length > 0 && !selectedIsLive && selectedStatus && (
+                  <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs font-medium text-red-900 dark:border-red-900/60 dark:bg-red-950/30 dark:text-red-200">
+                    {selectedStatus.label} is paused (
+                    {!selectedStatus.configured
+                      ? 'wallet not active yet'
+                      : 'auto-verification not enabled yet'}
+                    ). Pick a live low-fee network above.
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={
+                    depositBusy ||
+                    (depositNetworks.length > 0 && !selectedIsLive) ||
+                    Boolean(
+                      selectedIsLive &&
+                        selectedStatus?.supportedDepositAssets?.length &&
+                        !selectedStatus.supportedDepositAssets.includes(recAsset)
+                    )
+                  }
+                  className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-700 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-800 disabled:opacity-50"
+                >
+                  <QrCode className="h-4 w-4" />
+                  {depositBusy
+                    ? 'Preparing address...'
+                    : depositNetworks.length > 0 && !selectedIsLive
+                    ? 'Pick a Live Network Above'
+                    : `Show ${recAsset} Deposit Address (0% Fee)`}
+                </button>
+              </form>
+
+              {/* RIGHT: Step 2 & 3 — Copy Address + paste your transaction ID & verify */}
+              <div
+                ref={depositStep2Ref}
+                className="space-y-5 rounded-2xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900 sm:p-6 lg:col-span-7"
+              >
+                <div className="flex flex-wrap items-start justify-between gap-2">
+                  <div>
+                    <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
+                      2. Send Money &amp; 3. Paste Your Transaction ID
+                    </h2>
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                      Copy the address below, send your money, then paste your transaction ID so we add it to your balance right away.
+                    </p>
+                  </div>
+                  {activeIntent && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveIntent(null);
+                        setConfirmTxHash('');
+                        setDepositTxWarning(null);
+                        setError(null);
+                      }}
+                      className="shrink-0 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-[11px] font-semibold text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200"
+                    >
+                      Change coin / network
+                    </button>
+                  )}
+                </div>
+
+                {!activeIntent ? (
+                  <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-6 py-10 text-center dark:border-slate-800 dark:bg-slate-950/60">
+                    <QrCode className="h-8 w-8 text-emerald-700/70 dark:text-emerald-400/70" />
+                    <p className="mt-3 text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      3 super easy steps
+                    </p>
+                    <ol className="mt-3 max-w-xs space-y-1.5 text-left text-xs text-slate-600 dark:text-slate-400">
+                      <li><strong>1.</strong> Pick your app and cheapest network on the left, then tap the green button.</li>
+                      <li><strong>2.</strong> Copy our deposit address and send your crypto from your app.</li>
+                      <li><strong>3.</strong> Paste your transaction ID back here — your balance updates with 0% fee.</li>
+                    </ol>
+                  </div>
+                ) : (
+                  <div className="space-y-5">
+                    {/* Unmistakable Coin / Network / Fee strip so nobody mixes up coins */}
+                    <div className="grid grid-cols-3 gap-2 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-center text-xs dark:border-emerald-900/50 dark:bg-emerald-950/30">
+                      <div>
+                        <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400">Coin</div>
+                        <div className="font-bold text-slate-900 dark:text-white">{activeIntent.currency}</div>
                       </div>
-                      {intent.status === 'AWAITING_TX' ? (
-                        intent.expiresAt && Date.parse(intent.expiresAt) < Date.now() ? (
-                          <span className="shrink-0 font-mono text-[11px] font-semibold text-slate-500">
-                            EXPIRED
+                      <div className="border-x border-emerald-200 dark:border-emerald-900/60">
+                        <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400">Network</div>
+                        <div className="font-bold text-slate-900 dark:text-white">{activeIntent.network.replace(/_/g, ' ')}</div>
+                      </div>
+                      <div>
+                        <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400">Our Fee</div>
+                        <div className="font-bold text-emerald-700 dark:text-emerald-400">0% Free</div>
+                      </div>
+                    </div>
+
+                    {/* Address + QR Block */}
+                    <div className="flex flex-col items-start gap-4 rounded-xl border border-emerald-200 bg-emerald-50/40 p-4 sm:flex-row dark:border-emerald-900/50 dark:bg-emerald-950/20">
+                      {depositQrDataUrl && (
+                        <img
+                          src={depositQrDataUrl}
+                          alt="Deposit QR code"
+                          className="h-32 w-32 shrink-0 rounded-xl border border-slate-200 bg-white p-1.5"
+                        />
+                      )}
+                      <div className="min-w-0 flex-1 space-y-2.5 text-xs">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-700 dark:text-slate-300">
+                          <span className="font-semibold text-slate-900 dark:text-white">
+                            Send {activeIntent.currency} from {activeIntent.sourceAppName}
                           </span>
-                        ) : (
+                          <span aria-hidden="true">·</span>
+                          <span
+                            className={`font-medium ${
+                              activeRec.tier === 'HIGH'
+                                ? 'text-red-700 dark:text-red-400'
+                                : 'text-emerald-700 dark:text-emerald-400'
+                            }`}
+                          >
+                            {activeRec.feeSummary}
+                          </span>
+                        </div>
+                        <div className="break-all rounded-lg border border-slate-200 bg-white px-3 py-2 font-mono text-xs font-semibold text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100">
+                          {activeIntent.depositAddress}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => {
-                              setActiveIntent(intent);
-                              setConfirmTxHash('');
-                              setConfirmAmountInput(intent.expectedAmount ? String(intent.expectedAmount) : '');
-                            }}
-                            className="shrink-0 font-semibold text-emerald-700 hover:underline dark:text-emerald-400"
+                            onClick={() => copyText(activeIntent.depositAddress, 'addr')}
+                            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-slate-800 dark:bg-white dark:text-slate-900 dark:hover:bg-slate-100"
                           >
-                            Select
+                            {copiedField === 'addr' ? (
+                              <Check className="h-3.5 w-3.5 text-emerald-400 dark:text-emerald-700" />
+                            ) : (
+                              <Copy className="h-3.5 w-3.5" />
+                            )}
+                            {copiedField === 'addr' ? 'Address Copied' : 'Copy Address'}
                           </button>
-                        )
-                      ) : intent.status === 'EXPIRED' ? (
-                        <span className="shrink-0 font-mono text-[11px] font-semibold text-slate-500">
-                          EXPIRED
-                        </span>
-                      ) : (
-                        <span className="shrink-0 font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
-                          CREDITED (+{intent.creditedAmount} {intent.currency})
-                        </span>
+                          <button
+                            type="button"
+                            onClick={() => copyText(activeIntent.depositMemo, 'memo')}
+                            className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-[11px] font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+                          >
+                            {copiedField === 'memo' ? 'Ref Copied' : `Ref: ${activeIntent.depositMemo}`}
+                          </button>
+                        </div>
+                        <p className="text-[11px] font-medium text-red-800 dark:text-red-300">
+                          Only send <strong>{activeIntent.currency}</strong> on{' '}
+                          <strong>{activeIntent.network.replace(/_/g, ' ')}</strong> (
+                          {activeIntent.network === 'TRON_TRC20' ? 'T...' : '0x...'} address). Wrong network = permanent loss.
+                        </p>
+                      </div>
+                    </div>
+
+                    {/* Tailored Exchange Guide (Where to find your transaction ID in 5 seconds) */}
+                    <div className="rounded-xl border border-slate-200 bg-slate-50/80 dark:border-slate-800 dark:bg-slate-950/60">
+                      <button
+                        type="button"
+                        onClick={() => setShowTxidGuide((v) => !v)}
+                        className="flex w-full items-center justify-between gap-2 px-4 py-3 text-left text-xs font-semibold text-slate-900 dark:text-slate-100"
+                      >
+                        <span>{exchangeGuide.title} (takes 5 seconds)</span>
+                        {showTxidGuide ? (
+                          <ChevronUp className="h-4 w-4 text-slate-500" />
+                        ) : (
+                          <ChevronDown className="h-4 w-4 text-slate-500" />
+                        )}
+                      </button>
+                      {showTxidGuide && (
+                        <div className="border-t border-slate-200 px-4 py-3 text-xs text-slate-600 dark:border-slate-800 dark:text-slate-300">
+                          <ol className="space-y-1.5">
+                            {exchangeGuide.steps.map((step, idx) => (
+                              <li key={idx} className="flex gap-2">
+                                <span className="font-mono font-bold text-emerald-700 dark:text-emerald-400">
+                                  {idx + 1}.
+                                </span>
+                                <span>{step}</span>
+                              </li>
+                            ))}
+                          </ol>
+                          {exchangeGuide.note && (
+                            <p className="mt-2 text-[11px] text-slate-500 dark:text-slate-400">
+                              {exchangeGuide.note}
+                            </p>
+                          )}
+                        </div>
                       )}
                     </div>
-                  ))}
-                </div>
+
+                    {/* Step 3: Paste your transaction ID form */}
+                    <form onSubmit={handleConfirmDeposit} className="space-y-3 border-t border-slate-200 pt-4 dark:border-slate-800">
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-800 dark:text-slate-200">
+                          3. Paste your transaction ID (or link) after sending
+                        </label>
+                        <div className="mt-1.5 flex gap-2">
+                          <input
+                            type="text"
+                            required
+                            minLength={8}
+                            autoComplete="off"
+                            spellCheck={false}
+                            value={confirmTxHash}
+                            onChange={(e) => applyDepositTxInput(e.target.value)}
+                            placeholder={
+                              activeIntent.network === 'TRON_TRC20'
+                                ? 'Paste your TRON transaction ID or Tronscan link'
+                                : 'Paste your transaction ID (0x...) or link'
+                            }
+                            className="min-h-[48px] min-w-0 flex-1 rounded-xl border border-slate-300 bg-white px-3.5 font-mono text-xs text-slate-900 focus:border-emerald-600 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                          />
+                          <button
+                            type="button"
+                            onClick={handlePasteTxHash}
+                            className="inline-flex min-h-[48px] shrink-0 items-center gap-1.5 rounded-xl border border-slate-300 bg-slate-50 px-3.5 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700"
+                          >
+                            <ClipboardPaste className="h-4 w-4" />
+                            Paste
+                          </button>
+                        </div>
+
+                        {depositTxWarning && (
+                          <div className="mt-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300">
+                            {depositTxWarning}
+                          </div>
+                        )}
+
+                        {depositTxCheck && (
+                          <div
+                            className={`mt-2 flex items-start gap-1.5 text-xs font-medium ${
+                              depositTxCheck.status === 'OK'
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : depositTxCheck.status === 'ERROR'
+                                ? 'text-red-700 dark:text-red-400'
+                                : 'text-amber-700 dark:text-amber-400'
+                            }`}
+                          >
+                            {depositTxCheck.status === 'OK' ? (
+                              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                            ) : (
+                              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                            )}
+                            <span>{depositTxCheck.message}</span>
+                          </div>
+                        )}
+
+                        <p className="mt-1.5 text-[11px] text-slate-500 dark:text-slate-400">
+                          You do not need to type the amount — we read the exact amount straight from your payment.
+                        </p>
+                      </div>
+
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => setShowOptionalAmount((v) => !v)}
+                          className="text-[11px] font-medium text-slate-500 hover:text-slate-800 hover:underline dark:text-slate-400 dark:hover:text-slate-200"
+                        >
+                          {showOptionalAmount ? 'Hide optional amount check' : 'Want to double-check the amount? (optional)'}
+                        </button>
+                        {showOptionalAmount && (
+                          <input
+                            type="number"
+                            step="any"
+                            min="0.0001"
+                            value={confirmAmountInput}
+                            onChange={(e) => setConfirmAmountInput(e.target.value)}
+                            placeholder={`Optional ${activeIntent.currency} amount`}
+                            className="mt-1.5 min-h-[40px] w-full rounded-xl border border-slate-200 bg-white px-3 font-mono text-xs dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                          />
+                        )}
+                      </div>
+
+                      {error && (
+                        <div className="rounded-xl border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-300">
+                          {error}
+                        </div>
+                      )}
+                      {notice && (
+                        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-800 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-300">
+                          {notice}
+                        </div>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={
+                          depositBusy ||
+                          confirmTxHash.trim().length < 8 ||
+                          depositTxCheck?.status === 'ERROR'
+                        }
+                        className="flex min-h-[50px] w-full items-center justify-center gap-2 rounded-xl bg-emerald-700 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-800 disabled:opacity-50"
+                      >
+                        <ShieldCheck className="h-4 w-4" />
+                        {depositBusy ? 'Checking Your Payment...' : 'Check My Payment & Add Money (0% Fee)'}
+                      </button>
+                    </form>
+                  </div>
+                )}
+
+                {depositIntents.length > 0 && (
+                  <div className="border-t border-slate-200 pt-3.5 dark:border-slate-800">
+                    <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                      Your Recent Deposits ({depositIntents.length})
+                    </div>
+                    <div className="mt-2 max-h-44 space-y-1.5 overflow-y-auto text-xs">
+                      {depositIntents.map((intent) => (
+                        <div
+                          key={intent.id}
+                          className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 dark:border-slate-800 dark:bg-slate-950"
+                        >
+                          <div className="min-w-0 truncate">
+                            <span className="font-semibold text-slate-900 dark:text-slate-100">
+                              {intent.sourceAppName} · {intent.currency}
+                            </span>{' '}
+                            <span className="text-slate-500 dark:text-slate-400">
+                              on {intent.network.replace(/_/g, ' ')}
+                            </span>
+                          </div>
+                          {intent.status === 'AWAITING_TX' ? (
+                            intent.expiresAt && Date.parse(intent.expiresAt) < Date.now() ? (
+                              <span className="shrink-0 text-[11px] font-medium text-slate-500">
+                                Expired
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setActiveIntent(intent);
+                                  setRecAppId(intent.sourceAppId);
+                                  setRecAsset(intent.currency);
+                                  setRecNetwork(intent.network);
+                                  setConfirmTxHash('');
+                                  setDepositTxWarning(null);
+                                  setConfirmAmountInput(intent.expectedAmount ? String(intent.expectedAmount) : '');
+                                  scrollToDepositStep2();
+                                }}
+                                className="shrink-0 rounded-md bg-emerald-50 px-2.5 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-300"
+                              >
+                                Open
+                              </button>
+                            )
+                          ) : intent.status === 'EXPIRED' ? (
+                            <span className="shrink-0 text-[11px] font-medium text-slate-500">
+                              Expired
+                            </span>
+                          ) : (
+                            <span className="shrink-0 font-mono text-[11px] font-semibold text-emerald-700 dark:text-emerald-400">
+                              Added (+{intent.creditedAmount} {intent.currency})
+                            </span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
               </div>
-            )}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* SUBVIEW 3: LINK VERIFIED RECEIVER (ZERO-TYPING) */}
       {subView === 'link' && (
@@ -1914,7 +2668,7 @@ export const TransfersView: React.FC<TransfersViewProps> = ({
                     <th className="px-3 py-2.5 font-medium">Fee</th>
                     <th className="px-3 py-2.5 font-medium">Status</th>
                     <th className="px-3 py-2.5 font-medium">Date</th>
-                    <th className="px-3 py-2.5 font-medium">Ref / TXID</th>
+                    <th className="px-3 py-2.5 font-medium">Ref / Transaction ID</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200 dark:divide-slate-800">

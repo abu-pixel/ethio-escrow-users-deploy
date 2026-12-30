@@ -13,6 +13,7 @@ import {
   Wallet,
   X,
 } from 'lucide-react';
+import { BalanceHeroPanel } from './BalanceHeroPanel.tsx';
 import { escrowApi } from '../lib/api.ts';
 import {
   ETHIOPIAN_PAYMENT_RAILS,
@@ -34,6 +35,8 @@ interface P2PDeskViewProps {
   paymentConfig?: PaymentCapabilities | null;
   claimableBalances?: Partial<Record<CurrencyCode, number>>;
   balanceBreakdown?: BalanceBreakdown | null;
+  hideBalances?: boolean;
+  onToggleHideBalances?: () => void;
   onRequireAuth: () => void;
   onOrderCreated: (order: EscrowOrder) => void;
   onOfferCreated: (
@@ -52,6 +55,8 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
   paymentConfig,
   claimableBalances = {},
   balanceBreakdown = null,
+  hideBalances = false,
+  onToggleHideBalances,
   onRequireAuth,
   onOrderCreated,
   onOfferCreated,
@@ -111,16 +116,6 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
     const ms = Date.parse(user.withdrawCooldownUntil) - Date.now();
     return Number.isFinite(ms) && ms > 0 ? Math.ceil(ms / 3600000) : 0;
   }, [user?.withdrawCooldownUntil]);
-
-  const walletCards = useMemo(() => {
-    const assets: CurrencyCode[] = ['USDT', 'USDC', 'ETH', 'BTC'];
-    return assets.map((asset) => {
-      const available = balanceBreakdown?.available?.[asset] ?? claimableBalances[asset] ?? 0;
-      const lockedAds = balanceBreakdown?.lockedInOffers?.[asset] ?? 0;
-      const lockedTrades = balanceBreakdown?.lockedInEscrows?.[asset] ?? 0;
-      return { asset, available, lockedAds, lockedTrades, lockedTotal: lockedAds + lockedTrades };
-    });
-  }, [balanceBreakdown, claimableBalances]);
 
   const selectedAssetAvailable =
     balanceBreakdown?.available?.[newAsset] ?? claimableBalances[newAsset] ?? 0;
@@ -296,44 +291,93 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
 
   return (
     <div className="space-y-6">
-      <section className="flex flex-col justify-between gap-4 border-b border-slate-200 pb-6 dark:border-slate-800 lg:flex-row lg:items-end">
-        <div className="max-w-2xl">
-          <p className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
-            Buy &amp; Sell Crypto with Birr
-          </p>
-          <h1 className="mt-1 font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100 sm:text-3xl [text-wrap:balance]">
-            Simple, safe P2P trading with Telebirr &amp; banks
-          </h1>
-          <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-            Pick an offer below, enter how much you want, and pay with Birr. The seller&apos;s crypto is locked first so nobody can run away with your money.
-          </p>
-        </div>
+      <section className="overflow-hidden rounded-2xl bg-gradient-to-br from-emerald-950 via-emerald-900 to-slate-900 p-5 text-white shadow-sm sm:p-7">
+        <div className="flex flex-col justify-between gap-5 lg:flex-row lg:items-end">
+          <div className="max-w-2xl">
+            <div className="flex items-center gap-2 text-xs font-medium text-emerald-200">
+              <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-300" />
+              <span>Real-Funds Protected P2P Escrow</span>
+              <span aria-hidden="true">·</span>
+              <span>Telebirr &amp; Ethiopian Banks</span>
+            </div>
+            <h1 className="mt-2 font-display text-2xl font-bold tracking-tight text-white sm:text-3xl [text-wrap:balance]">
+              Simple, safe P2P trading with locked balance protection
+            </h1>
+            <p className="mt-2 text-sm leading-relaxed text-emerald-100/90">
+              Pick an offer, pay with Birr, and release only after confirming inside your own bank app. Every trade is backed by real locked funds in a single protected ledger.
+            </p>
+            <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-emerald-200/90 tabular-nums">
+              <span>0% Deposit</span>
+              <span aria-hidden="true">·</span>
+              <span>{((paymentConfig?.cryptoSellerFeeRate ?? 0.01) * 100).toFixed(1)}% In-App Trade</span>
+              <span aria-hidden="true">·</span>
+              <span>
+                {((paymentConfig?.externalTransferFeeRate ?? 0.06) * 100).toFixed(1)}% External Withdrawal (+ gas, up to 48h)
+              </span>
+            </div>
+          </div>
 
-        <div className="flex flex-wrap items-center gap-2 shrink-0">
-          {myOffers.length > 0 && (
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setShowMyOffers((v) => !v)}
-              className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+              onClick={() => {
+                if (!token) {
+                  onRequireAuth();
+                  return;
+                }
+                onOpenWalletAction?.('receive');
+              }}
+              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-emerald-950 transition-colors hover:bg-emerald-50 whitespace-nowrap shrink-0"
             >
-              My Offers ({myOffers.length})
+              <ArrowDownLeft className="h-4 w-4 shrink-0" />
+              Deposit
             </button>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              if (!token) {
-                onRequireAuth();
-                return;
-              }
-              setShowPublishModal(true);
-              setPublishError(null);
-            }}
-            className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
-          >
-            <Plus className="h-4 w-4" />
-            Post Offer
-          </button>
+            {myOffers.length > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowMyOffers((v) => !v)}
+                className="inline-flex min-h-[44px] items-center justify-center rounded-lg border border-white/25 bg-white/10 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-white/20 whitespace-nowrap shrink-0"
+              >
+                My Offers ({myOffers.length})
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                if (!token) {
+                  onRequireAuth();
+                  return;
+                }
+                setShowPublishModal(true);
+                setPublishError(null);
+              }}
+              className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-lg border border-white/25 bg-white/10 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-white/20 whitespace-nowrap shrink-0"
+            >
+              <Plus className="h-4 w-4 shrink-0" />
+              Post Offer
+            </button>
+          </div>
+        </div>
+
+        <div className="mt-5 grid grid-cols-1 gap-3 border-t border-white/15 pt-4 text-xs text-emerald-100/90 sm:grid-cols-3">
+          <div>
+            <span className="font-semibold text-white">01. Real Balance Lock</span>
+            <p className="mt-0.5 text-emerald-200/80">
+              No trade can go live unless real funds are locked first.
+            </p>
+          </div>
+          <div className="sm:border-x sm:border-white/15 sm:px-4">
+            <span className="font-semibold text-white">02. One-Time Transaction ID Guard</span>
+            <p className="mt-0.5 text-emerald-200/80">
+              Every deposit and payout transaction ID is blocked from reuse everywhere.
+            </p>
+          </div>
+          <div>
+            <span className="font-semibold text-white">03. Atomic Settlement</span>
+            <p className="mt-0.5 text-emerald-200/80">
+              Releases, refunds, and disputes settle once with zero double-pay.
+            </p>
+          </div>
         </div>
       </section>
 
@@ -366,100 +410,27 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
         </div>
       )}
 
-      {/* Unmistakable My Wallet Balance Card */}
-      <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900 sm:p-5">
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-emerald-50 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-400">
-              <Wallet className="h-4 w-4" />
-            </div>
-            <div>
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                My Crypto Wallet
-              </h2>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                {user
-                  ? 'Deposit from any exchange, send or withdraw, and track every transaction.'
-                  : 'Sign in to view your balances, deposit, withdraw, and see your history.'}
-              </p>
-            </div>
-          </div>
-          <div className="grid grid-cols-3 gap-2 sm:flex sm:shrink-0">
-            <button
-              type="button"
-              onClick={() => {
-                if (!token) {
-                  onRequireAuth();
-                  return;
-                }
-                onOpenWalletAction?.('receive');
-              }}
-              className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 whitespace-nowrap"
-            >
-              <ArrowDownLeft className="h-4 w-4 shrink-0" />
-              Deposit
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (!token) {
-                  onRequireAuth();
-                  return;
-                }
-                onOpenWalletAction?.('send');
-              }}
-              className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700 whitespace-nowrap"
-            >
-              <ArrowUpRight className="h-4 w-4 shrink-0" />
-              Withdraw
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                if (!token) {
-                  onRequireAuth();
-                  return;
-                }
-                onOpenWalletAction?.('history');
-              }}
-              className="inline-flex min-h-[42px] items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100 dark:hover:bg-slate-700 whitespace-nowrap"
-            >
-              <History className="h-4 w-4 shrink-0" />
-              History
-            </button>
-          </div>
-        </div>
-
-        {user && (
-          <div className="mt-3.5 grid grid-cols-2 gap-2 border-t border-slate-100 pt-3.5 dark:border-slate-800 sm:grid-cols-4">
-            {walletCards.map((row) => (
-              <div
-                key={row.asset}
-                className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs dark:border-slate-800 dark:bg-slate-950"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-semibold text-slate-700 dark:text-slate-300">{row.asset}</span>
-                  {row.lockedTotal > 0 && (
-                    <span className="inline-flex items-center gap-1 font-mono text-[10px] font-medium text-amber-700 dark:text-amber-400">
-                      <Lock className="h-2.5 w-2.5" />
-                      {row.lockedTotal.toLocaleString()}
-                    </span>
-                  )}
-                </div>
-                <div className="mt-0.5 font-mono text-sm font-bold tabular-nums text-emerald-700 dark:text-emerald-400">
-                  {row.available.toLocaleString()}
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
+      {/* Big, Bold Balance Hero (Funded assets prominent, zero-balance assets quiet below, hide/unhide toggle) */}
+      <BalanceHeroPanel
+        title="My Wallet Balance"
+        subtitle="Deposit from Binance, Bybit, OKX, Trust, or MetaMask with 0% fee."
+        assets={['USDT', 'USDC', 'ETH', 'BTC']}
+        claimableBalances={claimableBalances}
+        balanceBreakdown={balanceBreakdown}
+        hideBalances={hideBalances}
+        onToggleHideBalances={() => onToggleHideBalances?.()}
+        signedIn={Boolean(user && token)}
+        onRequireAuth={onRequireAuth}
+        onDeposit={() => onOpenWalletAction?.('receive')}
+        onWithdraw={() => onOpenWalletAction?.('send')}
+        onHistory={() => onOpenWalletAction?.('history')}
+      />
 
       {/* Simple 3-Step Safe Trading Strip */}
       <section className="grid grid-cols-1 gap-3 rounded-xl border border-slate-200 bg-white p-4 text-xs dark:border-slate-800 dark:bg-slate-900 sm:grid-cols-3">
         <div>
           <div className="font-semibold text-slate-900 dark:text-slate-100">
-            1. Crypto is locked first
+            01. Crypto is locked first
           </div>
           <p className="mt-0.5 text-slate-600 dark:text-slate-400">
             When you open a trade, the crypto stays frozen safely until Birr is sent.
@@ -467,7 +438,7 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
         </div>
         <div className="sm:border-x sm:border-slate-200 sm:px-4 dark:sm:border-slate-800">
           <div className="font-semibold text-slate-900 dark:text-slate-100">
-            2. Pay with Telebirr or bank
+            02. Pay with Telebirr or bank
           </div>
           <p className="mt-0.5 text-slate-600 dark:text-slate-400">
             Send the exact Birr amount with the order code and paste the receipt number.
@@ -475,7 +446,7 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
         </div>
         <div>
           <div className="font-semibold text-slate-900 dark:text-slate-100">
-            3. Check app &amp; release
+            03. Check app &amp; release
           </div>
           <p className="mt-0.5 text-slate-600 dark:text-slate-400">
             Seller checks their own bank app (never trust screenshots) and releases crypto.
@@ -975,7 +946,7 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                   {newSide === 'SELL_CRYPTO'
                     ? `Your deposited ${newAsset} locks safely while this offer is live and unlocks immediately if removed.`
-                    : 'Level 1 accounts can post Buy offers up to 250,000 ETB. Unpaid spam cancellations trigger warnings and pauses.'}
+                    : 'Every new account can buy, sell, and post offers immediately. Unpaid spam cancellations trigger warnings and pauses.'}
                 </p>
               </div>
               <button

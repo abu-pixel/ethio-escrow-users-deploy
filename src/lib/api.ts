@@ -256,7 +256,7 @@ export const escrowApi = {
     fullName: string;
     password: string;
     role: Extract<UserRole, 'TRADER' | 'MERCHANT'>;
-    kycTier: 0 | 1;
+    kycTier: 0 | 1 | 2;
     supportProfile?: UserSupportProfile;
     replaceAbandonedSetup?: boolean;
   }) =>
@@ -712,7 +712,13 @@ export const escrowApi = {
     payload:
       | {
           routeType: 'EXTERNAL_APP';
-          linkedDestinationId: string;
+          linkedDestinationId?: string;
+          directAddress?: string;
+          network?: CryptoTransferNetwork;
+          appId?: CryptoAppId;
+          memoTag?: string;
+          label?: string;
+          saveAddress?: boolean;
           currency: Exclude<CurrencyCode, 'ETB'>;
           amount: number;
           confirmReceiverOwnership: true;
@@ -730,6 +736,7 @@ export const escrowApi = {
       transfer: CryptoTransferRecord;
       withdrawal?: WithdrawalItem;
       transfers: CryptoTransferRecord[];
+      linkedDestinations?: LinkedCryptoDestination[];
       claimableBalances: Partial<Record<CurrencyCode, number>>;
     }>('/api/transfers/send', {
       method: 'POST',

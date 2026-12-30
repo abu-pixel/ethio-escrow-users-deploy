@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Check, CheckCircle2, Copy, Download, ExternalLink, KeyRound, LifeBuoy, LogOut, RefreshCw, Send, ShieldCheck, Smartphone, UserPlus, Wallet, X } from 'lucide-react';
+import { Check, CheckCircle2, Copy, Download, ExternalLink, KeyRound, LifeBuoy, LogOut, Monitor, Moon, RefreshCw, Send, ShieldCheck, Smartphone, Sun, UserPlus, Wallet, X } from 'lucide-react';
 import { ApiError, escrowApi } from '../lib/api.ts';
 import {
   ETHIOPIAN_PAYMENT_RAILS,
@@ -20,6 +20,8 @@ interface AuthModalProps {
   isInstalledApp: boolean;
   isInstallable: boolean;
   allowSandboxDemo?: boolean;
+  themeMode?: 'light' | 'dark' | 'system';
+  onChangeThemeMode?: (mode: 'light' | 'dark' | 'system') => void;
   onAuthenticated: (token: string, user: UserProfile, recoveryCode?: string, sessionNotice?: string) => void;
   onSignOut: () => void;
   onOpenAccountDeletion?: () => void;
@@ -33,6 +35,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   isInstalledApp,
   isInstallable,
   allowSandboxDemo = false,
+  themeMode = 'light',
+  onChangeThemeMode,
   onAuthenticated,
   onSignOut,
   onOpenAccountDeletion,
@@ -42,7 +46,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [fullName, setFullName] = useState('');
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<'TRADER' | 'MERCHANT'>('TRADER');
-  const [kycTier] = useState<0 | 1>(1);
+  const [kycTier] = useState<0 | 1 | 2>(2);
   const [showOptionalContact, setShowOptionalContact] = useState(false);
   const [pinInput, setPinInput] = useState('');
   const [telebirr, setTelebirr] = useState(currentUser?.receivingRails?.telebirr || '');
@@ -534,12 +538,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         <div className="flex items-start justify-between gap-4 border-b border-slate-200 pb-4 dark:border-slate-800">
           <div>
             <h2 id="auth-modal-title" className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
-              {currentUser ? 'My Account & Banks' : 'Sign In or Join'}
+              {currentUser ? 'Account, Security & Settings' : 'Sign In or Join'}
             </h2>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
               {currentUser
-                ? 'Manage your bank details, password, and safety PIN.'
-                : 'Start buying and selling crypto with Telebirr and Ethiopian banks in seconds.'}
+                ? 'Choose your app theme, harden your security, and manage your bank payout details.'
+                : 'Start buying, selling, and posting offers right away with Telebirr and Ethiopian banks.'}
             </p>
           </div>
           <button
@@ -583,37 +587,147 @@ export const AuthModal: React.FC<AuthModalProps> = ({
               </span>
             </div>
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-800 dark:text-slate-200">
-                Your Account Level (KYC)
-              </label>
+            {/* App Appearance (Theme) */}
+            {onChangeThemeMode && (
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
+                <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  App Theme
+                </div>
+                <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                  Applies across the whole app and remembers your choice on this device.
+                </p>
+                <div className="mt-2.5 grid grid-cols-3 gap-1.5 rounded-lg bg-slate-200/70 p-1 dark:bg-slate-800">
+                  {([
+                    { id: 'light' as const, label: 'Light', Icon: Sun },
+                    { id: 'dark' as const, label: 'Dark', Icon: Moon },
+                    { id: 'system' as const, label: 'System', Icon: Monitor },
+                  ]).map(({ id, label, Icon }) => {
+                    const active = themeMode === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => onChangeThemeMode(id)}
+                        className={`inline-flex min-h-[38px] items-center justify-center gap-1.5 rounded-md px-2 text-xs font-semibold transition-colors ${
+                          active
+                            ? 'bg-white text-slate-900 shadow-xs dark:bg-slate-900 dark:text-white'
+                            : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
+                        }`}
+                      >
+                        <Icon className="h-3.5 w-3.5" />
+                        <span>{label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {/* Optional Security Hardening Checklist (all backed by real working controls below) */}
+            <div className="rounded-xl border border-slate-200 bg-white p-3.5 dark:border-slate-800 dark:bg-slate-950/40">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-900 dark:text-slate-100">
+                  <ShieldCheck className="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
+                  <span>Optional Security Hardening</span>
+                </div>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {[
+                    currentUser.totpEnabled,
+                    Boolean(currentUser.hasRecoveryCode),
+                    Boolean(currentUser.hasTelegramLinked),
+                  ].filter(Boolean).length}{' '}
+                  of 3 extra shields on
+                </span>
+              </div>
               <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
-                Pick <strong>Ready to Trade</strong> to buy &amp; sell right away. You do not need to finish everything before starting.
+                Your account already has device locking and escrow safeguards. Turn on extra shields below if you want maximum protection.
               </p>
-              <div className="mt-2 grid grid-cols-3 gap-2">
-                {(
-                  [
-                    { tier: 0 as const, title: 'Basic', sub: 'Browse only' },
-                    { tier: 1 as const, title: 'Ready to Trade', sub: 'Buy & Sell' },
-                  ]
-                ).map((item) => (
-                  <button
-                    key={item.tier}
-                    type="button"
-                    disabled={loading}
-                    onClick={() => handleUpdateSecurity({ kycTier: item.tier })}
-                    className={`flex min-h-[54px] flex-col items-center justify-center rounded-lg border px-2 py-2 text-center transition-colors ${
-                      currentUser.kycTier === item.tier
-                        ? 'border-emerald-700 bg-emerald-700 text-white'
-                        : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+              <div className="mt-2.5 divide-y divide-slate-100 text-xs dark:divide-slate-800">
+                <div className="flex items-center justify-between gap-2 py-2">
+                  <span className="text-slate-800 dark:text-slate-200">6-Digit Release PIN (2FA)</span>
+                  <span
+                    className={`font-medium ${
+                      currentUser.totpEnabled
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-amber-700 dark:text-amber-400'
                     }`}
                   >
-                    <span className="text-xs font-semibold leading-tight">{item.title}</span>
-                    <span className={`text-[10px] ${currentUser.kycTier === item.tier ? 'text-emerald-100' : 'text-slate-500 dark:text-slate-400'}`}>
-                      {item.sub}
+                    {currentUser.totpEnabled ? 'On' : 'Add below'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2 py-2">
+                  <span className="text-slate-800 dark:text-slate-200">Backup Recovery Code</span>
+                  <span
+                    className={`font-medium ${
+                      currentUser.hasRecoveryCode
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-amber-700 dark:text-amber-400'
+                    }`}
+                  >
+                    {currentUser.hasRecoveryCode ? 'Saved' : 'Generate below'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2 py-2">
+                  <span className="text-slate-800 dark:text-slate-200">Telegram 6-Digit Recovery</span>
+                  <span
+                    className={`font-medium ${
+                      currentUser.hasTelegramLinked
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    {currentUser.hasTelegramLinked ? 'Linked' : 'Optional below'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2 py-2">
+                  <span className="text-slate-800 dark:text-slate-200">Single-Device Lock</span>
+                  <span className="font-medium text-emerald-700 dark:text-emerald-400">Active</span>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-semibold text-slate-800 dark:text-slate-200">
+                Your Account Level
+              </label>
+              <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                New accounts start at <strong>Level 2 (Full Access)</strong> so you can buy, sell, and post offers immediately.
+              </p>
+              <div className="mt-2 grid grid-cols-3 gap-2">
+                {currentUser.kycTier < 2 ? (
+                  (
+                    [
+                      { tier: 0 as const, title: 'Basic', sub: 'Browse only' },
+                      { tier: 1 as const, title: 'Level 1', sub: 'Buy & Sell' },
+                    ]
+                  ).map((item) => (
+                    <button
+                      key={item.tier}
+                      type="button"
+                      disabled={loading}
+                      onClick={() => handleUpdateSecurity({ kycTier: item.tier })}
+                      className={`flex min-h-[54px] flex-col items-center justify-center rounded-lg border px-2 py-2 text-center transition-colors ${
+                        currentUser.kycTier === item.tier
+                          ? 'border-emerald-700 bg-emerald-700 text-white'
+                          : 'border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200'
+                      }`}
+                    >
+                      <span className="text-xs font-semibold leading-tight">{item.title}</span>
+                      <span className={`text-[10px] ${currentUser.kycTier === item.tier ? 'text-emerald-100' : 'text-slate-500 dark:text-slate-400'}`}>
+                        {item.sub}
+                      </span>
+                    </button>
+                  ))
+                ) : (
+                  <div className="col-span-2 flex min-h-[54px] flex-col items-start justify-center rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-left dark:border-slate-800 dark:bg-slate-800/40">
+                    <span className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      Full Trading &amp; Offer Access
                     </span>
-                  </button>
-                ))}
+                    <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                      Buy, sell, deposit, withdraw &amp; post up to 15 active offers
+                    </span>
+                  </div>
+                )}
                 <div
                   className={`flex min-h-[54px] flex-col items-center justify-center rounded-lg border px-2 py-2 text-center ${
                     currentUser.kycTier === 2
@@ -621,11 +735,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                       : 'border-slate-200 bg-slate-100 text-slate-500 dark:border-slate-800 dark:bg-slate-800/40 dark:text-slate-400'
                   }`}
                 >
-                  <span className="text-xs font-semibold leading-tight">
-                    {currentUser.kycTier === 2 ? 'Trusted Pro' : 'Trusted Pro'}
-                  </span>
+                  <span className="text-xs font-semibold leading-tight">Level 2</span>
                   <span className={`text-[10px] ${currentUser.kycTier === 2 ? 'text-emerald-100' : 'text-slate-400'}`}>
-                    {currentUser.kycTier === 2 ? 'Verified' : 'Admin approves'}
+                    {currentUser.kycTier === 2 ? 'Active' : 'Admin approves'}
                   </span>
                 </div>
               </div>
@@ -1892,9 +2004,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                 </div>
 
                 <p className="rounded-lg border border-emerald-200 bg-emerald-50/60 px-3 py-2 text-xs text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-200">
-                  <strong>Safe one-account protection:</strong> Real accounts, bank/Telebirr numbers, and IDs stay locked
-                  to one person so scammers cannot fake profiles. Stopped halfway before adding anything? You can recover
-                  or restart anytime in one tap.
+                  <strong>Level 2 instant access:</strong> Every new account can buy, sell, and post offers right away.
+                  Real accounts, bank/Telebirr numbers, and devices stay locked to one person so scammers cannot fake profiles.
                 </p>
 
                 <div>

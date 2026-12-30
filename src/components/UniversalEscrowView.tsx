@@ -20,6 +20,7 @@ interface UniversalEscrowViewProps {
   user: UserProfile | null;
   token: string | null;
   paymentConfig?: PaymentCapabilities | null;
+  claimableBalances?: Partial<Record<CurrencyCode, number>>;
   onRequireAuth: () => void;
   onEscrowCreated: (escrow: EscrowOrder) => void;
 }
@@ -29,6 +30,7 @@ export const UniversalEscrowView: React.FC<UniversalEscrowViewProps> = ({
   user,
   token,
   paymentConfig,
+  claimableBalances = {},
   onRequireAuth,
   onEscrowCreated,
 }) => {
@@ -126,6 +128,13 @@ export const UniversalEscrowView: React.FC<UniversalEscrowViewProps> = ({
   const inAppFeeRate = paymentConfig?.cryptoSellerFeeRate ?? 0.01;
   const escrowFee = Number((numericAmount * inAppFeeRate).toFixed(6));
   const netDelivered = Number((numericAmount - escrowFee).toFixed(6));
+  const availableInSelectedCurrency = claimableBalances[currency] ?? 0;
+  const insufficientForInstantLock =
+    Boolean(user) &&
+    role === 'BUYER' &&
+    fundImmediately &&
+    numericAmount > 0 &&
+    numericAmount > availableInSelectedCurrency + 1e-8;
 
   const effectiveSettlementMode: SettlementMode =
     paymentConfig?.allowUserModeSelection === false
@@ -483,15 +492,31 @@ export const UniversalEscrowView: React.FC<UniversalEscrowViewProps> = ({
             </div>
 
             {role === 'BUYER' && (
-              <label className="flex cursor-pointer items-center gap-2.5 text-xs text-slate-700 dark:text-slate-300">
-                <input
-                  type="checkbox"
-                  checked={fundImmediately}
-                  onChange={(e) => setFundImmediately(e.target.checked)}
-                  className="h-4 w-4 rounded border-slate-300 text-emerald-700"
-                />
-                <span>Lock and fund escrow immediately upon creation</span>
-              </label>
+              <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-3 dark:border-slate-800 dark:bg-slate-950/60">
+                <label className="flex cursor-pointer items-center gap-2.5 text-xs font-medium text-slate-800 dark:text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={fundImmediately}
+                    onChange={(e) => setFundImmediately(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-emerald-700"
+                  />
+                  <span>Lock real funds from my available balance right now</span>
+                </label>
+                {user && (
+                  <p className="text-[11px] text-slate-600 dark:text-slate-400">
+                    Available {currency}:{' '}
+                    <span className="font-mono font-semibold tabular-nums text-slate-900 dark:text-slate-100">
+                      {availableInSelectedCurrency.toLocaleString()} {currency}
+                    </span>
+                    {!fundImmediately && ' · Deal will start unfunded until you lock funds later.'}
+                  </p>
+                )}
+                {insufficientForInstantLock && (
+                  <p className="text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                    Not enough {currency} to lock right now. Deposit more funds first or uncheck to create an unfunded draft deal.
+                  </p>
+                )}
+              </div>
             )}
 
             {/* Fee & Canonical Hash Summary */}
@@ -529,11 +554,15 @@ export const UniversalEscrowView: React.FC<UniversalEscrowViewProps> = ({
 
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || insufficientForInstantLock}
               className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-700 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-emerald-800 disabled:opacity-50"
             >
               <Lock className="h-4 w-4" />
-              {submitting ? 'Locking Deal...' : 'Create Safe Locked Deal'}
+              {submitting
+                ? 'Locking Deal...'
+                : insufficientForInstantLock
+                ? `Deposit ${currency} or Uncheck Instant Lock`
+                : 'Create Safe Locked Deal'}
             </button>
           </form>
         </div>

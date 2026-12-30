@@ -961,7 +961,14 @@ export function listDisputedEscrows(): EscrowOrderRecord[] {
 }
 
 export function findEscrowById(id: string): EscrowOrderRecord | undefined {
-  return state.escrows[id];
+  const found = state.escrows[id];
+  if (!found) return undefined;
+  return {
+    ...found,
+    terms: found.terms ? { ...found.terms } : {},
+    auditLogs: Array.isArray(found.auditLogs) ? [...found.auditLogs] : [],
+    ...(found.dispute ? { dispute: { ...found.dispute } } : {}),
+  };
 }
 
 export function findEscrowByMemoOrId(textOrId: string): EscrowOrderRecord | undefined {
@@ -2201,7 +2208,7 @@ export function isAccountIncompleteAndEmpty(userId: string): boolean {
   if (!u) return false;
   if (SEED_ACCOUNT_IDS.has(u.id)) return false;
   if (u.role === 'ARBITRATOR') return false;
-  if (u.kycTier >= 2) return false;
+  if (u.kycTier >= 2 && Boolean(u.supportProfile?.idNumberRef?.trim())) return false;
   if (u.isFrozen || u.isBanned) return false;
   if (u.walletVerified) return false;
   if (u.supportProfile?.idNumberRef && u.supportProfile.idNumberRef.trim().length > 0) return false;
