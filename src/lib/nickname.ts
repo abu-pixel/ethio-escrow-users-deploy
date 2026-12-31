@@ -40,7 +40,7 @@ const NOUNS = [
   'Pulse',
 ];
 
-const RESERVED_TERMS = [
+const EXACT_OR_PREFIX_RESERVED = [
   'admin',
   'administrator',
   'support',
@@ -49,8 +49,11 @@ const RESERVED_TERMS = [
   'ethioescrow',
   'ethio_escrow',
   'escrowadmin',
-  'operator',
   'helpdesk',
+];
+
+const EXACT_ONLY_RESERVED = [
+  'operator',
   'staff',
   'owner',
   'system',
@@ -80,8 +83,8 @@ export interface NicknameCheckResult {
 }
 
 /**
- * Validates a public trading nickname so it protects the user's real identity
- * (never matches their real legal name, phone number, email, or reserved admin names).
+ * Validates a username so it stays professional and protects the user's real identity
+ * (never matches their legal name, phone number, email, or staff impersonation names).
  */
 export function validatePublicNickname(
   raw: string,
@@ -91,37 +94,49 @@ export function validatePublicNickname(
   if (!cleaned) {
     return {
       valid: false,
-      reason: 'Enter a nickname (3–20 letters or numbers), or tap "Pick one for me".',
+      reason: 'Enter a username (3–24 characters), or select Suggest one.',
     };
   }
-  if (cleaned.length < 3 || cleaned.length > 20) {
+  if (cleaned.length < 3 || cleaned.length > 24) {
     return {
       valid: false,
-      reason: 'Nickname must be between 3 and 20 characters long.',
+      reason: 'Username must be between 3 and 24 characters.',
     };
   }
-  if (!/^[A-Za-z][A-Za-z0-9_]*$/.test(cleaned)) {
+  if (cleaned.includes('@') || /\s/.test(cleaned)) {
     return {
       valid: false,
-      reason: 'Start with a letter and use only letters, numbers, or _ (no spaces, emails, or phone numbers).',
+      reason: 'Username cannot contain spaces or email addresses.',
     };
   }
-  // Block phone number leaks (e.g., 6+ digits in a row)
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*[A-Za-z0-9]$/.test(cleaned)) {
+    return {
+      valid: false,
+      reason: 'Use letters, numbers, dots (.), underscores (_), or hyphens (-), starting and ending with a letter or number.',
+    };
+  }
+  // Block accidental phone number exposure (6+ consecutive digits)
   if (/\d{6,}/.test(cleaned)) {
     return {
       valid: false,
-      reason: 'Please do not put your phone number inside your public nickname.',
+      reason: 'To protect your privacy, do not include a phone number in your username.',
     };
   }
   const compact = normalizeForCompare(cleaned);
-  if (RESERVED_TERMS.some((term) => compact.includes(normalizeForCompare(term)))) {
+  if (
+    EXACT_ONLY_RESERVED.some((term) => compact === normalizeForCompare(term)) ||
+    EXACT_OR_PREFIX_RESERVED.some((term) => {
+      const norm = normalizeForCompare(term);
+      return compact === norm || compact.startsWith(norm);
+    })
+  ) {
     return {
       valid: false,
-      reason: 'That nickname uses a reserved word. Please pick a different one.',
+      reason: 'This username is reserved. Please choose a different name.',
     };
   }
 
-  // Privacy guard: nickname must be clearly different from real legal name
+  // Privacy protection: username must be distinct from legal name
   const realFullCompact = normalizeForCompare(realName || '');
   const realTokens = getRealNameTokens(realName);
   if (
@@ -131,8 +146,7 @@ export function validatePublicNickname(
     return {
       valid: false,
       tooCloseToRealName: true,
-      reason:
-        'For your privacy, pick a nickname different from your real name (or tap "Pick one for me").',
+      reason: 'To protect your privacy, your username cannot include your legal name.',
     };
   }
 

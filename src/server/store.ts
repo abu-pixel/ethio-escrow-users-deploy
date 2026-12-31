@@ -334,6 +334,28 @@ function normalizeDatabaseState(raw: DatabaseState): DatabaseState {
       }
     }
   }
+  for (const tr of s.cryptoTransfers || []) {
+    if (tr.direction === 'INTERNAL') {
+      const sender = s.users[tr.userId];
+      if (sender) {
+        const pubSender = resolvePublicDisplayName(sender);
+        if (tr.userName !== pubSender) {
+          tr.userName = pubSender;
+          needsMigrationPersist = true;
+        }
+      }
+      if (tr.recipientUserId) {
+        const recipient = s.users[tr.recipientUserId];
+        if (recipient) {
+          const pubRecipient = resolvePublicDisplayName(recipient);
+          if (tr.recipientUserName !== pubRecipient) {
+            tr.recipientUserName = pubRecipient;
+            needsMigrationPersist = true;
+          }
+        }
+      }
+    }
+  }
 
   return s;
 }
@@ -2357,6 +2379,7 @@ function buildAdminUserEntry(u: UserRecord) {
     identifier: u.identifier,
     canonicalIdentifier: u.canonicalIdentifier,
     fullName: u.fullName,
+    nickname: u.nickname || resolvePublicDisplayName(u),
     role: u.role,
     walletAddress: u.walletAddress,
     walletVerified: Boolean(u.walletVerified),

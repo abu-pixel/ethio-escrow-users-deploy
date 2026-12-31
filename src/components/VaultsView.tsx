@@ -556,10 +556,14 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
       const buyerProfile = safeCounterparties.find((c) => c.id === activeEscrow.buyerId);
       const sellerProfile = safeCounterparties.find((c) => c.id === activeEscrow.sellerId);
       const buyerAddress = (
-        activeEscrow.buyerId === user.id ? conn.address : buyerProfile?.walletAddress
+        activeEscrow.buyerId === user.id
+          ? conn.address
+          : activeEscrow.buyerWalletAddress || buyerProfile?.walletAddress
       ) as `0x${string}` | undefined;
       const sellerAddress = (
-        activeEscrow.sellerId === user.id ? conn.address : sellerProfile?.walletAddress
+        activeEscrow.sellerId === user.id
+          ? conn.address
+          : activeEscrow.sellerWalletAddress || sellerProfile?.walletAddress
       ) as `0x${string}` | undefined;
 
       if (!buyerAddress || !sellerAddress) {

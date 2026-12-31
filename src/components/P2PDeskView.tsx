@@ -15,6 +15,7 @@ import {
 } from 'lucide-react';
 import { BalanceHeroPanel } from './BalanceHeroPanel.tsx';
 import { escrowApi } from '../lib/api.ts';
+import { resolvePublicDisplayName } from '../lib/nickname.ts';
 import {
   ETHIOPIAN_PAYMENT_RAILS,
   PAYMENT_RAIL_LABELS,
@@ -309,10 +310,10 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
             <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-emerald-200/90 tabular-nums">
               <span>0% Deposit</span>
               <span aria-hidden="true">·</span>
-              <span>{((paymentConfig?.cryptoSellerFeeRate ?? 0.01) * 100).toFixed(1)}% In-App Trade</span>
+              <span>{Number(((paymentConfig?.cryptoSellerFeeRate ?? 0.01) * 100).toFixed(2))}% In-App Trade</span>
               <span aria-hidden="true">·</span>
               <span>
-                {((paymentConfig?.externalTransferFeeRate ?? 0.06) * 100).toFixed(1)}% External Withdrawal (+ gas, up to 48h)
+                {Number(((paymentConfig?.externalTransferFeeRate ?? 0.06) * 100).toFixed(2))}% External Withdrawal (+ gas, up to 48h)
               </span>
             </div>
           </div>
@@ -960,6 +961,15 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
             </div>
 
             <form onSubmit={handlePublishOffer} className="mt-4 space-y-3">
+              {user && (
+                <div className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-950 dark:border-emerald-900/60 dark:bg-emerald-950/30 dark:text-emerald-200">
+                  Shown on this offer as:{' '}
+                  <strong className="font-semibold">{resolvePublicDisplayName(user)}</strong>{' '}
+                  <span className="text-emerald-800/80 dark:text-emerald-300/80">
+                    (your legal name stays private)
+                  </span>
+                </div>
+              )}
               {publishError && (
                 <div className="space-y-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/60 dark:bg-red-950/50 dark:text-red-300">
                   <div>{publishError}</div>

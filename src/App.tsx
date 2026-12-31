@@ -16,6 +16,7 @@ import type { LegalSectionTab } from './components/LegalSupportModal.tsx';
 import { APP_FEATURES, type AppFeatureId } from './features/registry.ts';
 import { useOnlineStatus, usePWAInstall } from './hooks/usePWAInstall.ts';
 import { ApiError, escrowApi } from './lib/api.ts';
+import { resolvePublicDisplayName } from './lib/nickname.ts';
 import {
   readPersistedSessionSync,
   requestPersistentAppStorage,
@@ -510,7 +511,7 @@ export default function App() {
               onClick={() => setAuthModalOpen(true)}
               className="inline-flex min-h-[40px] max-w-[130px] items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-800 sm:max-w-[190px] sm:px-4"
             >
-              <span className="truncate">{user ? user.fullName : 'Sign In'}</span>
+              <span className="truncate">{user ? resolvePublicDisplayName(user) : 'Sign In'}</span>
             </button>
           </div>
         </div>
@@ -524,7 +525,7 @@ export default function App() {
               <span>
                 Hi,{' '}
                 <strong className="font-semibold text-slate-900 dark:text-slate-200">
-                  {user.fullName}
+                  {resolvePublicDisplayName(user)}
                 </strong>{' '}
                 · {escrows.length} {escrows.length === 1 ? 'trade' : 'trades'}
                 {arbitrationCases.length > 0 ? ` · ${arbitrationCases.length} open problem` : ''}
@@ -922,6 +923,8 @@ export default function App() {
             token={token}
             onRequireAuth={() => setAuthModalOpen(true)}
             onAccountDeleted={handleSignOut}
+            inAppFeeRate={paymentConfig?.cryptoSellerFeeRate}
+            externalFeeRate={paymentConfig?.externalTransferFeeRate}
           />
         )}
       </Suspense>

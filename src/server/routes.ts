@@ -374,6 +374,7 @@ apiRouter.get('/counterparties', (_req: AuthedRequest, res) => {
   const masked = listCounterparties().map((c) => ({
     ...c,
     identifier: maskIdentifierHint(c.identifier),
+    walletAddress: '',
   }));
   res.json({ counterparties: masked });
 });
@@ -534,15 +535,23 @@ apiRouter.post('/auth/register', authRateLimiter, async (req, res) => {
       .filter(Boolean)
   );
   const rawNick = parsed.data.nickname?.trim() || '';
-  const nickCheck = rawNick ? validatePublicNickname(rawNick, fullName) : null;
-  const assignedNickname: string =
-    nickCheck &&
-    nickCheck.valid &&
-    nickCheck.nickname &&
-    nickCheck.normalized &&
-    !takenNicknames.has(nickCheck.normalized)
-      ? nickCheck.nickname
-      : generateSafeNickname(fullName, takenNicknames);
+  let assignedNickname: string;
+  if (rawNick) {
+    const nickCheck = validatePublicNickname(rawNick, fullName);
+    if (!nickCheck.valid || !nickCheck.nickname || !nickCheck.normalized) {
+      return res.status(400).json({
+        error: nickCheck.reason || 'Please choose a different username.',
+      });
+    }
+    if (takenNicknames.has(nickCheck.normalized)) {
+      return res.status(409).json({
+        error: 'That username is already taken. Please try another or select Suggest one.',
+      });
+    }
+    assignedNickname = nickCheck.nickname;
+  } else {
+    assignedNickname = generateSafeNickname(fullName, takenNicknames);
+  }
 
   const newUser: UserRecord = {
     id: 'usr_' + crypto.randomUUID().slice(0, 12),
@@ -1808,12 +1817,12 @@ apiRouter.post('/auth/security', requireAuth, async (req: AuthedRequest, res) =>
   if (parsed.data.nickname !== undefined) {
     const nickCheck = validatePublicNickname(parsed.data.nickname, user.fullName);
     if (!nickCheck.valid || !nickCheck.nickname || !nickCheck.normalized) {
-      return res.status(400).json({ error: nickCheck.reason || 'Pick a different public nickname.' });
+      return res.status(400).json({ error: nickCheck.reason || 'Please choose a different username.' });
     }
     const existingNickOwner = findUserByNickname(nickCheck.nickname, user.id);
     if (existingNickOwner) {
       return res.status(409).json({
-        error: 'That public nickname is already taken. Try adding a number or tap "Pick one for me".',
+        error: 'That username is already taken. Please try another or select Suggest one.',
       });
     }
     if (user.nickname !== nickCheck.nickname) {
@@ -2678,14 +2687,24 @@ apiRouter.post(
       `Ethio-Escrow Alert: New P2P trade ${escrowId}\n${parsed.data.cryptoAmount} ${offer.cryptoAsset} for ${fiatEtb.toLocaleString()} ETB (${parsed.data.paymentRail}).\nCrypto is safely locked in escrow. Payment window: 30 minutes.`
     );
 
-    return res.status(201).json({ escrow: order });
+    return res.status(201).json({ escrow: attachParticipantWallets(order) });
   }
 );
+
+function attachParticipantWallets(order: EscrowOrderRecord) {
+  const buyer = findUserById(order.buyerId);
+  const seller = findUserById(order.sellerId);
+  return {
+    ...order,
+    buyerWalletAddress: buyer?.walletAddress || undefined,
+    sellerWalletAddress: seller?.walletAddress || undefined,
+  };
+}
 
 apiRouter.get('/escrows', requireAuth, (req: AuthedRequest, res) => {
   const user = findUserById(req.user!.userId);
   if (!user) return res.status(404).json({ error: 'User not found' });
-  const escrows = listEscrowsForUser(user.id, user.role === 'ARBITRATOR');
+  const escrows = listEscrowsForUser(user.id, user.role === 'ARBITRATOR').map(attachParticipantWallets);
   return res.json({
     escrows,
     claimableBalances: getClaimableBalances(user.id),
@@ -2698,9 +2717,11 @@ apiRouter.get('/arbitration/cases', requireAuth, (req: AuthedRequest, res) => {
   const user = findUserById(req.user!.userId);
   if (!user) return res.status(404).json({ error: 'User not found' });
   if (user.role === 'ARBITRATOR') {
-    return res.json({ cases: listDisputedEscrows() });
+    return res.json({ cases: listDisputedEscrows().map(attachParticipantWallets) });
   }
-  const ownDisputes = listEscrowsForUser(user.id).filter((e) => e.status === 'DISPUTED');
+  const ownDisputes = listEscrowsForUser(user.id)
+    .filter((e) => e.status === 'DISPUTED')
+    .map(attachParticipantWallets);
   return res.json({ cases: ownDisputes });
 });
 
@@ -2863,7 +2884,7 @@ apiRouter.post(
         });
       }
       return res.status(201).json({
-        escrow: lockResult.escrow,
+        escrow: attachParticipantWallets(lockResult.escrow),
         claimableBalances: getClaimableBalances(actor.id),
         lockedBalances: getLockedBalances(actor.id),
         balanceBreakdown: getUserBalanceBreakdown(actor.id),
@@ -2871,7 +2892,7 @@ apiRouter.post(
     }
 
     await saveEscrow(order);
-    return res.status(201).json({ escrow: order });
+    return res.status(201).json({ escrow: attachParticipantWallets(order) });
   }
 );
 
@@ -6124,7 +6145,8 @@ function sanitizeAdminSettings(settings: PlatformAdminSettings) {
   };
 }
 
-apiRouter.get('/admin/status', (_req: Request, res: Response) => {
+apiRouter.get('/admin/status', async (_req: Request, res: Response) => {
+  await syncStateFromRemoteIfStale(true);
   syncStoreFromDisk();
   const cfg = getAdminSettings();
   const passkeys = cfg.passkeys || [];
@@ -6609,13 +6631,13 @@ apiRouter.post(
       });
     }
 
-    const passOk = isEnvAdminPasscodeConfigured()
-      ? verifyEnvAdminPasscode(parsed.data.passcode)
-      : Boolean(
-          cfg.adminPasscodeHash &&
-            cfg.adminPasscodeSalt &&
-            verifyPassword(parsed.data.passcode.trim(), cfg.adminPasscodeSalt, cfg.adminPasscodeHash)
-        );
+    const candidatePass = parsed.data.passcode.trim();
+    const hasUiPasscode = Boolean(cfg.adminPasscodeHash && cfg.adminPasscodeSalt);
+    const uiPassValid = hasUiPasscode
+      ? verifyPassword(candidatePass, cfg.adminPasscodeSalt!, cfg.adminPasscodeHash!)
+      : false;
+    const envPassValid = isEnvAdminPasscodeConfigured() ? verifyEnvAdminPasscode(candidatePass) : false;
+    const passOk = uiPassValid || envPassValid;
 
     const hasRecCode = Boolean(cfg.recoveryCodeHash && cfg.recoveryCodeSalt);
     const recOk =
@@ -6708,6 +6730,12 @@ apiRouter.post('/admin/pattern-login', strictAdminAuthRateLimiter, async (req: R
   const ip = getRequestIp(req);
   const deviceHash = getDeviceFingerprintHash(req);
   const cfg = getAdminSettings();
+  const activeLevel = cfg.adminSecurityLevel || 'OPEN';
+  if (activeLevel !== 'PATTERN') {
+    return res.status(403).json({
+      error: 'Pattern lock is not active right now. Sign in with your current Admin lock method.',
+    });
+  }
 
   const parsed = AdminPatternLoginSchema.safeParse(req.body);
   if (!parsed.success || new Set(parsed.data.pattern).size !== parsed.data.pattern.length) {
@@ -7380,9 +7408,11 @@ apiRouter.patch('/admin/settings', requireAdmin, async (req: AuthedAdminRequest,
     }
     if (parsed.data.cryptoSellerFeeRate !== undefined) {
       s.cryptoSellerFeeRate = Number(parsed.data.cryptoSellerFeeRate.toFixed(5));
+      s.feePolicyVersion = Math.max(s.feePolicyVersion || 0, 5);
     }
     if (parsed.data.externalTransferFeeRate !== undefined) {
       s.externalTransferFeeRate = Number(parsed.data.externalTransferFeeRate.toFixed(5));
+      s.feePolicyVersion = Math.max(s.feePolicyVersion || 0, 5);
     }
     if (parsed.data.platformFrozen !== undefined) {
       s.platformFrozen = parsed.data.platformFrozen;

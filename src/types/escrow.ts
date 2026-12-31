@@ -318,8 +318,10 @@ export interface EscrowOrder {
   onchainEscrowId: number;
   buyerId: string;
   buyerName: string;
+  buyerWalletAddress?: string;
   sellerId: string;
   sellerName: string;
+  sellerWalletAddress?: string;
   sellerReceivingRails?: ReceivingRails;
   nicheCategory: NicheCategory;
   title: string;

@@ -13,6 +13,8 @@ interface LegalSupportModalProps {
   token: string | null;
   onRequireAuth: () => void;
   onAccountDeleted: () => void;
+  inAppFeeRate?: number;
+  externalFeeRate?: number;
 }
 
 export const LegalSupportModal: React.FC<LegalSupportModalProps> = ({
@@ -23,7 +25,11 @@ export const LegalSupportModal: React.FC<LegalSupportModalProps> = ({
   token,
   onRequireAuth,
   onAccountDeleted,
+  inAppFeeRate,
+  externalFeeRate,
 }) => {
+  const inAppFeePct = Number(((inAppFeeRate ?? 0.01) * 100).toFixed(2));
+  const externalFeePct = Number(((externalFeeRate ?? 0.06) * 100).toFixed(2));
   const [tab, setTab] = useState<LegalSectionTab>(initialTab);
   const [confirmWord, setConfirmWord] = useState('');
   const [busy, setBusy] = useState(false);
@@ -162,10 +168,12 @@ export const LegalSupportModal: React.FC<LegalSupportModalProps> = ({
                 </li>
                 <li>
                   <strong>Clear Fees Before You Confirm:</strong> In-app trades and member transfers charge{' '}
-                  <strong>1%</strong>, sending crypto out to outside apps (such as Bybit, Binance, or MEXC) charges{' '}
-                  <strong>6%</strong> plus a small per-network gas fee (varies by chain — Base and Polygon are lowest),
-                  and bringing crypto in is <strong>0%</strong> (always shown before you tap confirm). External
-                  transactions may be delayed up to <strong>48 hours</strong> for security review and processing.
+                  <strong>{inAppFeePct}%</strong>, sending crypto out to outside apps (such as Bybit, Binance, or MEXC)
+                  charges <strong>{externalFeePct}%</strong> plus a small per-network gas fee (varies by chain — Base and
+                  Polygon are lowest), and bringing crypto in is <strong>0%</strong> (always shown before you tap
+                  confirm). Rates are managed transparently and any change is shown live before you confirm a trade or
+                  withdrawal. External transactions may be delayed up to <strong>48 hours</strong> for security review and
+                  processing.
                 </li>
               </ul>
             </>

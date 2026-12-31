@@ -65,7 +65,7 @@ Put the **exact same two values** in both `ethio-escrow-users` and `ethio-escrow
 
 - **One Person = One Account Only:** Blocks fake/temp emails, email dot/plus tricks (`a.b+1@gmail.com`), phone format tricks (`0911...` vs `+251911...`), duplicate phones/laptops (Device Key + Hardware Device DNA), duplicate Telebirr/bank numbers, duplicate crypto wallets, and duplicate ID documents.
 - **Anti-Scam Shield:** Crypto locks first, sellers must tick a bank-app confirmation box before releasing (checked on the server too), receipt numbers are stripped and checked for reuse, chat warns against Telegram/WhatsApp/"release first" scams, same-person trades are blocked, and crypto addresses are scan/paste only.
-- **Simple, fair fees:** **1%** inside the app, **1.5%** sending out to another app (Bybit, MEXC, Binance), **0%** receiving deposits.
+- **Flexible, transparent fees:** Both the in-app trade/transfer fee and the external withdrawal fee (+ network gas) are **configurable anytime inside Admin** (0%–25%) and shown clearly before confirming. Incoming deposits are **0%**.
 - **Built-in Self-Service Help:** Open **Help -> Quick Fix & Help** for a live health check, lost-phone recovery steps, searchable plain-English answers, and a 10-second safe trade checklist.
 
 ---
