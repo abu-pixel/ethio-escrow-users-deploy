@@ -79,7 +79,7 @@ export interface ReceivingRails {
 
 export type SettlementMode = 'DIRECT_P2P' | 'OPERATOR_HOLDING';
 
-export type AdminSecurityLevel = 'OPEN' | 'PASSCODE' | 'BIOMETRIC' | 'FORTRESS';
+export type AdminSecurityLevel = 'OPEN' | 'PATTERN' | 'PASSCODE' | 'BIOMETRIC' | 'FORTRESS';
 
 export type HoldingEscrowStage =
   | 'NONE'
@@ -117,6 +117,8 @@ export interface UserRecord {
   identifier: string; // email or +251 phone
   canonicalIdentifier?: string; // normalized form blocking dot/plus/format tricks
   fullName: string;
+  nickname?: string;
+  nicknameNormalized?: string;
   role: UserRole;
   walletAddress: string;
   walletVerified?: boolean;
@@ -594,6 +596,10 @@ export interface PlatformAdminSettings {
   feeCollectionWallets?: FeeCollectionWallet[];
   adminPasscodeHash?: string;
   adminPasscodeSalt?: string;
+  adminPatternHash?: string;
+  adminPatternSalt?: string;
+  adminPatternLength?: number;
+  adminAutoLockMinutes?: number;
   masterEmail?: string;
   passkeys?: OperatorPasskeyCredential[];
   recoveryCodeHash?: string;

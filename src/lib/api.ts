@@ -254,6 +254,7 @@ export const escrowApi = {
   register: (payload: {
     identifier: string;
     fullName: string;
+    nickname?: string;
     password: string;
     role: Extract<UserRole, 'TRADER' | 'MERCHANT'>;
     kycTier: 0 | 1 | 2;
@@ -401,6 +402,7 @@ export const escrowApi = {
     token: string,
     payload: {
       kycTier?: 0 | 1;
+      nickname?: string;
       enablePin?: string;
       disablePin?: boolean;
       currentPin?: string;

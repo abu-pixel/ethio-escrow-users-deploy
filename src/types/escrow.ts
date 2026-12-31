@@ -75,7 +75,7 @@ export interface ChainCapability {
 
 export type SettlementMode = 'DIRECT_P2P' | 'OPERATOR_HOLDING';
 
-export type AdminSecurityLevel = 'OPEN' | 'PASSCODE' | 'BIOMETRIC' | 'FORTRESS';
+export type AdminSecurityLevel = 'OPEN' | 'PATTERN' | 'PASSCODE' | 'BIOMETRIC' | 'FORTRESS';
 
 export type HoldingEscrowStage =
   | 'NONE'
@@ -151,6 +151,7 @@ export interface UserProfile {
   id: string;
   identifier: string;
   fullName: string;
+  nickname?: string;
   role: UserRole;
   walletAddress: string;
   walletVerified?: boolean;
@@ -191,6 +192,7 @@ export interface BalanceBreakdown {
 export interface CounterpartySummary {
   id: string;
   fullName: string;
+  nickname?: string;
   identifier: string;
   role: UserRole;
   walletAddress: string;

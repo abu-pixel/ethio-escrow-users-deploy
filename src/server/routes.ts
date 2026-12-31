@@ -122,6 +122,7 @@ import {
   findP2POfferById,
   findUserById,
   findUserByIdentifier,
+  findUserByNickname,
   getActiveHoldingAccount,
   getAdminDatabaseDiagnostics,
   getAdminPasskeys,
@@ -176,6 +177,7 @@ import {
   revokeOtherAdminSessions,
   saveEscrow,
   settleWithdrawalByAdmin,
+  syncMerchantOfferDisplayName,
   syncStateFromRemoteIfStale,
   syncStoreFromDisk,
   toggleP2POfferByAdmin,
@@ -188,6 +190,11 @@ import {
   withdrawClaimableBalance,
   withEscrowLock,
 } from './store.ts';
+import {
+  generateSafeNickname,
+  resolvePublicDisplayName,
+  validatePublicNickname,
+} from '../lib/nickname.ts';
 import {
   detectWalletPasteMistake,
   extractCryptoPayloadFromScanOrPaste,
@@ -284,6 +291,7 @@ function sanitizeUser(u: UserRecord, includeSupportProfile = false) {
     id: u.id,
     identifier: u.identifier,
     fullName: u.fullName,
+    nickname: u.nickname || resolvePublicDisplayName(u),
     role: u.role,
     walletAddress: u.walletAddress,
     walletVerified: Boolean(u.walletVerified),
@@ -373,6 +381,7 @@ apiRouter.get('/counterparties', (_req: AuthedRequest, res) => {
 const RegisterSchema = z.object({
   identifier: z.string().min(4).max(120),
   fullName: z.string().min(2).max(80),
+  nickname: z.string().max(40).optional(),
   password: z.string().min(8).max(128),
   role: z.enum(['TRADER', 'MERCHANT']).default('TRADER'),
   kycTier: z.union([z.literal(0), z.literal(1), z.literal(2)]).default(2),
@@ -519,11 +528,29 @@ apiRouter.post('/auth/register', authRateLimiter, async (req, res) => {
   const recoveryHashed = hashPassword(recoveryCode);
   const phoneHash = computePhoneBlindHash(supportProfile?.phoneNumber || identifier);
   const idDocumentHash = computeIdDocumentBlindHash(supportProfile);
+  const takenNicknames = new Set(
+    allUsers
+      .map((u) => (u.nicknameNormalized || u.nickname || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const rawNick = parsed.data.nickname?.trim() || '';
+  const nickCheck = rawNick ? validatePublicNickname(rawNick, fullName) : null;
+  const assignedNickname: string =
+    nickCheck &&
+    nickCheck.valid &&
+    nickCheck.nickname &&
+    nickCheck.normalized &&
+    !takenNicknames.has(nickCheck.normalized)
+      ? nickCheck.nickname
+      : generateSafeNickname(fullName, takenNicknames);
+
   const newUser: UserRecord = {
     id: 'usr_' + crypto.randomUUID().slice(0, 12),
     identifier: identifier.trim(),
     canonicalIdentifier: canonicalizeIdentifier(identifier),
     fullName: fullName.trim(),
+    nickname: assignedNickname,
+    nicknameNormalized: assignedNickname.toLowerCase(),
     role,
     walletAddress: '',
     registeredDeviceHash: deviceHash,
@@ -1607,6 +1634,7 @@ apiRouter.delete('/auth/me', requireAuth, async (req: AuthedRequest, res: Respon
 
 const KycPinSchema = z.object({
   kycTier: z.union([z.literal(0), z.literal(1)]).optional(),
+  nickname: z.string().max(40).optional(),
   enablePin: z.string().regex(/^\d{6}$/).optional(),
   disablePin: z.boolean().optional(),
   currentPin: z.string().regex(/^\d{6}$/).optional(),
@@ -1776,6 +1804,25 @@ apiRouter.post('/auth/security', requireAuth, async (req: AuthedRequest, res) =>
     user.supportProfile = nextSupportProfile;
   }
 
+  let nicknameChanged = false;
+  if (parsed.data.nickname !== undefined) {
+    const nickCheck = validatePublicNickname(parsed.data.nickname, user.fullName);
+    if (!nickCheck.valid || !nickCheck.nickname || !nickCheck.normalized) {
+      return res.status(400).json({ error: nickCheck.reason || 'Pick a different public nickname.' });
+    }
+    const existingNickOwner = findUserByNickname(nickCheck.nickname, user.id);
+    if (existingNickOwner) {
+      return res.status(409).json({
+        error: 'That public nickname is already taken. Try adding a number or tap "Pick one for me".',
+      });
+    }
+    if (user.nickname !== nickCheck.nickname) {
+      user.nickname = nickCheck.nickname;
+      user.nicknameNormalized = nickCheck.normalized;
+      nicknameChanged = true;
+    }
+  }
+
   // Refresh privacy-safe blind identity hashes
   user.canonicalIdentifier = user.canonicalIdentifier || canonicalizeIdentifier(user.identifier);
   user.identityHashes = {
@@ -1822,6 +1869,7 @@ apiRouter.post('/auth/security', requireAuth, async (req: AuthedRequest, res) =>
   }
 
   const updatedParts: string[] = [];
+  if (nicknameChanged) updatedParts.push('public nickname');
   if (parsed.data.walletAddress) updatedParts.push('wallet');
   if (parsed.data.receivingRails) updatedParts.push('bank/Telebirr accounts');
   if (parsed.data.supportProfile) updatedParts.push('contact/ID info');
@@ -1835,6 +1883,9 @@ apiRouter.post('/auth/security', requireAuth, async (req: AuthedRequest, res) =>
     getRequestIp(req)
   );
   await updateUser(user);
+  if (nicknameChanged && user.nickname) {
+    await syncMerchantOfferDisplayName(user.id, user.nickname);
+  }
   const token = signAuthToken(user);
   return res.json({ token, user: sanitizeUser(user, true) });
 });
@@ -2217,7 +2268,7 @@ apiRouter.post(
       offer = await createP2POffer({
         id: 'p2p-offer-' + crypto.randomUUID().slice(0, 8),
         merchantId: user.id,
-        merchantName: user.fullName,
+        merchantName: resolvePublicDisplayName(user),
         completionRate: realCompletionRate,
         completedTrades: Math.max(user.completedCount, completedTradesCount),
         avgReleaseMinutes: 5,
@@ -2453,10 +2504,11 @@ apiRouter.post(
       });
     }
 
+    const merchantLegalName = merchantUser?.fullName || offer.merchantName;
     const sellerId = offer.side === 'SELL_CRYPTO' ? offer.merchantId : actor.id;
-    const sellerName = offer.side === 'SELL_CRYPTO' ? offer.merchantName : actor.fullName;
+    const sellerName = offer.side === 'SELL_CRYPTO' ? merchantLegalName : actor.fullName;
     const buyerId = offer.side === 'SELL_CRYPTO' ? actor.id : offer.merchantId;
-    const buyerName = offer.side === 'SELL_CRYPTO' ? actor.fullName : offer.merchantName;
+    const buyerName = offer.side === 'SELL_CRYPTO' ? actor.fullName : merchantLegalName;
 
     // Prevent one buyer from griefing multiple sellers with simultaneous unpaid orders
     if (actor.id === buyerId) {
@@ -3976,7 +4028,7 @@ apiRouter.post(
         recordUserActivity(
           actor,
           'TRANSFER_INTERNAL',
-          `Sent ${parsed.data.amount} ${parsed.data.currency} in-app to ${recipient.fullName}`,
+          `Sent ${parsed.data.amount} ${parsed.data.currency} in-app to ${resolvePublicDisplayName(recipient)}`,
           getRequestIp(req)
         );
         await updateUser(actor);
@@ -6056,6 +6108,9 @@ function sanitizeAdminSettings(settings: PlatformAdminSettings) {
     hasPasscodeConfigured:
       isEnvAdminPasscodeConfigured() ||
       Boolean(settings.adminPasscodeHash && settings.adminPasscodeSalt),
+    hasPatternConfigured: Boolean(settings.adminPatternHash && settings.adminPatternSalt),
+    adminPatternLength: settings.adminPatternLength || 0,
+    adminAutoLockMinutes: settings.adminAutoLockMinutes ?? 5,
     platformFrozen: Boolean(settings.platformFrozen),
     platformFreezeReason: settings.platformFreezeReason || '',
     allowSandboxDemo: Boolean(settings.allowSandboxDemo),
@@ -6079,6 +6134,9 @@ apiRouter.get('/admin/status', (_req: Request, res: Response) => {
     hasRecoveryKey: Boolean(cfg.recoveryCodeHash && cfg.recoveryCodeSalt),
     hasPasscodeConfigured:
       isEnvAdminPasscodeConfigured() || Boolean(cfg.adminPasscodeHash && cfg.adminPasscodeSalt),
+    hasPatternConfigured: Boolean(cfg.adminPatternHash && cfg.adminPatternSalt),
+    adminPatternLength: cfg.adminPatternLength || 0,
+    adminAutoLockMinutes: cfg.adminAutoLockMinutes ?? 5,
     envPasscodeConfigured: isEnvAdminPasscodeConfigured(),
     envEmailConfigured: isEnvAdminEmailConfigured(),
     envOwnerSealConfigured: isEnvOwnerSealConfigured(),
@@ -6507,7 +6565,7 @@ apiRouter.post(
 
 // 3) Emergency Backup Recovery Login (requires passcode + recovery key + optional ownerSeal)
 const AdminRecoveryLoginSchema = z.object({
-  passcode: z.string().min(8).max(128),
+  passcode: z.string().min(6).max(128),
   recoveryKey: z.string().max(128).optional(),
   email: z.string().max(120).optional(),
   ownerSeal: z.string().max(160).optional(),
@@ -6641,6 +6699,50 @@ apiRouter.post('/admin/bootstrap', strictAdminAuthRateLimiter, async (req: Reque
   return res.status(201).json({ token });
 });
 
+const AdminPatternLoginSchema = z.object({
+  pattern: z.array(z.number().int().min(0).max(8)).min(5).max(9),
+});
+
+apiRouter.post('/admin/pattern-login', strictAdminAuthRateLimiter, async (req: Request, res: Response) => {
+  syncStoreFromDisk();
+  const ip = getRequestIp(req);
+  const deviceHash = getDeviceFingerprintHash(req);
+  const cfg = getAdminSettings();
+
+  const parsed = AdminPatternLoginSchema.safeParse(req.body);
+  if (!parsed.success || new Set(parsed.data.pattern).size !== parsed.data.pattern.length) {
+    return res.status(400).json({ error: 'Draw a valid pattern connecting at least 5 dots.' });
+  }
+
+  if (!cfg.adminPatternHash || !cfg.adminPatternSalt) {
+    return res.status(403).json({
+      error: 'Pattern lock is not set up yet. Unlock with your backup password instead.',
+    });
+  }
+
+  const patternKey = parsed.data.pattern.join('-');
+  const patternOk = verifyPassword(patternKey, cfg.adminPatternSalt, cfg.adminPatternHash);
+  if (!patternOk) {
+    const strike = await recordAdminAuthStrike({
+      ip,
+      deviceHash,
+      reason: 'Invalid Admin draw pattern',
+      path: req.originalUrl,
+    });
+    return res.status(strike.bannedNow ? 403 : 401).json({
+      error: strike.bannedNow
+        ? 'Too many wrong patterns. Try again later or contact recovery.'
+        : 'Wrong pattern. Try again or tap "Use backup password instead".',
+      banned: strike.bannedNow,
+    });
+  }
+
+  const token = await createTrackedAdminSession(req, {
+    adminLabel: 'Master Operator (Pattern Lock)',
+  });
+  return res.json({ token });
+});
+
 const AdminLoginSchema = z.object({
   passcode: z.string().min(1).max(128),
   email: z.string().max(120).optional(),
@@ -6737,9 +6839,11 @@ apiRouter.post('/admin/login', strictAdminAuthRateLimiter, async (req: Request, 
 });
 
 const AdminSecurityLevelUpdateSchema = z.object({
-  securityLevel: z.enum(['OPEN', 'PASSCODE', 'BIOMETRIC', 'FORTRESS']),
+  securityLevel: z.enum(['OPEN', 'PATTERN', 'PASSCODE', 'BIOMETRIC', 'FORTRESS']),
   allowAnyAdminDevice: z.boolean().optional(),
   newPasscode: z.string().min(6).max(128).optional(),
+  newPattern: z.array(z.number().int().min(0).max(8)).min(5).max(9).optional(),
+  autoLockMinutes: z.number().int().min(0).max(60).optional(),
   ownerEmail: z.string().email().max(120).optional(),
 });
 
@@ -6747,7 +6851,7 @@ apiRouter.post('/admin/security-level', requireAdmin, async (req: AuthedAdminReq
   const parsed = AdminSecurityLevelUpdateSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({
-      error: 'Select a valid security level (password must be at least 6 characters if provided).',
+      error: 'Check your lock choice (password min 6 chars, pattern min 5 dots).',
     });
   }
 
@@ -6755,12 +6859,26 @@ apiRouter.post('/admin/security-level', requireAdmin, async (req: AuthedAdminReq
   const previousLevel = cfg.adminSecurityLevel || 'OPEN';
   const targetLevel = parsed.data.securityLevel;
   const rotatedPasscode = Boolean(parsed.data.newPasscode?.trim());
+  const rotatedPattern = Boolean(
+    parsed.data.newPattern && new Set(parsed.data.newPattern).size === parsed.data.newPattern.length
+  );
+  if (parsed.data.newPattern && !rotatedPattern) {
+    return res.status(400).json({
+      error: 'Draw a valid pattern without repeating dots (at least 5 dots).',
+    });
+  }
   const hasExistingPass =
     Boolean(cfg.adminPasscodeHash && cfg.adminPasscodeSalt) || isEnvAdminPasscodeConfigured();
+  const hasExistingPattern = Boolean(cfg.adminPatternHash && cfg.adminPatternSalt);
 
   if (targetLevel !== 'OPEN' && !rotatedPasscode && !hasExistingPass) {
     return res.status(400).json({
-      error: 'Set an Admin Password first (min 6 characters) before locking down Admin access.',
+      error: 'Set a backup Admin password (min 6 characters) before locking so you can never get locked out.',
+    });
+  }
+  if (targetLevel === 'PATTERN' && !rotatedPattern && !hasExistingPattern) {
+    return res.status(400).json({
+      error: 'Draw and confirm your pattern (at least 5 dots) before turning on Pattern Lock.',
     });
   }
 
@@ -6769,6 +6887,17 @@ apiRouter.post('/admin/security-level', requireAdmin, async (req: AuthedAdminReq
       const { hash, salt } = hashPassword(parsed.data.newPasscode.trim());
       s.adminPasscodeHash = hash;
       s.adminPasscodeSalt = salt;
+    }
+    if (parsed.data.newPattern && rotatedPattern) {
+      const { hash, salt } = hashPassword(parsed.data.newPattern.join('-'));
+      s.adminPatternHash = hash;
+      s.adminPatternSalt = salt;
+      s.adminPatternLength = parsed.data.newPattern.length;
+    }
+    if (parsed.data.autoLockMinutes !== undefined) {
+      s.adminAutoLockMinutes = parsed.data.autoLockMinutes;
+    } else if (targetLevel !== 'OPEN' && s.adminAutoLockMinutes === undefined) {
+      s.adminAutoLockMinutes = 5;
     }
     if (parsed.data.ownerEmail?.trim()) {
       s.masterEmail = parsed.data.ownerEmail.trim().toLowerCase();
@@ -6779,11 +6908,16 @@ apiRouter.post('/admin/security-level', requireAdmin, async (req: AuthedAdminReq
     s.adminSecurityLevel = targetLevel;
   });
 
-  // When hardening from OPEN or rotating the password, kick out all other old sessions
-  // and immediately return a fresh token so the Admin's current device never gets locked out.
+  // When hardening from OPEN or rotating password/pattern, kick out all other old sessions
+  // and immediately return a fresh token so the Admin's current phone never gets locked out.
   let freshToken: string | undefined;
   let revokedOthers = 0;
-  if ((targetLevel !== 'OPEN' && previousLevel === 'OPEN') || rotatedPasscode || parsed.data.allowAnyAdminDevice === false) {
+  if (
+    (targetLevel !== 'OPEN' && previousLevel === 'OPEN') ||
+    rotatedPasscode ||
+    rotatedPattern ||
+    parsed.data.allowAnyAdminDevice === false
+  ) {
     freshToken = await createTrackedAdminSession(req, {
       adminLabel: `Admin (${targetLevel})`,
     });
@@ -6796,7 +6930,7 @@ apiRouter.post('/admin/security-level', requireAdmin, async (req: AuthedAdminReq
     ipAddress: getRequestIp(req),
     deviceFingerprintHash: getDeviceFingerprintHash(req),
     path: req.originalUrl,
-    details: `Admin security set to ${targetLevel}, anyDevice=${updated.allowAnyAdminDevice !== false}, rotatedPassword=${rotatedPasscode}, revokedOtherSessions=${revokedOthers}.`,
+    details: `Admin security set to ${targetLevel}, anyDevice=${updated.allowAnyAdminDevice !== false}, autoLock=${updated.adminAutoLockMinutes ?? 5}m, rotatedPassword=${rotatedPasscode}, rotatedPattern=${rotatedPattern}, revokedOtherSessions=${revokedOthers}.`,
     actionTaken: 'LOGGED',
   });
 

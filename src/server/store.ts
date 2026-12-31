@@ -17,6 +17,10 @@ import {
   DEFAULT_EXTERNAL_FEE_RATE,
   DEFAULT_IN_APP_FEE_RATE,
 } from '../lib/cryptoFees.ts';
+import {
+  generateSafeNickname,
+  resolvePublicDisplayName,
+} from '../lib/nickname.ts';
 import type {
   AdminSessionRecord,
   BannedEntityRecord,
@@ -299,6 +303,36 @@ function normalizeDatabaseState(raw: DatabaseState): DatabaseState {
   }
   if (cfg.externalTransferFeeRate === undefined) {
     cfg.externalTransferFeeRate = DEFAULT_EXTERNAL_FEE_RATE;
+  }
+
+  // Privacy backfill: ensure every existing user has a unique public nickname
+  // different from their real legal name, and replace real names on live P2P offers.
+  const takenNicks = new Set<string>();
+  for (const u of Object.values(s.users)) {
+    if (u.nickname?.trim()) {
+      const norm = u.nickname.trim().toLowerCase();
+      u.nicknameNormalized = norm;
+      takenNicks.add(norm);
+    }
+  }
+  for (const u of Object.values(s.users)) {
+    if (!u.nickname?.trim()) {
+      const generated = generateSafeNickname(u.fullName, takenNicks);
+      u.nickname = generated;
+      u.nicknameNormalized = generated.toLowerCase();
+      takenNicks.add(u.nicknameNormalized);
+      needsMigrationPersist = true;
+    }
+  }
+  for (const offer of s.p2pOffers) {
+    const merchant = s.users[offer.merchantId];
+    if (merchant) {
+      const pubName = resolvePublicDisplayName(merchant);
+      if (offer.merchantName !== pubName) {
+        offer.merchantName = pubName;
+        needsMigrationPersist = true;
+      }
+    }
   }
 
   return s;
@@ -802,14 +836,51 @@ export function findUserByIdentifier(identifier: string): UserRecord | undefined
   );
 }
 
+export function findUserByNickname(
+  nickname: string,
+  excludeUserId?: string
+): UserRecord | undefined {
+  const norm = nickname.trim().toLowerCase();
+  if (!norm) return undefined;
+  return Object.values(state.users).find(
+    (u) => u.id !== excludeUserId && (u.nicknameNormalized || u.nickname?.toLowerCase()) === norm
+  );
+}
+
+export async function syncMerchantOfferDisplayName(
+  merchantId: string,
+  displayName: string
+): Promise<void> {
+  await ensureInit();
+  let changed = false;
+  for (const offer of state.p2pOffers) {
+    if (offer.merchantId === merchantId && offer.merchantName !== displayName) {
+      offer.merchantName = displayName;
+      changed = true;
+    }
+  }
+  if (changed) {
+    await persistState();
+  }
+}
+
 export function listCounterparties(excludeUserId?: string) {
   return Object.values(state.users)
     .filter((u) => u.id !== excludeUserId && u.role !== 'ARBITRATOR')
-    .map((u) => ({
-      id: u.id, fullName: u.fullName, identifier: u.identifier, role: u.role,
-      walletAddress: u.walletAddress, kycTier: u.kycTier,
-      ratingAvg: u.ratingAvg, completedCount: u.completedCount,
-    }));
+    .map((u) => {
+      const publicName = resolvePublicDisplayName(u);
+      return {
+        id: u.id,
+        fullName: publicName,
+        nickname: publicName,
+        identifier: u.identifier,
+        role: u.role,
+        walletAddress: u.walletAddress,
+        kycTier: u.kycTier,
+        ratingAvg: u.ratingAvg,
+        completedCount: u.completedCount,
+      };
+    });
 }
 
 export async function createUser(user: UserRecord): Promise<UserRecord> {
@@ -1638,7 +1709,7 @@ export async function executeInternalCryptoTransfer(input: {
       const transfer: CryptoTransferRecord = {
         id: 'TXF-' + crypto.randomUUID().slice(0, 8).toUpperCase(),
         userId: fromUser.id,
-        userName: fromUser.fullName,
+        userName: resolvePublicDisplayName(fromUser),
         direction: 'INTERNAL',
         currency,
         grossAmount: Number(amount.toFixed(8)),
@@ -1646,7 +1717,7 @@ export async function executeInternalCryptoTransfer(input: {
         feeAmount,
         netAmount,
         recipientUserId: recipientUser.id,
-        recipientUserName: recipientUser.fullName,
+        recipientUserName: resolvePublicDisplayName(recipientUser),
         txReference,
         status: 'COMPLETED',
         createdAt: now,

@@ -2,6 +2,11 @@ import React, { useState } from 'react';
 import { Check, CheckCircle2, Copy, Download, ExternalLink, KeyRound, LifeBuoy, LogOut, Monitor, Moon, RefreshCw, Send, ShieldCheck, Smartphone, Sun, UserPlus, Wallet, X } from 'lucide-react';
 import { ApiError, escrowApi } from '../lib/api.ts';
 import {
+  generateSafeNickname,
+  resolvePublicDisplayName,
+  validatePublicNickname,
+} from '../lib/nickname.ts';
+import {
   ETHIOPIAN_PAYMENT_RAILS,
   formatReceivingRailsEntries,
   PAYMENT_RAIL_LABELS,
@@ -44,6 +49,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [tab, setTab] = useState<'login' | 'register' | 'recover'>('login');
   const [identifier, setIdentifier] = useState('');
   const [fullName, setFullName] = useState('');
+  const [nickname, setNickname] = useState('');
+  const [editNickname, setEditNickname] = useState(currentUser?.nickname || '');
   const [password, setPassword] = useState('');
   const [role, setRole] = useState<'TRADER' | 'MERCHANT'>('TRADER');
   const [kycTier] = useState<0 | 1 | 2>(2);
@@ -116,6 +123,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
   const [telegramCooldown, setTelegramCooldown] = useState(0);
 
   React.useEffect(() => {
+    setEditNickname(currentUser?.nickname || (currentUser ? resolvePublicDisplayName(currentUser) : ''));
     setTelebirr(currentUser?.receivingRails?.telebirr || '');
     setCbeAccount(currentUser?.receivingRails?.cbeAccount || '');
     setAbyssinia(currentUser?.receivingRails?.abyssinia || '');
@@ -220,6 +228,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
       const res = await escrowApi.register({
         identifier,
         fullName,
+        nickname: nickname.trim() || undefined,
         password,
         role,
         kycTier,
@@ -439,6 +448,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
   const handleUpdateSecurity = async (payload: {
     kycTier?: 0 | 1;
+    nickname?: string;
     enablePin?: string;
     disablePin?: boolean;
     currentPin?: string;
@@ -570,13 +580,73 @@ export const AuthModal: React.FC<AuthModalProps> = ({
         {currentUser ? (
           <div className="mt-5 space-y-5">
             <div className="space-y-1 border-b border-slate-200 pb-4 dark:border-slate-800">
-              <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                {currentUser.fullName}
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                  {resolvePublicDisplayName(currentUser)}
+                </div>
+                <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300">
+                  Public Nickname
+                </span>
+              </div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                Real name (private): <span className="font-medium text-slate-700 dark:text-slate-300">{currentUser.fullName}</span>
               </div>
               <div className="text-xs text-slate-500 dark:text-slate-400">
                 {currentUser.identifier} · {currentUser.role === 'MERCHANT' ? 'Offer Poster' : currentUser.role === 'ARBITRATOR' ? 'Dispute Helper' : 'Buyer & Seller'} · Level {currentUser.kycTier}
               </div>
             </div>
+
+            {/* Public Nickname Privacy Editor */}
+            {(() => {
+              const trimmedEdit = editNickname.trim();
+              const editCheck = trimmedEdit
+                ? validatePublicNickname(trimmedEdit, currentUser.fullName)
+                : null;
+              const currentPub = resolvePublicDisplayName(currentUser);
+              const unchanged = trimmedEdit.toLowerCase() === currentPub.toLowerCase();
+              return (
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 dark:border-slate-800 dark:bg-slate-950/60">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      Public Nickname
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setEditNickname(generateSafeNickname(currentUser.fullName))}
+                      className="text-[11px] font-semibold text-emerald-700 hover:underline dark:text-emerald-400"
+                    >
+                      Pick one for me
+                    </button>
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                    Other users only see this nickname. Your real name stays private for bank/Telebirr checks and support.
+                  </p>
+                  <div className="mt-2.5 flex flex-col gap-2 sm:flex-row">
+                    <input
+                      type="text"
+                      maxLength={24}
+                      value={editNickname}
+                      onChange={(e) => setEditNickname(e.target.value)}
+                      placeholder="e.g. NileTrader48"
+                      className="min-h-[40px] flex-1 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+                    />
+                    <button
+                      type="button"
+                      disabled={loading || !trimmedEdit || unchanged || !editCheck?.valid}
+                      onClick={() => void handleUpdateSecurity({ nickname: trimmedEdit })}
+                      className="min-h-[40px] rounded-lg bg-emerald-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                    >
+                      Save Nickname
+                    </button>
+                  </div>
+                  {editCheck && !editCheck.valid && (
+                    <p className="mt-1.5 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                      {editCheck.reason}
+                    </p>
+                  )}
+                </div>
+              );
+            })()}
 
             {/* Clean pointer to Wallet tab instead of cluttered wallet-binding form */}
             <div className="flex items-start gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50/50 px-3.5 py-3 text-xs text-emerald-950 dark:border-emerald-900/60 dark:bg-emerald-950/20 dark:text-emerald-200">
@@ -1922,7 +1992,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
                 <div>
                   <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
-                    Your Name
+                    Real Name <span className="font-normal text-slate-500 dark:text-slate-400">(kept private — matches your bank/Telebirr)</span>
                   </label>
                   <input
                     type="text"
@@ -1933,6 +2003,43 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                   />
                 </div>
+                {(() => {
+                  const trimmedNick = nickname.trim();
+                  const nickCheck = trimmedNick ? validatePublicNickname(trimmedNick, fullName) : null;
+                  return (
+                    <div>
+                      <div className="flex items-center justify-between gap-2">
+                        <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                          Public Nickname <span className="font-normal text-slate-500 dark:text-slate-400">(what others see)</span>
+                        </label>
+                        <button
+                          type="button"
+                          onClick={() => setNickname(generateSafeNickname(fullName))}
+                          className="text-[11px] font-semibold text-emerald-700 hover:underline dark:text-emerald-400"
+                        >
+                          Pick one for me
+                        </button>
+                      </div>
+                      <input
+                        type="text"
+                        maxLength={24}
+                        value={nickname}
+                        onChange={(e) => setNickname(e.target.value)}
+                        placeholder="e.g. NileTrader48 (optional)"
+                        className="mt-1 w-full rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-sm text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                      />
+                      {nickCheck && !nickCheck.valid ? (
+                        <p className="mt-1 text-[11px] font-medium text-amber-700 dark:text-amber-400">
+                          {nickCheck.reason} If you leave it like this, we will pick a safe one for you.
+                        </p>
+                      ) : (
+                        <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
+                          Must be different from your real name. Leave blank and we will create one automatically.
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
                 <div>
                   <div className="flex items-center justify-between gap-2">
                     <label className="block text-xs font-medium text-slate-700 dark:text-slate-300">
