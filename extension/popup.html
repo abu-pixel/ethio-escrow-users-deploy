@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Ethio-Escrow</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="brand">
+        <img src="icons/icon-192.png" alt="Ethio-Escrow" class="logo" />
+        <div>
+          <h1>Ethio-Escrow</h1>
+          <p>Global Escrow Protection</p>
+        </div>
+      </header>
+
+      <p class="summary">
+        Protect money transfers, goods, freelance milestones, domains, vehicles, real estate, and digital assets directly from your PC.
+      </p>
+
+      <button id="openWindowBtn" type="button" class="btn primary">
+        Open PC App Window
+      </button>
+
+      <div class="grid">
+        <button type="button" class="btn secondary" data-tab="universal">New Escrow</button>
+        <button type="button" class="btn secondary" data-tab="vaults">My Deals</button>
+        <button type="button" class="btn secondary" data-tab="transfers">Wallet</button>
+        <button type="button" class="btn secondary" data-tab="p2p">Exchange</button>
+      </div>
+
+      <button id="openSidePanelBtn" type="button" class="btn subtle">
+        Pin in Browser Side Panel
+      </button>
+
+      <div class="server-box">
+        <label for="appUrlInput">App Server URL</label>
+        <div class="server-row">
+          <input id="appUrlInput" type="url" placeholder="https://your-app-domain" />
+          <button id="saveUrlBtn" type="button" class="btn small">Save</button>
+        </div>
+        <p id="statusMsg" class="status" role="status"></p>
+      </div>
+
+      <footer class="hint">
+        First time on this PC? Click the <strong>Install</strong> icon in your browser address bar once so Ethio-Escrow runs in its own standalone desktop window.
+      </footer>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+</html>

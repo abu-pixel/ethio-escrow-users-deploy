@@ -4,8 +4,10 @@ import {
   AlertTriangle,
   ArrowDownToLine,
   Camera,
+  Check,
   CheckCircle2,
   Clock,
+  Copy,
   CreditCard,
   Download,
   ExternalLink,
@@ -125,6 +127,149 @@ function formatRemaining(isoDate: string, nowMs: number): { label: string; expir
   return { label: `${hours}h ${mins}m left`, expired: false };
 }
 
+function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatTermLabel(key: string): string {
+  const known: Record<string, string> = {
+    deliverable: 'Deliverable',
+    inspectionWindow: 'Inspection Window',
+    acceptanceCriteria: 'Approval Criteria',
+    paymentMethod: 'Payment Method',
+    milestones: 'Milestones',
+    feeSplit: 'Escrow Fee Split',
+  };
+  if (known[key]) return known[key];
+  return key.replace(/([A-Z])/g, ' $1').replace(/^./, (c) => c.toUpperCase());
+}
+
+function parseMilestonesText(raw?: string): Array<{ index: number; label: string; percent: number }> {
+  if (!raw || typeof raw !== 'string') return [];
+  const items: Array<{ index: number; label: string; percent: number }> = [];
+  for (const segment of raw.split('·')) {
+    const cleaned = segment.trim();
+    if (!cleaned) continue;
+    const match = cleaned.match(/^(?:(\d+)\.\s*)?(.+?)\s*\((\d+(?:\.\d+)?)%\)\s*$/);
+    if (match) {
+      items.push({
+        index: match[1] ? Number(match[1]) : items.length + 1,
+        label: match[2].trim(),
+        percent: Number(match[3]),
+      });
+    }
+  }
+  return items;
+}
+
+function isActionNeededForUser(esc: EscrowOrder, userId: string): boolean {
+  const isP2P = esc.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+  const isBuyer = esc.buyerId === userId;
+  const isSeller = esc.sellerId === userId;
+  if (esc.status === 'DISPUTED') return isBuyer || isSeller;
+  if (esc.status === 'CREATED') return (isP2P && isSeller) || (!isP2P && isBuyer);
+  if (esc.status === 'FUNDED') return (isP2P && isBuyer) || (!isP2P && isSeller);
+  if (esc.status === 'PROOF_SUBMITTED') return (isP2P && isSeller) || (!isP2P && isBuyer);
+  return false;
+}
+
+function DealProgressStepper({ status }: { status: EscrowStatus }) {
+  const stages = [
+    { key: 'CREATED', label: 'Created' },
+    { key: 'FUNDED', label: 'Secured' },
+    { key: 'PROOF_SUBMITTED', label: 'Delivered' },
+    { key: 'COMPLETED', label: 'Approved' },
+  ] as const;
+
+  const isException = status === 'DISPUTED' || status === 'REFUNDED' || status === 'CANCELLED';
+  const stageIndexMap: Record<EscrowStatus, number> = {
+    CREATED: 0,
+    FUNDED: 1,
+    PROOF_SUBMITTED: 2,
+    COMPLETED: 3,
+    DISPUTED: 2,
+    REFUNDED: 1,
+    CANCELLED: 0,
+  };
+  const currentIdx = stageIndexMap[status];
+
+  return (
+    <div className="space-y-2 rounded-lg bg-slate-50 px-3.5 py-3 dark:bg-slate-950/60">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+          Deal Progress
+        </span>
+        {isException && (
+          <span
+            className={`inline-flex items-center gap-1 text-[11px] font-semibold ${
+              status === 'DISPUTED'
+                ? 'text-red-700 dark:text-red-400'
+                : 'text-slate-600 dark:text-slate-300'
+            }`}
+          >
+            {status === 'DISPUTED' ? (
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            ) : status === 'REFUNDED' ? (
+              <ArrowDownToLine className="h-3.5 w-3.5 shrink-0" />
+            ) : (
+              <XCircle className="h-3.5 w-3.5 shrink-0" />
+            )}
+            <span>
+              {status === 'DISPUTED'
+                ? 'Paused · Under Dispute Review'
+                : status === 'REFUNDED'
+                ? 'Closed · Funds Refunded'
+                : 'Closed · Cancelled'}
+            </span>
+          </span>
+        )}
+      </div>
+
+      <div className="grid grid-cols-4 gap-2">
+        {stages.map((stage, idx) => {
+          const completed = !isException && (idx < currentIdx || status === 'COMPLETED');
+          const active = !isException && status !== 'COMPLETED' && idx === currentIdx;
+          const halted = isException && idx === currentIdx;
+          const barClass = completed
+            ? 'bg-emerald-700 dark:bg-emerald-500'
+            : active
+            ? 'bg-amber-500 dark:bg-amber-400'
+            : halted
+            ? status === 'DISPUTED'
+              ? 'bg-red-600 dark:bg-red-500'
+              : 'bg-slate-500 dark:bg-slate-400'
+            : 'bg-slate-200 dark:bg-slate-800';
+          const textClass = completed
+            ? 'text-emerald-800 dark:text-emerald-400'
+            : active
+            ? 'text-amber-800 dark:text-amber-300'
+            : halted
+            ? status === 'DISPUTED'
+              ? 'text-red-700 dark:text-red-400'
+              : 'text-slate-700 dark:text-slate-300'
+            : 'text-slate-400 dark:text-slate-500';
+          return (
+            <div key={stage.key} className="min-w-0">
+              <div className={`h-1.5 w-full rounded-full ${barClass}`} />
+              <div className={`mt-1.5 flex items-center gap-1 text-[11px] font-semibold ${textClass}`}>
+                {completed && <CheckCircle2 className="h-3 w-3 shrink-0" />}
+                {active && <Clock className="h-3 w-3 shrink-0" />}
+                {halted && status === 'DISPUTED' && <AlertTriangle className="h-3 w-3 shrink-0" />}
+                <span className="truncate">{stage.label}</span>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 export const VaultsView: React.FC<VaultsViewProps> = ({
   user,
   token,
@@ -144,8 +289,9 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
   );
   const safeWithdrawals = useMemo(() => (Array.isArray(withdrawals) ? withdrawals : []), [withdrawals]);
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'ALL' | EscrowStatus>('ALL');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'ACTION_NEEDED' | EscrowStatus>('ALL');
   const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [summaryCopied, setSummaryCopied] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [proofRef, setProofRef] = useState('');
@@ -215,6 +361,21 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
   useEffect(() => {
     setP2pReleaseChecked(false);
     setBuyerNameMatchChecked(false);
+    setProofRef('');
+    setProofNotes('');
+    setDisputeReason('');
+    setEvidenceNote('');
+    setSecurityPin('');
+    setShowDisputeBox(false);
+    setShowScamBox(false);
+    setScamReason('');
+    setChatInput('');
+    setSmsOrRefInput('');
+    setManualTxHash('');
+    setHashCheckResult(null);
+    setSummaryCopied(false);
+    setQrScanStatus(null);
+    stopReceiptQrCamera();
   }, [selectedId]);
 
   useEffect(() => {
@@ -228,9 +389,32 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
       .catch(() => undefined);
   }, [token]);
 
+  const dealStats = useMemo(() => {
+    const uid = user?.id ?? '';
+    let active = 0;
+    let actionNeeded = 0;
+    let completed = 0;
+    let disputed = 0;
+    for (const e of safeEscrows) {
+      if (e.status === 'CREATED' || e.status === 'FUNDED' || e.status === 'PROOF_SUBMITTED') active += 1;
+      if (e.status === 'COMPLETED') completed += 1;
+      if (e.status === 'DISPUTED') disputed += 1;
+      if (uid && isActionNeededForUser(e, uid)) actionNeeded += 1;
+    }
+    return { active, actionNeeded, completed, disputed };
+  }, [safeEscrows, user?.id]);
+
   const filteredEscrows = useMemo(() => {
     return safeEscrows.filter((e) => {
-      if (statusFilter !== 'ALL' && e.status !== statusFilter) return false;
+      if (statusFilter === 'ACTIVE') {
+        if (e.status !== 'CREATED' && e.status !== 'FUNDED' && e.status !== 'PROOF_SUBMITTED') {
+          return false;
+        }
+      } else if (statusFilter === 'ACTION_NEEDED') {
+        if (!user || !isActionNeededForUser(e, user.id)) return false;
+      } else if (statusFilter !== 'ALL' && e.status !== statusFilter) {
+        return false;
+      }
       if (search.trim()) {
         const q = search.toLowerCase();
         return (
@@ -242,7 +426,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
       }
       return true;
     });
-  }, [safeEscrows, statusFilter, search]);
+  }, [safeEscrows, statusFilter, search, user]);
 
   const activeEscrow = useMemo(() => {
     if (selectedId) {
@@ -751,6 +935,157 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const handleCopySummary = async () => {
+    if (!activeEscrow) return;
+    const feeSplitLabel =
+      activeEscrow.feeSplitPayer === 'BUYER'
+        ? 'Buyer 100%'
+        : activeEscrow.feeSplitPayer === 'SPLIT_50_50'
+        ? 'Split 50 / 50'
+        : 'Seller 100%';
+    const lines = [
+      `Escrow Deal Certificate — ${activeEscrow.id}`,
+      `Title: ${activeEscrow.title}`,
+      `Status: ${activeEscrow.status}`,
+      `Buyer: ${activeEscrow.buyerName}`,
+      `Seller: ${activeEscrow.sellerName}`,
+      `Amount: ${activeEscrow.amount.toLocaleString()} ${activeEscrow.currency}`,
+      `Fee Split: ${feeSplitLabel}`,
+      activeEscrow.buyerTotalDue !== undefined
+        ? `Buyer Total Due: ${activeEscrow.buyerTotalDue.toLocaleString()} ${activeEscrow.currency}`
+        : null,
+      activeEscrow.netRecipientAmount !== undefined
+        ? `Seller Net Payout: ${activeEscrow.netRecipientAmount.toLocaleString()} ${activeEscrow.currency}`
+        : null,
+      `Payment Method: ${activeEscrow.terms?.paymentMethod || PAYMENT_RAIL_LABELS[activeEscrow.paymentRail]}`,
+      `Inspection Window: ${activeEscrow.terms?.inspectionWindow || 'Per agreement'}`,
+      `Sealed Terms SHA-256: ${activeEscrow.termsHash}`,
+      `Generated: ${new Date().toISOString()}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+    try {
+      await navigator.clipboard.writeText(lines);
+      setSummaryCopied(true);
+      setTimeout(() => setSummaryCopied(false), 2200);
+    } catch {
+      setActionError('Could not copy summary automatically. Please download the certificate instead.');
+    }
+  };
+
+  const handleDownloadCertificate = () => {
+    if (!activeEscrow) return;
+    const feeSplitLabel =
+      activeEscrow.feeSplitPayer === 'BUYER'
+        ? 'Buyer 100%'
+        : activeEscrow.feeSplitPayer === 'SPLIT_50_50'
+        ? 'Split 50 / 50'
+        : 'Seller 100%';
+    const feeRatePct = Number(((activeEscrow.sellerServiceFeeRate ?? 0.01) * 100).toFixed(2));
+    const termsEntries = Object.entries(activeEscrow.terms || {}).filter(
+      ([, v]) => typeof v === 'string' && v.trim().length > 0
+    );
+    const parsedCertMilestones = parseMilestonesText(activeEscrow.terms?.milestones);
+    const certMilestoneSectionHtml =
+      parsedCertMilestones.length > 0
+        ? `<h2>Milestone Schedule</h2><table><thead><tr><th>#</th><th>Milestone</th><th>Share</th><th>Amount</th></tr></thead><tbody>${parsedCertMilestones
+            .map(
+              (m) =>
+                `<tr><td class="mono">${escapeHtml(m.index)}</td><td>${escapeHtml(m.label)}</td><td class="mono">${escapeHtml(m.percent)}%</td><td class="mono">${escapeHtml(Number(((activeEscrow.amount * m.percent) / 100).toFixed(4)).toLocaleString())} ${escapeHtml(activeEscrow.currency)}</td></tr>`
+            )
+            .join('')}</tbody></table>`
+        : '';
+    const termsRowsHtml = termsEntries
+      .map(
+        ([k, v]) =>
+          `<tr><td class="label">${escapeHtml(formatTermLabel(k))}</td><td>${escapeHtml(v)}</td></tr>`
+      )
+      .join('');
+    const auditRowsHtml = (activeEscrow.auditLogs || [])
+      .map(
+        (log) =>
+          `<tr><td class="mono">${escapeHtml(log.action)}</td><td>${escapeHtml(log.actorName)}</td><td class="mono">${escapeHtml(new Date(log.createdAt).toLocaleString())}</td></tr>`
+      )
+      .join('');
+
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>${escapeHtml(activeEscrow.id)} — Escrow Deal Certificate</title>
+<style>
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;color:#0f172a;background:#f8fafc;margin:0;padding:24px;}
+  .sheet{max-width:780px;margin:0 auto;background:#ffffff;border:1px solid #cbd5e1;border-radius:12px;padding:32px;}
+  .head{display:flex;justify-content:space-between;align-items:flex-start;gap:16px;border-bottom:2px solid #047857;padding-bottom:16px;margin-bottom:20px;}
+  h1{font-size:20px;margin:0 0 4px;}
+  .sub{font-size:12px;color:#475569;font-family:ui-monospace,SFMono-Regular,monospace;}
+  .badge{font-size:12px;font-weight:700;color:#047857;text-transform:uppercase;letter-spacing:.04em;}
+  .grid{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:20px;}
+  .kv{padding:10px 12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;}
+  .k{font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:.04em;margin-bottom:3px;}
+  .v{font-size:14px;font-weight:600;}
+  .mono{font-family:ui-monospace,SFMono-Regular,monospace;word-break:break-all;}
+  h2{font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:#334155;border-bottom:1px solid #e2e8f0;padding-bottom:6px;margin:22px 0 10px;}
+  table{width:100%;border-collapse:collapse;font-size:12px;}
+  td,th{text-align:left;padding:7px 8px;border-bottom:1px solid #e2e8f0;vertical-align:top;}
+  td.label{color:#64748b;width:30%;font-weight:600;}
+  .hash{background:#f1f5f9;border:1px solid #cbd5e1;border-radius:8px;padding:10px 12px;font-size:12px;font-family:ui-monospace,SFMono-Regular,monospace;word-break:break-all;}
+  .foot{margin-top:24px;font-size:11px;color:#64748b;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;}
+  @media print{body{background:#fff;padding:0;}.sheet{border:none;border-radius:0;}}
+</style>
+</head>
+<body>
+<div class="sheet">
+  <div class="head">
+    <div>
+      <h1>Escrow Deal Certificate</h1>
+      <div class="sub">${escapeHtml(activeEscrow.id)} · On-Chain Vault #${escapeHtml(activeEscrow.onchainEscrowId)}</div>
+    </div>
+    <div style="text-align:right">
+      <div class="badge">${escapeHtml(activeEscrow.status)}</div>
+      <div class="sub">${escapeHtml(new Date().toUTCString())}</div>
+    </div>
+  </div>
+  <div class="grid">
+    <div class="kv"><div class="k">Deal Title</div><div class="v">${escapeHtml(activeEscrow.title)}</div></div>
+    <div class="kv"><div class="k">Deal Category</div><div class="v">${escapeHtml(getNicheLabel(activeEscrow.nicheCategory))}</div></div>
+    <div class="kv"><div class="k">Buyer</div><div class="v">${escapeHtml(activeEscrow.buyerName)}</div></div>
+    <div class="kv"><div class="k">Seller</div><div class="v">${escapeHtml(activeEscrow.sellerName)}</div></div>
+    <div class="kv"><div class="k">Principal Amount</div><div class="v mono">${escapeHtml(activeEscrow.amount.toLocaleString())} ${escapeHtml(activeEscrow.currency)}</div></div>
+    <div class="kv"><div class="k">Fee Split (${escapeHtml(feeRatePct)}%)</div><div class="v">${escapeHtml(feeSplitLabel)}</div></div>
+    <div class="kv"><div class="k">Buyer Total Due</div><div class="v mono">${escapeHtml((activeEscrow.buyerTotalDue ?? activeEscrow.amount).toLocaleString())} ${escapeHtml(activeEscrow.currency)}</div></div>
+    <div class="kv"><div class="k">Seller Net Payout</div><div class="v mono">${escapeHtml((activeEscrow.netRecipientAmount ?? activeEscrow.amount).toLocaleString())} ${escapeHtml(activeEscrow.currency)}</div></div>
+    <div class="kv"><div class="k">Payment Rail / Method</div><div class="v">${escapeHtml(activeEscrow.terms?.paymentMethod || PAYMENT_RAIL_LABELS[activeEscrow.paymentRail])}</div></div>
+    <div class="kv"><div class="k">Custody Verification</div><div class="v">${escapeHtml((activeEscrow.custodyVerification || 'NONE').replace(/_/g, ' '))}</div></div>
+  </div>
+  <h2>Sealed Agreement Terms</h2>
+  <table><tbody>${termsRowsHtml || '<tr><td>No additional terms recorded.</td></tr>'}</tbody></table>
+  ${certMilestoneSectionHtml}
+  <h2>Tamper-Proof Agreement Hash (SHA-256)</h2>
+  <div class="hash">${escapeHtml(activeEscrow.termsHash)}</div>
+  <h2>Immutable Audit Timeline</h2>
+  <table>
+    <thead><tr><th>Action</th><th>Actor</th><th>Timestamp</th></tr></thead>
+    <tbody>${auditRowsHtml}</tbody>
+  </table>
+  <div class="foot">
+    <span>Verified offline printable record · Ethio-Escrow Universal Vault</span>
+    <span>Tip: Use your browser&apos;s Print menu to save as PDF.</span>
+  </div>
+</div>
+</body>
+</html>`;
+
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeEscrow.id}-escrow-certificate.html`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const isP2P = activeEscrow?.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
   const isBuyer = activeEscrow?.buyerId === user.id;
   const isSeller = activeEscrow?.sellerId === user.id;
@@ -769,6 +1104,8 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
   const canDispute =
     (activeEscrow?.status === 'FUNDED' || activeEscrow?.status === 'PROOF_SUBMITTED') &&
     (isBuyer || isSeller);
+  const canCancelDraft =
+    activeEscrow?.status === 'CREATED' && (isBuyer || isSeller);
   const canVoluntaryCancel =
     activeEscrow?.status === 'FUNDED' && ((isP2P && isBuyer) || (!isP2P && isSeller));
   const canFunderReclaimTimeout =
@@ -967,6 +1304,64 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
         </div>
       )}
 
+      {/* Compact 4-Column KPI Summary Strip */}
+      <div className="grid grid-cols-2 gap-3 border-y border-slate-200 py-3.5 dark:border-slate-800 sm:grid-cols-4">
+        <button
+          type="button"
+          onClick={() => setStatusFilter('ACTIVE')}
+          className="text-left transition-opacity hover:opacity-80"
+        >
+          <div className="text-[11px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">
+            Active Deals
+          </div>
+          <div className="mt-0.5 font-mono text-2xl font-bold text-slate-900 tabular-nums dark:text-slate-100">
+            {dealStats.active}
+          </div>
+        </button>
+        <button
+          type="button"
+          onClick={() => setStatusFilter('ACTION_NEEDED')}
+          className="text-left transition-opacity hover:opacity-80"
+        >
+          <div className="text-[11px] font-medium uppercase tracking-wide text-amber-700 dark:text-amber-400">
+            Action Needed
+          </div>
+          <div className="mt-0.5 font-mono text-2xl font-bold text-amber-700 tabular-nums dark:text-amber-400">
+            {dealStats.actionNeeded}
+          </div>
+        </button>
+        <button
+          type="button"
+          onClick={() => setStatusFilter('COMPLETED')}
+          className="text-left transition-opacity hover:opacity-80"
+        >
+          <div className="text-[11px] font-medium uppercase tracking-wide text-emerald-700 dark:text-emerald-400">
+            Completed
+          </div>
+          <div className="mt-0.5 font-mono text-2xl font-bold text-emerald-700 tabular-nums dark:text-emerald-400">
+            {dealStats.completed}
+          </div>
+        </button>
+        <button
+          type="button"
+          onClick={() => setStatusFilter('DISPUTED')}
+          className="text-left transition-opacity hover:opacity-80"
+        >
+          <div className="text-[11px] font-medium uppercase tracking-wide text-slate-500 dark:text-slate-400">
+            In Dispute
+          </div>
+          <div
+            className={`mt-0.5 font-mono text-2xl font-bold tabular-nums ${
+              dealStats.disputed > 0
+                ? 'text-red-700 dark:text-red-400'
+                : 'text-slate-900 dark:text-slate-100'
+            }`}
+          >
+            {dealStats.disputed}
+          </div>
+        </button>
+      </div>
+
       {/* Search & Status Filters */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="relative w-full min-w-0 flex-1 sm:max-w-xs">
@@ -981,7 +1376,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
         </div>
 
         <div className="flex flex-wrap gap-1 rounded-lg bg-slate-200/70 p-1 dark:bg-slate-800">
-          {(['ALL', 'FUNDED', 'PROOF_SUBMITTED', 'DISPUTED', 'COMPLETED', 'REFUNDED'] as const).map(
+          {(['ALL', 'ACTIVE', 'ACTION_NEEDED', 'FUNDED', 'PROOF_SUBMITTED', 'DISPUTED', 'COMPLETED', 'REFUNDED'] as const).map(
             (st) => (
               <button
                 key={st}
@@ -993,7 +1388,13 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                     : 'text-slate-600 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
                 }`}
               >
-                {st === 'ALL' ? 'All' : st.replace('_', ' ')}
+                {st === 'ALL'
+                  ? 'All'
+                  : st === 'ACTIVE'
+                  ? `Active (${dealStats.active})`
+                  : st === 'ACTION_NEEDED'
+                  ? `Action Needed (${dealStats.actionNeeded})`
+                  : st.replace('_', ' ')}
               </button>
             )
           )}
@@ -1083,12 +1484,28 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                     </div>
                   )}
                   {(activeEscrow.sellerServiceFeeAmount || 0) > 0 && (
-                    <div className="mt-0.5 font-mono text-[11px] text-slate-600 tabular-nums dark:text-slate-400">
-                      Fee ({Number(((activeEscrow.sellerServiceFeeRate ?? 0.01) * 100).toFixed(2))}%): -
-                      {activeEscrow.sellerServiceFeeAmount} {activeEscrow.currency} · Net:{' '}
-                      <strong className="text-emerald-700 dark:text-emerald-400">
-                        {activeEscrow.netRecipientAmount} {activeEscrow.currency}
-                      </strong>
+                    <div className="mt-0.5 space-y-0.5 font-mono text-[11px] text-slate-600 tabular-nums dark:text-slate-400">
+                      <div>
+                        Fee ({Number(((activeEscrow.sellerServiceFeeRate ?? 0.01) * 100).toFixed(2))}%
+                        {activeEscrow.feeSplitPayer === 'BUYER'
+                          ? ' · Buyer pays'
+                          : activeEscrow.feeSplitPayer === 'SPLIT_50_50'
+                          ? ' · Split 50/50'
+                          : ''}
+                        ): {activeEscrow.sellerServiceFeeAmount} {activeEscrow.currency} · Net:{' '}
+                        <strong className="text-emerald-700 dark:text-emerald-400">
+                          {activeEscrow.netRecipientAmount} {activeEscrow.currency}
+                        </strong>
+                      </div>
+                      {activeEscrow.buyerTotalDue !== undefined &&
+                        activeEscrow.buyerTotalDue > activeEscrow.amount && (
+                          <div>
+                            Buyer locked total:{' '}
+                            <strong className="text-slate-900 dark:text-slate-100">
+                              {activeEscrow.buyerTotalDue.toLocaleString()} {activeEscrow.currency}
+                            </strong>
+                          </div>
+                        )}
                     </div>
                   )}
                   <div className="mt-1 flex flex-col items-end gap-1">
@@ -1100,6 +1517,33 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                     )}
                   </div>
                 </div>
+              </div>
+
+              {/* 5-Stage Visual Progress Stepper */}
+              <DealProgressStepper status={activeEscrow.status} />
+
+              {/* Downloadable Deal Certificate & Copy Summary */}
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleDownloadCertificate}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                >
+                  <Download className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
+                  <span>Download Certificate</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCopySummary}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-800 transition-colors hover:bg-slate-50 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                >
+                  {summaryCopied ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5 text-slate-500 dark:text-slate-400" />
+                  )}
+                  <span>{summaryCopied ? 'Summary Copied' : 'Copy Summary'}</span>
+                </button>
               </div>
 
               {/* Operator Holding Payment & Payout Route (OPERATOR_HOLDING mode) */}
@@ -1200,11 +1644,41 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                 <dl className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                   {Object.entries(activeEscrow.terms).map(([k, v]) => (
                     <div key={k}>
-                      <dt className="text-slate-500 dark:text-slate-400">{k}</dt>
+                      <dt className="text-slate-500 dark:text-slate-400">{formatTermLabel(k)}</dt>
                       <dd className="font-medium text-slate-800 dark:text-slate-200">{v}</dd>
                     </div>
                   ))}
                 </dl>
+                {(() => {
+                  const parsedMilestones = parseMilestonesText(activeEscrow.terms?.milestones);
+                  if (parsedMilestones.length === 0) return null;
+                  return (
+                    <div className="mt-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-950/50">
+                      <div className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                        Milestone Payout Schedule
+                      </div>
+                      <div className="divide-y divide-slate-200/70 dark:divide-slate-800">
+                        {parsedMilestones.map((m) => (
+                          <div
+                            key={`${m.index}-${m.label}`}
+                            className="flex items-center justify-between gap-3 py-1.5 text-xs"
+                          >
+                            <span className="font-medium text-slate-800 dark:text-slate-200">
+                              {m.index}. {m.label}
+                            </span>
+                            <span className="shrink-0 font-mono text-[11px] text-slate-600 tabular-nums dark:text-slate-300">
+                              {m.percent}% ·{' '}
+                              <strong className="text-slate-900 dark:text-slate-100">
+                                {Number(((activeEscrow.amount * m.percent) / 100).toFixed(4)).toLocaleString()}{' '}
+                                {activeEscrow.currency}
+                              </strong>
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })()}
                 <div className="pt-2">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400 break-all">
@@ -1559,7 +2033,12 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                     onClick={() => runTransition('MARK_FUNDED')}
                     className="min-h-[44px] rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
                   >
-                    Lock Deal Now
+                    Lock{' '}
+                    {(isP2P
+                      ? activeEscrow.amount
+                      : activeEscrow.buyerTotalDue ?? activeEscrow.amount
+                    ).toLocaleString()}{' '}
+                    {activeEscrow.currency} Now
                   </button>
                 )}
 
@@ -1652,6 +2131,17 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                         </button>
                       </div>
                     </div>
+                  )}
+
+                  {canCancelDraft && (
+                    <button
+                      type="button"
+                      disabled={busyAction}
+                      onClick={() => runTransition('CANCEL_OR_TIMEOUT')}
+                      className="min-h-[44px] rounded-lg border border-slate-300 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50 dark:border-slate-700 dark:text-slate-300 dark:hover:bg-slate-800"
+                    >
+                      Cancel Draft Agreement
+                    </button>
                   )}
 
                   {(canVoluntaryCancel || canFunderReclaimTimeout) && (
@@ -1848,7 +2338,7 @@ export const VaultsView: React.FC<VaultsViewProps> = ({
                 <div className="mt-2 max-h-48 space-y-2 overflow-y-auto rounded-lg bg-slate-50 p-3 text-xs dark:bg-slate-950/60">
                   {(activeEscrow.messages || []).length === 0 ? (
                     <div className="text-slate-500 dark:text-slate-400">
-                      No messages yet. Coordinate Telebirr/CBE details or delivery handoff here.
+                      No messages yet. Coordinate delivery, milestones, or payment confirmation here.
                     </div>
                   ) : (
                     activeEscrow.messages!.map((msg) => (

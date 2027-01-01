@@ -547,6 +547,7 @@ export const escrowApi = {
       amount: number;
       paymentRail: PaymentRail;
       settlementMode?: SettlementMode;
+      feeSplitPayer?: 'BUYER' | 'SELLER' | 'SPLIT_50_50';
       expiresInHours: number;
       fundImmediately: boolean;
     }

@@ -21,20 +21,22 @@ export default defineConfig(() => {
         ],
         manifest: {
           id: '/',
-          name: 'Ethio-Escrow — Universal & P2P Crypto Escrow',
+          name: 'Ethio-Escrow — Global Escrow Protection',
           short_name: 'EthioEscrow',
           description:
-            'Safe phone and laptop app for buying and selling crypto with Telebirr, CBE, and Ethiopian banks.',
+            'International escrow protection for money transfers, goods, freelance milestones, domains, vehicles, real estate, and digital assets.',
           theme_color: '#047857',
           background_color: '#f8fafc',
           display: 'standalone',
-          orientation: 'portrait',
+          display_override: ['window-controls-overlay', 'standalone', 'minimal-ui'],
+          orientation: 'any',
           start_url: '/',
           scope: '/',
-          categories: ['finance', 'business'],
+          categories: ['finance', 'business', 'productivity'],
           prefer_related_applications: false,
           shortcuts: [
-            { name: 'P2P Desk', short_name: 'P2P', url: '/' },
+            { name: 'New Escrow', short_name: 'Escrow', url: '/' },
+            { name: 'My Deals', short_name: 'Deals', url: '/?tab=vaults' },
             { name: 'Privacy Policy', short_name: 'Privacy', url: '/privacy' },
           ],
           icons: [

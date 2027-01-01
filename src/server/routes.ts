@@ -8,6 +8,11 @@ import {
   EXTERNAL_NETWORK_FEE_POLICIES,
 } from '../lib/cryptoFees.ts';
 import {
+  DEFAULT_REFERENCE_USDT_ETB,
+  MIN_OFFER_USDT,
+  validateOfferMinimums,
+} from '../lib/offerRules.ts';
+import {
   generateAuthenticationOptions,
   generateRegistrationOptions,
   verifyAuthenticationResponse,
@@ -1667,7 +1672,7 @@ const KycPinSchema = z.object({
   supportProfile: SupportProfileSchema.optional(),
 });
 
-apiRouter.post('/auth/security', requireAuth, async (req: AuthedRequest, res) => {
+apiRouter.post('/auth/security', requireAuth, authRateLimiter, async (req: AuthedRequest, res) => {
   const parsed = KycPinSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: 'Invalid security parameters (KYC Tier 2 requires Operator Admin verification).' });
@@ -1843,14 +1848,65 @@ apiRouter.post('/auth/security', requireAuth, async (req: AuthedRequest, res) =>
     paymentRailHashes: computePaymentRailBlindHashes(user.receivingRails),
   };
 
+  if (parsed.data.enablePin && parsed.data.disablePin) {
+    return res.status(400).json({
+      error: 'Choose either changing your PIN or turning off PIN protection, not both at once.',
+    });
+  }
+
+  let pinReplaced = false;
   if (parsed.data.enablePin) {
+    const replacingExistingPin = Boolean(user.totpEnabled && user.totpPinHash);
+    if (replacingExistingPin) {
+      const verifiedByPin = Boolean(parsed.data.currentPin && verifyUserPin(user, parsed.data.currentPin));
+      const verifiedByPassword = Boolean(
+        parsed.data.currentPassword &&
+          user.passwordHash &&
+          verifyPassword(parsed.data.currentPassword, user.passwordSalt, user.passwordHash)
+      );
+      if (!verifiedByPin && !verifiedByPassword) {
+        await recordSecurityEvent({
+          severity: 'HIGH',
+          type: 'PIN_REPLACE_BLOCKED',
+          ipAddress: getRequestIp(req),
+          userId: user.id,
+          deviceFingerprintHash: getDeviceFingerprintHash(req),
+          path: req.originalUrl,
+          details: `Blocked attempt to overwrite active 6-digit PIN without current PIN or password for ${user.id}.`,
+          actionTaken: 'BLOCKED',
+        });
+        return res.status(403).json({
+          error: 'Enter your current 6-digit PIN or account password before changing your PIN.',
+          code: 'PIN_CHANGE_REQUIRES_AUTH',
+        });
+      }
+      pinReplaced = true;
+    }
+
     const { hash, salt } = hashPassword(parsed.data.enablePin, user.id);
     user.totpEnabled = true;
     user.totpPinHash = `${salt}:${hash}`;
+    if (pinReplaced) {
+      user.tokenVersion = (user.tokenVersion || 1) + 1;
+      user.withdrawCooldownUntil = new Date(Date.now() + 12 * 3600 * 1000).toISOString();
+      user.withdrawCooldownReason = '6-digit security PIN changed';
+      await recordSecurityEvent({
+        severity: 'HIGH',
+        type: 'PIN_REPLACED',
+        ipAddress: getRequestIp(req),
+        userId: user.id,
+        deviceFingerprintHash: getDeviceFingerprintHash(req),
+        path: req.originalUrl,
+        details: `6-digit security PIN replaced for ${user.id}; other sessions revoked and 12h withdrawal hold applied.`,
+        actionTaken: 'LOGGED',
+      });
+    }
     if (user.telegramChatId && isTelegramConfigured()) {
       void sendTelegramMessage(
         user.telegramChatId,
-        '🔐 Security Update: Your 6-digit Ethio-Escrow security PIN was enabled.'
+        pinReplaced
+          ? '🔐 Security Update: Your 6-digit Ethio-Escrow security PIN was changed. Other devices were signed out and withdrawals are paused for 12 hours.'
+          : '🔐 Security Update: Your 6-digit Ethio-Escrow security PIN was enabled.'
       ).catch(() => undefined);
     }
   }
@@ -1869,10 +1925,23 @@ apiRouter.post('/auth/security', requireAuth, async (req: AuthedRequest, res) =>
     }
     user.totpEnabled = false;
     user.totpPinHash = undefined;
+    user.tokenVersion = (user.tokenVersion || 1) + 1;
+    user.withdrawCooldownUntil = new Date(Date.now() + 12 * 3600 * 1000).toISOString();
+    user.withdrawCooldownReason = '6-digit security PIN turned off';
+    await recordSecurityEvent({
+      severity: 'HIGH',
+      type: 'PIN_DISABLED',
+      ipAddress: getRequestIp(req),
+      userId: user.id,
+      deviceFingerprintHash: getDeviceFingerprintHash(req),
+      path: req.originalUrl,
+      details: `6-digit security PIN disabled for ${user.id}; other sessions revoked and 12h withdrawal hold applied.`,
+      actionTaken: 'LOGGED',
+    });
     if (user.telegramChatId && isTelegramConfigured()) {
       void sendTelegramMessage(
         user.telegramChatId,
-        '⚠️ Security Update: Your 6-digit Ethio-Escrow security PIN was turned off. If this was not you, sign out other devices and change your password now.'
+        '⚠️ Security Update: Your 6-digit Ethio-Escrow security PIN was turned off. Other devices were signed out and withdrawals are paused for 12 hours. If this was not you, change your password now.'
       ).catch(() => undefined);
     }
   }
@@ -1882,7 +1951,7 @@ apiRouter.post('/auth/security', requireAuth, async (req: AuthedRequest, res) =>
   if (parsed.data.walletAddress) updatedParts.push('wallet');
   if (parsed.data.receivingRails) updatedParts.push('bank/Telebirr accounts');
   if (parsed.data.supportProfile) updatedParts.push('contact/ID info');
-  if (parsed.data.enablePin) updatedParts.push('enabled 6-digit PIN');
+  if (parsed.data.enablePin) updatedParts.push(pinReplaced ? 'changed 6-digit PIN' : 'enabled 6-digit PIN');
   if (parsed.data.disablePin) updatedParts.push('disabled 6-digit PIN');
   if (parsed.data.kycTier !== undefined) updatedParts.push(`level ${parsed.data.kycTier}`);
   recordUserActivity(
@@ -2105,6 +2174,16 @@ function notifyAdminTelegram(text: string): void {
   void sendTelegramMessage(adminChatId, text).catch(() => {});
 }
 
+function getReferenceUsdtEtbPrice(): number {
+  const prices = listP2POffers()
+    .filter((o) => o.cryptoAsset === 'USDT' && o.priceEtbPerUnit > 0)
+    .map((o) => o.priceEtbPerUnit)
+    .sort((a, b) => a - b);
+  if (prices.length === 0) return DEFAULT_REFERENCE_USDT_ETB;
+  const mid = Math.floor(prices.length / 2);
+  return prices.length % 2 === 1 ? prices[mid] : (prices[mid - 1] + prices[mid]) / 2;
+}
+
 function checkOfferPriceSanity(
   cryptoAsset: 'USDT' | 'USDC' | 'ETH' | 'BTC',
   priceEtbPerUnit: number,
@@ -2199,7 +2278,7 @@ apiRouter.post(
   async (req: AuthedRequest, res: Response) => {
     const parsed = CreateOfferSchema.safeParse(req.body);
     if (!parsed.success) {
-      return res.status(400).json({ error: 'Invalid P2P offer parameters', details: parsed.error.flatten() });
+      return res.status(400).json({ error: 'Invalid exchange offer parameters', details: parsed.error.flatten() });
     }
     const user = findUserById(req.user!.userId);
     if (!user) return res.status(404).json({ error: 'User not found' });
@@ -2239,6 +2318,27 @@ apiRouter.post(
         referencePrice: priceCheck.referencePrice,
       });
     }
+
+    const userBalances = getClaimableBalances(user.id);
+    const minCheck = validateOfferMinimums({
+      side: parsed.data.side,
+      cryptoAsset: parsed.data.cryptoAsset,
+      availableCrypto: parsed.data.availableCrypto,
+      priceEtbPerUnit: parsed.data.priceEtbPerUnit,
+      availableAssetBalance: userBalances[parsed.data.cryptoAsset] || 0,
+      availableUsdtBalance: userBalances.USDT || 0,
+      referenceUsdtEtb: getReferenceUsdtEtbPrice(),
+    });
+    if (!minCheck.ok) {
+      return res.status(400).json({
+        error: minCheck.error,
+        code: minCheck.code,
+        availableBalance: minCheck.availableBalance,
+        minimumRequired: minCheck.minimumRequired,
+        minimumAsset: minCheck.minimumAsset,
+      });
+    }
+
     const maxOfferEtb = parsed.data.availableCrypto * parsed.data.priceEtbPerUnit;
     if (maxOfferEtb + 0.01 < parsed.data.minEtb) {
       return res.status(400).json({
@@ -2246,7 +2346,7 @@ apiRouter.post(
       });
     }
 
-    // Deposit-and-Lock: Sellers MUST hold real deposited crypto inside the app; it locks immediately while the offer is live.
+    // Deposit-and-Lock: Sellers MUST hold real deposited funds inside the app; they lock immediately while the offer is live.
     let lockedByOffer = false;
     if (parsed.data.side === 'SELL_CRYPTO') {
       const lockRes = await lockBalanceForOffer(
@@ -2256,7 +2356,11 @@ apiRouter.post(
       );
       if (!lockRes.ok) {
         return res.status(400).json({
-          error: `You have ${lockRes.available} ${parsed.data.cryptoAsset} available to sell. Deposit more ${parsed.data.cryptoAsset} first, or lower your offer amount to ${lockRes.available} or less.`,
+          error:
+            lockRes.available + 1e-8 < MIN_OFFER_USDT && parsed.data.cryptoAsset === 'USDT'
+              ? `Insufficient balance. The minimum to have to post a sell offer is ${MIN_OFFER_USDT} USDT (you currently have ${lockRes.available} USDT available). Deposit at least ${MIN_OFFER_USDT} USDT first.`
+              : `Insufficient balance. You have ${lockRes.available} ${parsed.data.cryptoAsset} available to sell. Deposit more ${parsed.data.cryptoAsset} first, or lower your offer amount to ${lockRes.available} or less.`,
+          code: 'INSUFFICIENT_BALANCE',
           availableBalance: lockRes.available,
         });
       }
@@ -2358,6 +2462,38 @@ apiRouter.patch(
             const minsLeft = Math.max(1, Math.ceil((cooldownMs - Date.now()) / 60000));
             throw new Error(`COOLDOWN:${minsLeft}`);
           }
+          if (offer.side === 'BUY_CRYPTO') {
+            const ownerBalances = getClaimableBalances(offer.merchantId);
+            const buyerMinCheck = validateOfferMinimums({
+              side: 'BUY_CRYPTO',
+              cryptoAsset: offer.cryptoAsset,
+              availableCrypto: nextAvail,
+              priceEtbPerUnit: nextPrice,
+              availableAssetBalance: ownerBalances[offer.cryptoAsset] || 0,
+              availableUsdtBalance: ownerBalances.USDT || 0,
+              referenceUsdtEtb: getReferenceUsdtEtbPrice(),
+            });
+            if (!buyerMinCheck.ok) {
+              throw new Error(`MIN:${buyerMinCheck.error}`);
+            }
+          }
+        }
+
+        if (parsed.data.availableCrypto !== undefined && nextAvail > 0) {
+          const ownerBalances = getClaimableBalances(offer.merchantId);
+          const minAmountCheck = validateOfferMinimums({
+            side: offer.side,
+            cryptoAsset: offer.cryptoAsset,
+            availableCrypto: nextAvail,
+            priceEtbPerUnit: nextPrice,
+            availableAssetBalance: ownerBalances[offer.cryptoAsset] || 0,
+            availableUsdtBalance: ownerBalances.USDT || 0,
+            referenceUsdtEtb: getReferenceUsdtEtbPrice(),
+            skipBalanceCheck: offer.side === 'SELL_CRYPTO',
+          });
+          if (!minAmountCheck.ok) {
+            throw new Error(`MIN:${minAmountCheck.error}`);
+          }
         }
 
         if (parsed.data.availableCrypto !== undefined && offer.side === 'SELL_CRYPTO' && offer.lockedByOffer) {
@@ -2392,6 +2528,9 @@ apiRouter.patch(
       if (msg === 'FORBIDDEN') return res.status(403).json({ error: 'Only the offer owner can modify this offer.' });
       if (msg.startsWith('PRICE:')) {
         return res.status(400).json({ error: msg.slice('PRICE:'.length) });
+      }
+      if (msg.startsWith('MIN:')) {
+        return res.status(400).json({ error: msg.slice('MIN:'.length) });
       }
       if (msg.startsWith('COOLDOWN:')) {
         const mins = msg.split(':')[1] || '1';
@@ -2469,7 +2608,7 @@ apiRouter.post(
     const actor = findUserById(req.user!.userId);
     if (!actor) return res.status(404).json({ error: 'User not found' });
     if (actor.kycTier < 1) {
-      return res.status(403).json({ error: 'KYC Tier 1+ verification required for P2P crypto trades.' });
+      return res.status(403).json({ error: 'KYC Tier 1+ verification required for exchange orders.' });
     }
 
     const cooldownMs = actor.tradeCooldownUntil ? Date.parse(actor.tradeCooldownUntil) : 0;
@@ -2701,6 +2840,24 @@ function attachParticipantWallets(order: EscrowOrderRecord) {
   };
 }
 
+function parseInspectionWindowMs(raw?: string): number {
+  const defaultMs = 48 * 3600 * 1000;
+  if (!raw || typeof raw !== 'string') return defaultMs;
+  const match = raw.toLowerCase().match(/(\d+(?:\.\d+)?)\s*(min|minute|minutes|hr|hrs|hour|hours|day|days|week|weeks)\b/);
+  if (!match) return defaultMs;
+  const value = Number(match[1]);
+  if (!Number.isFinite(value) || value <= 0) return defaultMs;
+  const unit = match[2];
+  const ms = unit.startsWith('min')
+    ? value * 60 * 1000
+    : unit.startsWith('week')
+    ? value * 7 * 24 * 3600 * 1000
+    : unit.startsWith('day')
+    ? value * 24 * 3600 * 1000
+    : value * 3600 * 1000;
+  return Math.min(Math.max(ms, 3600 * 1000), 30 * 24 * 3600 * 1000);
+}
+
 apiRouter.get('/escrows', requireAuth, (req: AuthedRequest, res) => {
   const user = findUserById(req.user!.userId);
   if (!user) return res.status(404).json({ error: 'User not found' });
@@ -2735,6 +2892,7 @@ const CreateEscrowSchema = z.object({
   amount: z.number().finite().positive().max(100_000_000),
   paymentRail: z.enum(PAYMENT_RAILS).default('TELEBIRR'),
   settlementMode: z.enum(['DIRECT_P2P', 'OPERATOR_HOLDING']).optional(),
+  feeSplitPayer: z.enum(['BUYER', 'SELLER', 'SPLIT_50_50']).default('SELLER'),
   expiresInHours: z.number().int().min(1).max(2160).default(72),
   fundImmediately: z.boolean().default(false),
 });
@@ -2775,7 +2933,7 @@ apiRouter.post(
       return res.status(403).json({ error: 'Cannot create an escrow with a banned account.' });
     }
     if (parsed.data.nicheCategory === 'P2P_CRYPTO_EXCHANGE' && actor.kycTier < 1) {
-      return res.status(403).json({ error: 'KYC Tier 1 verification required for P2P crypto escrow.' });
+      return res.status(403).json({ error: 'KYC Tier 1 verification required for digital asset exchange escrow.' });
     }
 
     const buyer = parsed.data.role === 'BUYER' ? actor : counterparty;
@@ -2790,16 +2948,39 @@ apiRouter.post(
         ? getActiveHoldingAccount(parsed.data.currency === 'ETB' ? parsed.data.paymentRail : undefined)
         : null;
 
-    // Unified in-app service fee (default 1.0%) applies across all Ethio-Escrow trades & agreements
+    // Unified in-app service fee (configurable in Admin) with Buyer / Seller / 50-50 split support
     const sellerServiceFeeRate = adminCfg.cryptoSellerFeeRate;
-    const sellerServiceFeeAmount = Number((parsed.data.amount * sellerServiceFeeRate).toFixed(8));
-    const netRecipientAmount = Number((parsed.data.amount - sellerServiceFeeAmount).toFixed(8));
-    const feeAmount = sellerServiceFeeAmount;
+    const totalServiceFee = Number((parsed.data.amount * sellerServiceFeeRate).toFixed(8));
+    const feeSplitPayer =
+      parsed.data.nicheCategory === 'P2P_CRYPTO_EXCHANGE' ? 'SELLER' : parsed.data.feeSplitPayer;
+    const buyerFeeShare =
+      feeSplitPayer === 'BUYER'
+        ? totalServiceFee
+        : feeSplitPayer === 'SPLIT_50_50'
+        ? Number((totalServiceFee / 2).toFixed(8))
+        : 0;
+    const sellerFeeShare = Number((totalServiceFee - buyerFeeShare).toFixed(8));
+    const buyerTotalDue = Number((parsed.data.amount + buyerFeeShare).toFixed(8));
+    const netRecipientAmount = Number((parsed.data.amount - sellerFeeShare).toFixed(8));
+    const sellerServiceFeeAmount = totalServiceFee;
+    const feeAmount = totalServiceFee;
+
+    const sealedTerms: Record<string, string> = {
+      ...parsed.data.terms,
+      ...(feeSplitPayer !== 'SELLER'
+        ? {
+            feeSplit:
+              feeSplitPayer === 'BUYER'
+                ? 'Buyer pays 100% of escrow fee'
+                : 'Buyer and Seller split escrow fee 50/50',
+          }
+        : {}),
+    };
 
     const termsHash = computeCanonicalTermsHash({
       title: parsed.data.title.trim(),
       nicheCategory: parsed.data.nicheCategory,
-      terms: parsed.data.terms,
+      terms: sealedTerms,
       currency: parsed.data.currency,
       amount: parsed.data.amount,
       buyerId: buyer.id,
@@ -2823,13 +3004,17 @@ apiRouter.post(
       sellerReceivingRails: seller.receivingRails,
       nicheCategory: parsed.data.nicheCategory,
       title: parsed.data.title.trim(),
-      terms: parsed.data.terms,
+      terms: sealedTerms,
       termsHash,
       currency: parsed.data.currency,
       amount: parsed.data.amount,
       feeAmount,
       sellerServiceFeeRate,
       sellerServiceFeeAmount,
+      feeSplitPayer,
+      buyerFeeShare,
+      sellerFeeShare,
+      buyerTotalDue,
       netRecipientAmount,
       paymentRail: parsed.data.currency === 'ETB' ? parsed.data.paymentRail : 'ONCHAIN_VAULT',
       settlementMode: resolvedMode,
@@ -2878,8 +3063,12 @@ apiRouter.post(
         lockFunderId: actor.id,
       });
       if (!lockResult.ok) {
+        const requiredLock =
+          order.nicheCategory === 'P2P_CRYPTO_EXCHANGE'
+            ? order.amount
+            : (order.buyerTotalDue ?? order.amount);
         return res.status(400).json({
-          error: `Insufficient ${order.currency} balance to fund immediately (${lockResult.available} ${order.currency} available, ${order.amount} ${order.currency} required). Deposit first or uncheck "Fund immediately".`,
+          error: `Insufficient ${order.currency} balance to fund immediately (${lockResult.available} ${order.currency} available, ${requiredLock} ${order.currency} required). Deposit first or uncheck "Lock funds from my wallet right now".`,
           availableBalance: lockResult.available,
         });
       }
@@ -2958,14 +3147,16 @@ apiRouter.post(
             current.custodyVerification === 'ONCHAIN_TX' ||
             current.custodyVerification === 'OPERATOR_BANK_HELD';
           if (!alreadyBacked) {
+            const requiredLock = isP2P ? current.amount : (current.buyerTotalDue ?? current.amount);
             const lockRes = await debitClaimableBalanceToLock(
               requiredFunder,
               current.currency,
-              current.amount
+              requiredLock
             );
             if (!lockRes.ok) {
               throw new Error('INSUFFICIENT_BALANCE');
             }
+            current.lockedAmount = requiredLock;
             current.fundingSource = 'DIRECT_LEDGER';
             current.custodyVerification = 'LEDGER_RESERVED';
           }
@@ -3006,7 +3197,10 @@ apiRouter.post(
               )
             : undefined;
           current.proofNotes = proofNotes?.trim();
-          current.inspectionDeadline = new Date(Date.now() + 48 * 3600 * 1000).toISOString();
+          const inspectionMs = isP2P
+            ? 48 * 3600 * 1000
+            : parseInspectionWindowMs(current.terms?.inspectionWindow);
+          current.inspectionDeadline = new Date(Date.now() + inspectionMs).toISOString();
           notifyUserTelegram(
             isP2P ? current.sellerId : current.buyerId,
             isP2P
@@ -3326,7 +3520,7 @@ apiRouter.post(
           );
         }
         return res.json({
-          escrow: withReceipt,
+          escrow: attachParticipantWallets(withReceipt),
           claimableBalances: getClaimableBalances(actor.id),
           lockedBalances: getLockedBalances(actor.id),
           balanceBreakdown: getUserBalanceBreakdown(actor.id),
@@ -3335,7 +3529,7 @@ apiRouter.post(
       }
 
       return res.json({
-        escrow: updated,
+        escrow: attachParticipantWallets(updated),
         claimableBalances: getClaimableBalances(actor.id),
         lockedBalances: getLockedBalances(actor.id),
         balanceBreakdown: getUserBalanceBreakdown(actor.id),
@@ -3444,7 +3638,7 @@ apiRouter.post(
         `Ethio-Escrow Alert: Scam-freeze triggered on trade ${frozen.id}. Funds are locked while Admin reviews.`
       );
 
-      return res.json({ escrow: frozen });
+      return res.json({ escrow: attachParticipantWallets(frozen) });
     } catch (err) {
       const code = err instanceof Error ? err.message : 'UNKNOWN';
       if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });
@@ -3543,7 +3737,7 @@ apiRouter.post(
         return current;
       });
 
-      return res.json({ escrow: resolved });
+      return res.json({ escrow: attachParticipantWallets(resolved) });
     } catch (err) {
       const code = err instanceof Error ? err.message : 'UNKNOWN';
       if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Disputed escrow not found.' });
@@ -3874,6 +4068,21 @@ apiRouter.post(
           error: 'Signature challenge message does not match your account and wallet address.',
         });
       }
+      const isoMatch = parsed.data.challengeMessage.match(
+        /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\b/
+      );
+      if (isoMatch) {
+        const tsMs = Date.parse(isoMatch[0]);
+        if (
+          !Number.isFinite(tsMs) ||
+          Date.now() - tsMs > 15 * 60 * 1000 ||
+          tsMs - Date.now() > 5 * 60 * 1000
+        ) {
+          return res.status(400).json({
+            error: 'Signature challenge expired. Please request a fresh wallet signature and try again.',
+          });
+        }
+      }
       try {
         const sigValid = await verifyMessage({
           address: getAddress(normalizedAddress),
@@ -3952,6 +4161,7 @@ apiRouter.post(
 apiRouter.delete(
   '/transfers/linked-destinations/:id',
   requireAuth,
+  financialRateLimiter,
   async (req: AuthedRequest, res: Response) => {
     try {
       const linkedDestinations = await removeLinkedDestination(req.user!.userId, req.params.id);
@@ -4620,7 +4830,10 @@ apiRouter.post(
           id: 'msg-' + crypto.randomUUID().slice(0, 8),
           escrowId: current.id,
           senderId: actor.id,
-          senderName: actor.fullName,
+          senderName:
+            current.nicheCategory === 'P2P_CRYPTO_EXCHANGE'
+              ? actor.fullName
+              : resolvePublicDisplayName(actor),
           senderRole: actor.role,
           body: parsed.data.body.trim(),
           scamWarning,
@@ -4632,12 +4845,12 @@ apiRouter.post(
         return current;
       });
       const scamWarning = detectScamChatWarning(parsed.data.body);
-      return res.status(201).json({ escrow: updated, scamWarning });
+      return res.status(201).json({ escrow: attachParticipantWallets(updated), scamWarning });
     } catch (err) {
       const code = err instanceof Error ? err.message : 'UNKNOWN';
       if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });
       if (code === 'FORBIDDEN') return res.status(403).json({ error: 'Not authorized to message in this escrow.' });
-      if (code === 'MESSAGE_LIMIT') return res.status(429).json({ error: 'Message limit reached for this trade. Contact Support if needed.' });
+      if (code === 'MESSAGE_LIMIT') return res.status(429).json({ error: 'Message limit reached for this deal. Contact Support if needed.' });
       return res.status(500).json({ error: 'Unable to send message.' });
     }
   }
@@ -4667,12 +4880,18 @@ apiRouter.post(
         if (!current) throw new Error('NOT_FOUND');
         if (current.buyerId !== actor.id && current.sellerId !== actor.id) throw new Error('FORBIDDEN');
         if (current.status !== 'DISPUTED' || !current.dispute) throw new Error('INVALID_STATE');
+        if ((current.dispute.evidenceItems || []).length >= 50) {
+          throw new Error('EVIDENCE_LIMIT');
+        }
 
         const now = new Date().toISOString();
         const item = {
           id: 'evd-' + crypto.randomUUID().slice(0, 8),
           submittedById: actor.id,
-          submittedByName: actor.fullName,
+          submittedByName:
+            current.nicheCategory === 'P2P_CRYPTO_EXCHANGE'
+              ? actor.fullName
+              : resolvePublicDisplayName(actor),
           reference: parsed.data.reference.trim(),
           statement: parsed.data.statement.trim(),
           createdAt: now,
@@ -4692,12 +4911,13 @@ apiRouter.post(
         await saveEscrow(current);
         return current;
       });
-      return res.status(201).json({ escrow: updated });
+      return res.status(201).json({ escrow: attachParticipantWallets(updated) });
     } catch (err) {
       const code = err instanceof Error ? err.message : 'UNKNOWN';
       if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });
       if (code === 'FORBIDDEN') return res.status(403).json({ error: 'Only parties can submit evidence.' });
       if (code === 'INVALID_STATE') return res.status(409).json({ error: 'Evidence can only be added while DISPUTED.' });
+      if (code === 'EVIDENCE_LIMIT') return res.status(429).json({ error: 'Evidence limit reached for this dispute (max 50 items).' });
       return res.status(500).json({ error: 'Failed to attach dispute evidence.' });
     }
   }
@@ -4751,7 +4971,7 @@ apiRouter.post(
         await saveEscrow(current);
         return current;
       });
-      return res.status(201).json({ escrow: updated });
+      return res.status(201).json({ escrow: attachParticipantWallets(updated) });
     } catch (err) {
       const code = err instanceof Error ? err.message : 'UNKNOWN';
       if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });
@@ -5183,7 +5403,7 @@ apiRouter.post(
         }
       }
 
-      return res.json({ escrow: finalEscrow, receiptVerification });
+      return res.json({ escrow: attachParticipantWallets(finalEscrow), receiptVerification });
     } catch (err) {
       const code = err instanceof Error ? err.message : 'UNKNOWN';
       if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });
@@ -5277,7 +5497,7 @@ apiRouter.post(
       await saveEscrow(cur);
       return cur;
     });
-    return res.json({ escrow: updated, receiptVerification });
+    return res.json({ escrow: attachParticipantWallets(updated), receiptVerification });
   }
 );
 
@@ -5866,7 +6086,7 @@ apiRouter.post(
         return current;
       });
 
-      return res.json({ escrow: updated, receipt: receiptInfo });
+      return res.json({ escrow: attachParticipantWallets(updated), receipt: receiptInfo });
     } catch (err) {
       const code = err instanceof Error ? err.message : 'UNKNOWN';
       if (code === 'NOT_FOUND') return res.status(404).json({ error: 'Escrow not found.' });

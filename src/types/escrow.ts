@@ -75,6 +75,8 @@ export interface ChainCapability {
 
 export type SettlementMode = 'DIRECT_P2P' | 'OPERATOR_HOLDING';
 
+export type EscrowFeeSplitPayer = 'BUYER' | 'SELLER' | 'SPLIT_50_50';
+
 export type AdminSecurityLevel = 'OPEN' | 'PATTERN' | 'PASSCODE' | 'BIOMETRIC' | 'FORTRESS';
 
 export type HoldingEscrowStage =
@@ -332,6 +334,11 @@ export interface EscrowOrder {
   feeAmount: number;
   sellerServiceFeeRate?: number;
   sellerServiceFeeAmount?: number;
+  feeSplitPayer?: EscrowFeeSplitPayer;
+  buyerFeeShare?: number;
+  sellerFeeShare?: number;
+  buyerTotalDue?: number;
+  lockedAmount?: number;
   netRecipientAmount?: number;
   fiatEquivalentEtb?: number;
   paymentRail: PaymentRail;
@@ -669,105 +676,116 @@ export interface NicheCatalogEntry {
 export const NICHE_CATALOG: NicheCatalogEntry[] = [
   {
     id: 'FREELANCE_SOFTWARE',
-    label: 'Software & IT Engineering',
-    shortDesc: 'Milestone code delivery, SaaS builds, audits, and deployments.',
+    label: 'Software & Freelance Work',
+    shortDesc: 'Milestone code delivery, SaaS builds, audits, and agency contracts.',
     defaultTerms: {
-      deliverable: 'Source repository commit & staging deployment for agreed milestone',
+      deliverable: 'Source repository commit, staging build, and handoff documentation',
       inspectionWindow: '72 hours post-delivery',
-      acceptanceCriteria: 'All automated tests passing and feature checklist verified',
-    },
-  },
-  {
-    id: 'DESIGN_MEDIA',
-    label: 'Design, Branding & Media',
-    shortDesc: 'UI/UX systems, commercial video production, and creative rights.',
-    defaultTerms: {
-      deliverable: 'Final layered design files, vector exports, and commercial license',
-      inspectionWindow: '48 hours post-delivery',
-      acceptanceCriteria: 'Matches approved storyboard and resolution specifications',
-    },
-  },
-  {
-    id: 'ECOMMERCE_GOODS',
-    label: 'E-Commerce & Physical Goods',
-    shortDesc: 'Electronics, retail inventory, and verified courier handoff.',
-    defaultTerms: {
-      deliverable: 'Factory-sealed goods delivered with courier waybill signature',
-      inspectionWindow: '24 hours after physical handoff',
-      acceptanceCriteria: 'Serial numbers, seal integrity, and quantity match invoice',
-    },
-  },
-  {
-    id: 'REAL_ESTATE_RENTAL',
-    label: 'Real Estate & Lease Deposits',
-    shortDesc: 'Security deposits, title transfer milestones, and brokerage.',
-    defaultTerms: {
-      deliverable: 'Notarized lease or title verification document & key handoff',
-      inspectionWindow: '72 hours post-document verification',
-      acceptanceCriteria: 'Property condition checklist signed by both parties',
-    },
-  },
-  {
-    id: 'AUTOMOTIVE_MACHINERY',
-    label: 'Vehicles & Heavy Machinery',
-    shortDesc: 'Cars, excavators, generators, and mechanical inspection holds.',
-    defaultTerms: {
-      deliverable: 'Vehicle/equipment with verified VIN/chassis and ownership book',
-      inspectionWindow: '48 hours for independent mechanic inspection',
-      acceptanceCriteria: 'Compression, diagnostics, and customs clearance verified',
-    },
-  },
-  {
-    id: 'AGRICULTURE_COMMODITIES',
-    label: 'Agriculture & Commodities',
-    shortDesc: 'Coffee, sesame, pulses, and dry-port weight/moisture checks.',
-    defaultTerms: {
-      deliverable: 'Lot delivered at designated warehouse with weighbridge ticket',
-      inspectionWindow: '48 hours for lab moisture and grade test',
-      acceptanceCriteria: 'Moisture <= 11.5% and ECX grade certificate confirmed',
+      acceptanceCriteria: 'Agreed feature checklist verified and automated checks passing',
     },
   },
   {
     id: 'DIGITAL_ASSETS_DOMAINS',
-    label: 'Digital Assets & Domains',
-    shortDesc: 'Domains, SaaS properties, accounts, and IP assignment.',
+    label: 'Domains, Websites & IP',
+    shortDesc: 'Domain transfers, online businesses, SaaS assets, and licenses.',
     defaultTerms: {
-      deliverable: 'EPP transfer code, registrar push, and IP assignment PDF',
-      inspectionWindow: '24 hours post-registrar confirmation',
-      acceptanceCriteria: 'Full DNS & admin ownership transferred to buyer account',
+      deliverable: 'EPP authorization code, registrar push, and signed IP transfer',
+      inspectionWindow: '48 hours post-registrar confirmation',
+      acceptanceCriteria: 'Full DNS, admin access, and ownership transferred to buyer',
+    },
+  },
+  {
+    id: 'ECOMMERCE_GOODS',
+    label: 'Goods & Online Purchases',
+    shortDesc: 'Electronics, luxury items, wholesale inventory, and shipped orders.',
+    defaultTerms: {
+      deliverable: 'Tracked shipment delivered to buyer with carrier proof of delivery',
+      inspectionWindow: '72 hours after tracked delivery',
+      acceptanceCriteria: 'Condition, serial numbers, and quantity match invoice & photos',
+    },
+  },
+  {
+    id: 'AUTOMOTIVE_MACHINERY',
+    label: 'Vehicles & Equipment',
+    shortDesc: 'Cars, motorcycles, heavy machinery, and independent inspection holds.',
+    defaultTerms: {
+      deliverable: 'Vehicle or equipment with verified VIN/serial and title documents',
+      inspectionWindow: '5 days for independent mechanical inspection',
+      acceptanceCriteria: 'Inspection report, diagnostics, and title transfer cleared',
+    },
+  },
+  {
+    id: 'REAL_ESTATE_RENTAL',
+    label: 'Real Estate & Deposits',
+    shortDesc: 'Rental deposits, booking holds, title milestones, and brokerage.',
+    defaultTerms: {
+      deliverable: 'Signed lease or title verification document & key handoff',
+      inspectionWindow: '72 hours post-document verification',
+      acceptanceCriteria: 'Condition checklist and closing documents signed by both sides',
+    },
+  },
+  {
+    id: 'DESIGN_MEDIA',
+    label: 'Design, Video & Creative',
+    shortDesc: 'Brand systems, commercial video, photography, and usage rights.',
+    defaultTerms: {
+      deliverable: 'Final layered source files, exports, and commercial license',
+      inspectionWindow: '48 hours post-delivery',
+      acceptanceCriteria: 'Matches approved brief, resolution, and revision scope',
     },
   },
   {
     id: 'LOCAL_SERVICES',
-    label: 'Local Trades & Construction',
-    shortDesc: 'Solar installations, interior finishing, and contracting.',
+    label: 'Services & Contracting',
+    shortDesc: 'Consulting, renovations, solar, events, and on-site installations.',
     defaultTerms: {
-      deliverable: 'On-site installation completed per bill of quantities',
-      inspectionWindow: '48 hours post-commissioning',
-      acceptanceCriteria: 'Site inspection passed with operational load test',
+      deliverable: 'Completed service scope per written proposal or work order',
+      inspectionWindow: '48 hours post-completion',
+      acceptanceCriteria: 'Work inspected and signed off against agreed checklist',
+    },
+  },
+  {
+    id: 'AGRICULTURE_COMMODITIES',
+    label: 'Trade & Bulk Commodities',
+    shortDesc: 'Agricultural lots, raw materials, export orders, and lab checks.',
+    defaultTerms: {
+      deliverable: 'Lot delivered to agreed warehouse or port with weight ticket',
+      inspectionWindow: '48 hours for quality, weight, and lab inspection',
+      acceptanceCriteria: 'Independent grade, quantity, and quality certificate verified',
     },
   },
   {
     id: 'LOGISTICS_FREIGHT',
-    label: 'Logistics, Import & Freight',
-    shortDesc: 'Djibouti corridor freight, customs clearing, and bond holds.',
+    label: 'Shipping, Freight & Customs',
+    shortDesc: 'Cross-border freight, customs clearance, and carrier release holds.',
     defaultTerms: {
-      deliverable: 'Cleared cargo released at Modjo/Kality with customs receipt',
-      inspectionWindow: '24 hours at destination gate',
-      acceptanceCriteria: 'Bill of lading and container seal verified intact',
+      deliverable: 'Cleared shipment released at destination with bill of lading',
+      inspectionWindow: '48 hours at destination receiving dock',
+      acceptanceCriteria: 'Container seal, manifest, and customs receipt verified intact',
     },
   },
   {
     id: 'CUSTOM',
-    label: 'Custom Bilateral Agreement',
-    shortDesc: 'Any bespoke commercial or cross-border service contract.',
+    label: 'Custom Protected Agreement',
+    shortDesc: 'Any peer-to-peer payment, private sale, or international contract.',
     defaultTerms: {
-      deliverable: 'Custom milestone deliverables defined by both parties',
-      inspectionWindow: '48 hours post-submission',
-      acceptanceCriteria: 'Written acceptance or signed proof of completion',
+      deliverable: 'Custom goods, funds, or milestone deliverables defined by both parties',
+      inspectionWindow: '72 hours post-submission',
+      acceptanceCriteria: 'Written confirmation or signed proof of completion',
     },
   },
 ];
+
+export const GLOBAL_PAYMENT_METHOD_OPTIONS = [
+  { id: 'BANK_WIRE_SWIFT', label: 'Bank Wire / SWIFT', region: 'Global' },
+  { id: 'SEPA', label: 'SEPA Bank Transfer', region: 'Europe' },
+  { id: 'ACH_US', label: 'ACH / Domestic Bank', region: 'North America' },
+  { id: 'CARD_WALLET', label: 'Card / Apple Pay / Google Pay', region: 'Global' },
+  { id: 'WISE_REVOLUT', label: 'Wise / Revolut / Multi-Currency', region: 'Global' },
+  { id: 'PAYPAL', label: 'PayPal', region: 'Global' },
+  { id: 'STABLECOIN_VAULT', label: 'Digital Dollar / Smart Vault (USDT, USDC, ETH, BTC)', region: 'Global' },
+  { id: 'LOCAL_MOBILE_MONEY', label: 'Regional Mobile Money (M-Pesa, Telebirr, Local Banks)', region: 'Africa & Emerging' },
+] as const;
 
 export const ETHIOPIAN_PAYMENT_RAILS: PaymentRail[] = [
   'TELEBIRR',

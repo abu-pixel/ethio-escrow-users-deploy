@@ -340,7 +340,7 @@ export const SecurityView: React.FC<SecurityViewProps> = ({
               {!user || !token ? (
                 <div className="mt-3 text-xs text-slate-600 dark:text-slate-400">
                   <p>
-                    Sign in as the receiving Merchant/Seller (e.g. <strong>AddisVerified FX</strong>) or Arbitrator to
+                    Sign in as the receiving Merchant/Seller or Arbitrator to
                     test incoming SMS auto-verification against your active escrows.
                   </p>
                   <button

@@ -91,25 +91,25 @@ export const SelfServiceHelpView: React.FC<SelfServiceHelpViewProps> = ({
       },
       {
         id: 'faq-sent-birr',
-        category: 'P2P Trade',
-        question: 'I already sent Birr — when do I get my crypto?',
+        category: 'Deals & Payments',
+        question: 'I already sent payment — when are my funds or digital assets released?',
         answer:
-          'As soon as you tap "I Paid" and enter your exact Telebirr or bank reference number, the crypto stays locked safely for you. Once the seller checks their own bank app and confirms the Birr arrived, the crypto moves straight into your balance. If the seller delays, tap "Report Scam / Freeze" inside My Trades so your crypto stays protected.',
-        keywords: 'paid sent birr telebirr cbe waiting release crypto pending trade',
+          'As soon as you tap "I Paid" and enter your exact bank wire, card, or mobile money (e.g. Telebirr/CBE) reference number, the funds stay locked safely for you. Once the seller confirms arrival in their own bank or wallet app, the escrow releases straight into your balance. If the seller delays, tap "Report Scam / Freeze" inside My Deals so your funds stay protected.',
+        keywords: 'paid sent payment wire bank birr telebirr cbe waiting release crypto pending trade',
       },
       {
         id: 'faq-seller-delay',
         category: 'Safety',
         question: 'Someone sent me a screenshot or asked me to move to Telegram/WhatsApp.',
         answer:
-          'Never release crypto from a screenshot or SMS text alone, and never move a trade off Ethio-Escrow. Real buyers send Birr directly from their own account. Open your own Telebirr or bank app to confirm the balance truly increased. If anyone pressures you, tap "Report Scam & Stop Trade" inside My Trades right away.',
+          'Never release escrow funds from a screenshot or SMS text alone, and never move a deal off Ethio-Escrow. Real buyers pay directly from their own verified account. Always confirm arrival directly inside your own bank, payment, or mobile money app. If anyone pressures you, tap "Report Scam & Stop Trade" inside My Deals right away.',
         keywords: 'scam fake screenshot sms telegram whatsapp third party pressure release first',
       },
       {
         id: 'faq-fees',
         category: 'Fees & Limits',
         question: 'How much are the fees and are there any transfer limits?',
-        answer: `Fees are simple and shown before you tap confirm: ${inAppPct}% for in-app P2P trades, other deals, and peer sends; ${outPct}% plus a small per-network gas fee when sending crypto out to external apps (Binance, Bybit, MEXC, or personal wallets); and 0% (free) when receiving deposits. External transactions may be delayed up to 48 hours for security review and processing.`,
+        answer: `Fees are simple and shown before you tap confirm: ${inAppPct}% for escrow deals, in-app exchange orders, and peer sends; ${outPct}% plus a small per-network gas fee when sending crypto out to external apps (Binance, Bybit, MEXC, or personal wallets); and 0% (free) when receiving deposits. External transactions may be delayed up to 48 hours for security review and processing.`,
         keywords: 'fee fees cost limit maximum amount transfer withdraw deposit percent',
       },
       {
@@ -157,12 +157,12 @@ export const SelfServiceHelpView: React.FC<SelfServiceHelpViewProps> = ({
         category: 'App Speed',
         question: 'My internet dropped in the middle of a trade or button tap.',
         answer:
-          'Do not worry—every payment and trade button has duplicate-tap protection, so your money cannot be charged twice. Once your internet comes back, tap "Run Quick Health Check" below or open My Trades to see the exact live status.',
+          'Do not worry—every payment and trade button has duplicate-tap protection, so your money cannot be charged twice. Once your internet comes back, tap "Run Quick Health Check" below or open My Deals to see the exact live status.',
         keywords: 'internet offline slow lag freeze stuck loading timeout twice duplicate',
       },
       {
         id: 'faq-receipt-used',
-        category: 'P2P Trade',
+        category: 'Deals & Payments',
         question: 'Why did it say my payment receipt number was already used?',
         answer:
           'Each Telebirr or bank reference number can only be used once to block scammers from reusing old receipts. Double-check that you copied the newest receipt number from the transfer you just made.',
@@ -512,7 +512,7 @@ export const SelfServiceHelpView: React.FC<SelfServiceHelpViewProps> = ({
             Still need a real person to look at a trade?
           </h2>
           <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
-            Open the trade in <strong>My Trades</strong>, tap <strong>Report Scam / Freeze</strong>, and add your bank
+            Open the deal in <strong>My Deals</strong>, tap <strong>Report Scam / Freeze</strong>, and add your payment
             reference number. Funds stay locked safely until resolved.
           </p>
         </div>

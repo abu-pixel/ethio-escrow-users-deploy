@@ -1119,6 +1119,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   >
                     Confirm Disable
                   </button>
+                  <p className="w-full text-[11px] text-slate-500 dark:text-slate-400">
+                    For your safety, turning off your PIN signs out other devices and pauses withdrawals for 12 hours.
+                  </p>
                 </form>
               )}
               {!currentUser.totpEnabled && (
@@ -1146,7 +1149,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
 
             <div className="border-t border-slate-200 pt-4 dark:border-slate-800">
               <div className="text-xs font-medium text-slate-900 dark:text-slate-100">
-                Receiving Payment Coordinates (Shown to Counterparties in Funded P2P Trades)
+                Receiving Payment Details (Shown to Counterparties in Funded Deals)
               </div>
               <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
                 <input
@@ -1350,7 +1353,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                   type="text"
                   value={cityRegion}
                   onChange={(e) => setCityRegion(e.target.value)}
-                  placeholder="City / Sub-city (e.g., Addis Ababa · Bole)"
+                  placeholder="City / Region (e.g., London, Dubai, Lagos, Addis Ababa)"
                   className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-900 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
                 />
                 <input
@@ -1421,7 +1424,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     onClick={() => handleSandbox('MERCHANT')}
                     className="min-h-[44px] rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                   >
-                    P2P Merchant
+                    Merchant / Seller
                   </button>
                   <button
                     type="button"
@@ -2207,7 +2210,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({
                     onClick={() => handleSandbox('MERCHANT')}
                     className="min-h-[44px] rounded-lg border border-slate-200 px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800"
                   >
-                    P2P Merchant
+                    Merchant / Seller
                   </button>
                   <button
                     type="button"

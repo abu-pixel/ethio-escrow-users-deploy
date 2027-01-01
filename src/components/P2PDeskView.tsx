@@ -17,6 +17,11 @@ import { BalanceHeroPanel } from './BalanceHeroPanel.tsx';
 import { escrowApi } from '../lib/api.ts';
 import { resolvePublicDisplayName } from '../lib/nickname.ts';
 import {
+  DEFAULT_REFERENCE_USDT_ETB,
+  MIN_OFFER_USDT,
+  validateOfferMinimums,
+} from '../lib/offerRules.ts';
+import {
   ETHIOPIAN_PAYMENT_RAILS,
   PAYMENT_RAIL_LABELS,
   type BalanceBreakdown,
@@ -120,6 +125,18 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
 
   const selectedAssetAvailable =
     balanceBreakdown?.available?.[newAsset] ?? claimableBalances[newAsset] ?? 0;
+  const availableUsdtBalance =
+    balanceBreakdown?.available?.USDT ?? claimableBalances.USDT ?? 0;
+
+  const referenceUsdtEtb = useMemo(() => {
+    const prices = safeOffers
+      .filter((o) => o.cryptoAsset === 'USDT' && o.priceEtbPerUnit > 0)
+      .map((o) => o.priceEtbPerUnit)
+      .sort((a, b) => a - b);
+    if (prices.length === 0) return DEFAULT_REFERENCE_USDT_ETB;
+    const mid = Math.floor(prices.length / 2);
+    return prices.length % 2 === 1 ? prices[mid] : (prices[mid - 1] + prices[mid]) / 2;
+  }, [safeOffers]);
 
   const marketBenchmarks = useMemo(() => {
     const usdtSell = safeOffers.filter((o) => o.cryptoAsset === 'USDT' && o.side === 'SELL_CRYPTO');
@@ -229,6 +246,20 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
       onRequireAuth();
       return;
     }
+    const minCheck = validateOfferMinimums({
+      side: newSide,
+      cryptoAsset: newAsset,
+      availableCrypto: Number(newAvail),
+      priceEtbPerUnit: Number(newPrice),
+      availableAssetBalance: selectedAssetAvailable,
+      availableUsdtBalance,
+      referenceUsdtEtb,
+    });
+    if (!minCheck.ok) {
+      setPublishError(minCheck.error);
+      setNeedsPriceConfirm(false);
+      return;
+    }
     setSubmitting(true);
     setPublishError(null);
     try {
@@ -297,15 +328,15 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
           <div className="max-w-2xl">
             <div className="flex items-center gap-2 text-xs font-medium text-emerald-200">
               <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-300" />
-              <span>Real-Funds Protected P2P Escrow</span>
+              <span>Optional Digital Asset Exchange</span>
               <span aria-hidden="true">·</span>
-              <span>Telebirr &amp; Ethiopian Banks</span>
+              <span>Global &amp; Local Payment Rails</span>
             </div>
             <h1 className="mt-2 font-display text-2xl font-bold tracking-tight text-white sm:text-3xl [text-wrap:balance]">
-              Simple, safe P2P trading with locked balance protection
+              Buy and sell digital assets with locked escrow protection
             </h1>
             <p className="mt-2 text-sm leading-relaxed text-emerald-100/90">
-              Pick an offer, pay with Birr, and release only after confirming inside your own bank app. Every trade is backed by real locked funds in a single protected ledger.
+              Need to convert assets alongside your escrow deals? Choose an offer, pay using your preferred rail, and release only after confirming receipt. Posting a buy or sell offer requires at least 10 USDT available.
             </p>
             <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-emerald-200/90 tabular-nums">
               <span>0% Deposit</span>
@@ -488,7 +519,7 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
         <section className="rounded-xl border border-slate-200 bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
           <div className="flex items-center justify-between border-b border-slate-200 pb-3 dark:border-slate-800">
             <h2 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Your Published P2P Liquidity Offers
+              Your Published Exchange Offers
             </h2>
             <button
               type="button"
@@ -942,12 +973,12 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
             <div className="flex items-start justify-between border-b border-slate-200 pb-3 dark:border-slate-800">
               <div>
                 <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-slate-100">
-                  Publish P2P Liquidity Offer
+                  Post Exchange Offer
                 </h3>
                 <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
                   {newSide === 'SELL_CRYPTO'
-                    ? `Your deposited ${newAsset} locks safely while this offer is live and unlocks immediately if removed.`
-                    : 'Every new account can buy, sell, and post offers immediately. Unpaid spam cancellations trigger warnings and pauses.'}
+                    ? `Minimum ${MIN_OFFER_USDT} USDT required. Your offered ${newAsset} locks safely while this offer is live and unlocks immediately if removed.`
+                    : `Minimum ${MIN_OFFER_USDT} USDT available balance required to post a Buy offer. Your balance stays free in your wallet while this ad is live.`}
                 </p>
               </div>
               <button
@@ -1086,6 +1117,7 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
                   <input
                     type="number"
                     step="any"
+                    min={newAsset === 'USDT' || newAsset === 'USDC' ? MIN_OFFER_USDT : undefined}
                     required
                     value={newAvail}
                     onChange={(e) => setNewAvail(e.target.value)}
@@ -1095,17 +1127,47 @@ export const P2PDeskView: React.FC<P2PDeskViewProps> = ({
               </div>
 
               {newSide === 'SELL_CRYPTO' && (
-                <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-[11px] text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200">
+                <div
+                  className={`rounded-lg border px-3 py-2 text-[11px] ${
+                    (newAsset === 'USDT' || newAsset === 'USDC') &&
+                    selectedAssetAvailable + 1e-8 < MIN_OFFER_USDT
+                      ? 'border-red-200 bg-red-50 text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200'
+                      : 'border-emerald-200 bg-emerald-50 text-emerald-900 dark:border-emerald-900/60 dark:bg-emerald-950/40 dark:text-emerald-200'
+                  }`}
+                >
                   Your available <span className="font-semibold">{newAsset}</span>:{' '}
                   <span className="font-mono font-semibold tabular-nums">{selectedAssetAvailable}</span>.{' '}
-                  {selectedAssetAvailable > 0
-                    ? `Only the amount you offer gets locked — the rest stays free to trade or withdraw.`
-                    : `Deposit ${newAsset} first in Wallet before posting a Sell offer.`}
+                  {(newAsset === 'USDT' || newAsset === 'USDC') &&
+                  selectedAssetAvailable + 1e-8 < MIN_OFFER_USDT
+                    ? `Insufficient balance — the minimum to have is ${MIN_OFFER_USDT} ${newAsset}${newAsset === 'USDC' ? ' (equivalent to 10 USDT)' : ''} to post a Sell offer. Deposit more in Wallet first.`
+                    : selectedAssetAvailable > 0
+                      ? `Minimum offer is ${MIN_OFFER_USDT} USDT (or equivalent). Only the amount you offer gets locked — the rest stays free to trade or withdraw.`
+                      : `Deposit ${newAsset} first in Wallet before posting a Sell offer.`}
                 </div>
               )}
               {newSide === 'BUY_CRYPTO' && (
-                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] text-slate-700 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300">
-                  Buyers have <span className="font-semibold">30 minutes</span> to pay from a Telebirr or bank account in their own name. Repeated unpaid cancellations in 24h trigger pauses (15m → 1h → 24h) and repeat abuse results in a permanent ban.
+                <div
+                  className={`rounded-lg border px-3 py-2 text-[11px] ${
+                    availableUsdtBalance + 1e-8 < MIN_OFFER_USDT
+                      ? 'border-red-200 bg-red-50 text-red-800 dark:border-red-900/60 dark:bg-red-950/40 dark:text-red-200'
+                      : 'border-slate-200 bg-slate-50 text-slate-700 dark:border-slate-800 dark:bg-slate-950 dark:text-slate-300'
+                  }`}
+                >
+                  Your available <span className="font-semibold">USDT</span>:{' '}
+                  <span className="font-mono font-semibold tabular-nums">{availableUsdtBalance}</span>.{' '}
+                  {availableUsdtBalance + 1e-8 < MIN_OFFER_USDT ? (
+                    <span>
+                      Insufficient balance — the minimum to have is{' '}
+                      <strong>{MIN_OFFER_USDT} USDT</strong> to post a Buy offer. Deposit at least{' '}
+                      {MIN_OFFER_USDT} USDT in Wallet first.
+                    </span>
+                  ) : (
+                    <span>
+                      Your balance meets the <strong>{MIN_OFFER_USDT} USDT minimum</strong> and stays
+                      free in your wallet. Buyers have <span className="font-semibold">30 minutes</span>{' '}
+                      to pay from an account in their own name.
+                    </span>
+                  )}
                 </div>
               )}
 

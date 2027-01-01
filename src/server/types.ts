@@ -301,6 +301,11 @@ export interface EscrowOrderRecord {
   feeAmount: number;
   sellerServiceFeeRate?: number;
   sellerServiceFeeAmount?: number;
+  feeSplitPayer?: 'BUYER' | 'SELLER' | 'SPLIT_50_50';
+  buyerFeeShare?: number;
+  sellerFeeShare?: number;
+  buyerTotalDue?: number;
+  lockedAmount?: number;
   netRecipientAmount?: number;
   fiatEquivalentEtb?: number;
   paymentRail: PaymentRail;

@@ -186,12 +186,12 @@ export const LegalSupportModal: React.FC<LegalSupportModalProps> = ({
                 Quick Support Steps
               </div>
               <p>
-                If the other person delays payment, enters a wrong Telebirr/CBE reference, or asks you to release early:
+                If the other person delays payment, enters a wrong payment reference, or asks you to release early:
               </p>
               <ol className="list-decimal space-y-1.5 pl-4">
-                <li>Open your trade in <strong>My Trades</strong>.</li>
+                <li>Open your deal in <strong>My Deals</strong>.</li>
                 <li>Tap <strong>Report Scam / Freeze</strong> or <strong>Pause for Help</strong> to lock the money right away.</li>
-                <li>Post your bank transfer reference, SMS confirmation, or proof inside the trade chat.</li>
+                <li>Post your bank transfer, wire, or mobile money confirmation inside the protected chat.</li>
                 <li>Our support team reviews the saved record from both sides and sends the money fairly.</li>
               </ol>
               <p className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-[11px] dark:border-slate-700 dark:bg-slate-800/50">

@@ -1,9 +1,15 @@
 import express from 'express';
 import helmet from 'helmet';
+import { buildPcExtensionZip } from './extensionZip.ts';
 import { apiRouter } from './routes.ts';
 import { globalApiLimiter, securityFirewallMiddleware } from './security.ts';
 import { syncStateFromRemoteIfStale, syncStoreFromDisk } from './store.ts';
-import { isWalletTicketUsed, renderWalletConnectHtml, verifyWalletLinkTicket } from './walletBridge.ts';
+import {
+  isWalletTicketUsed,
+  renderWalletConnectHtml,
+  resolvePublicServerOrigin,
+  verifyWalletLinkTicket,
+} from './walletBridge.ts';
 
 export interface ExpressAppOptions {
   adminOnly?: boolean;
@@ -123,6 +129,20 @@ export function createExpressApp(options: ExpressAppOptions = {}) {
           { src: '/pwa-maskable-512x512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
         ],
       });
+    });
+    app.get('/api/download/pc-extension', (req, res) => {
+      try {
+        const resolved = resolvePublicServerOrigin(req);
+        const origin = resolved.origin || `${req.protocol}://${req.get('host') || ''}`;
+        const zipBuffer = buildPcExtensionZip(origin);
+        res.setHeader('Content-Type', 'application/zip');
+        res.setHeader('Content-Disposition', 'attachment; filename="ethio-escrow-pc-extension.zip"');
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('Content-Length', String(zipBuffer.length));
+        return res.status(200).send(zipBuffer);
+      } catch {
+        return res.status(404).json({ error: 'PC browser extension package is not available right now.' });
+      }
     });
   }
 

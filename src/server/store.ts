@@ -1255,8 +1255,10 @@ export async function createFundedEscrowAtomic(input: {
   return withUserLock(input.lockFunderId, async () => {
     await ensureInit();
     const { order, lockFunderId } = input;
+    const isP2P = order.nicheCategory === 'P2P_CRYPTO_EXCHANGE';
+    const requiredLock = isP2P ? order.amount : (order.buyerTotalDue ?? order.amount);
     const avail = state.claimableBalances[lockFunderId]?.[order.currency] || 0;
-    if (!Number.isFinite(order.amount) || order.amount <= 0 || avail + 1e-8 < order.amount) {
+    if (!Number.isFinite(requiredLock) || requiredLock <= 0 || avail + 1e-8 < requiredLock) {
       return { ok: false, available: avail };
     }
     if (!state.lockedBalances) state.lockedBalances = {};
@@ -1264,9 +1266,10 @@ export async function createFundedEscrowAtomic(input: {
     const locked = state.lockedBalances[lockFunderId]![order.currency] || 0;
     state.claimableBalances[lockFunderId]![order.currency] = Math.max(
       0,
-      Number((avail - order.amount).toFixed(8))
+      Number((avail - requiredLock).toFixed(8))
     );
-    state.lockedBalances[lockFunderId]![order.currency] = Number((locked + order.amount).toFixed(8));
+    state.lockedBalances[lockFunderId]![order.currency] = Number((locked + requiredLock).toFixed(8));
+    order.lockedAmount = requiredLock;
     order.fundingSource = 'DIRECT_LEDGER';
     order.custodyVerification = 'LEDGER_RESERVED';
     order.status = 'FUNDED';
@@ -1350,7 +1353,7 @@ export async function atomicReleaseEscrow(input: {
       live.fundingSource === 'OFFER_LOCKED' ||
       (live.fundingSource === 'DIRECT_LEDGER' && live.custodyVerification === 'LEDGER_RESERVED')
     ) {
-      consumeLockedBalanceInMemory(lockOwnerId, live.currency, live.amount);
+      consumeLockedBalanceInMemory(lockOwnerId, live.currency, live.lockedAmount ?? live.amount);
     }
     creditClaimableBalanceInMemory(recipientId, live.currency, payoutAmount);
     if (feeEntry && feeEntry.feeAmount > 0) {
@@ -1394,14 +1397,16 @@ export async function atomicResolveDisputeEscrow(input: {
     const funderId = isP2P ? live.sellerId : live.buyerId;
     const lockOwnerId = live.fundingSource === 'OFFER_LOCKED' ? live.sellerId : funderId;
 
+    const lockedTotal = live.lockedAmount ?? live.amount;
     if (
       live.fundingSource === 'OFFER_LOCKED' ||
       (live.fundingSource === 'DIRECT_LEDGER' && live.custodyVerification === 'LEDGER_RESERVED')
     ) {
-      consumeLockedBalanceInMemory(lockOwnerId, live.currency, live.amount);
+      consumeLockedBalanceInMemory(lockOwnerId, live.currency, lockedTotal);
     }
-    if (buyerShare > 0) {
-      creditClaimableBalanceInMemory(live.buyerId, live.currency, buyerShare);
+    const buyerFeeRefund = !isP2P ? Math.max(0, Number((lockedTotal - live.amount).toFixed(8))) : 0;
+    if (buyerShare + buyerFeeRefund > 0) {
+      creditClaimableBalanceInMemory(live.buyerId, live.currency, Number((buyerShare + buyerFeeRefund).toFixed(8)));
     }
     if (sellerShare > 0) {
       creditClaimableBalanceInMemory(live.sellerId, live.currency, sellerShare);
@@ -1466,7 +1471,7 @@ export async function atomicCancelOrRefundEscrow(input: {
     } else if (live.fundingSource === 'DIRECT_LEDGER' && live.custodyVerification === 'LEDGER_RESERVED') {
       // Only return funds that were actually deducted into lockedBalances — never mint phantom credits
       const locked = state.lockedBalances?.[funderId]?.[live.currency] || 0;
-      const toUnlock = Math.min(live.amount, locked);
+      const toUnlock = Math.min(live.lockedAmount ?? live.amount, locked);
       if (toUnlock > 0) {
         state.lockedBalances![funderId]![live.currency] = Math.max(
           0,

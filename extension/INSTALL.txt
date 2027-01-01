@@ -1,0 +1,13 @@
+Ethio-Escrow PC Browser Extension (Chrome / Edge / Brave / Opera)
+================================================================
+
+1. Unzip this folder somewhere permanent (for example, Documents/Ethio-Escrow-Extension).
+2. Open your browser and go to:
+   - Google Chrome:  chrome://extensions
+   - Microsoft Edge: edge://extensions
+   - Brave Browser:  brave://extensions
+3. Turn ON "Developer mode" (top-right toggle).
+4. Click "Load unpacked" and select this unzipped folder.
+5. Click the Extensions puzzle icon in the toolbar and Pin "Ethio-Escrow" for 1-click access anytime.
+
+Tip: On your first launch on this PC, click the Install icon in the browser address bar once so Ethio-Escrow runs in its own standalone desktop window.

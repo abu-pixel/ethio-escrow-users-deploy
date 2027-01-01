@@ -3,12 +3,15 @@ import {
   AlertTriangle,
   Check,
   Copy,
+  Download,
   KeyRound,
   Moon,
+  Puzzle,
   Sun,
   WifiOff,
   X,
 } from 'lucide-react';
+import { resolveApiUrl } from './lib/appRuntime.ts';
 import { DownloadAppGate } from './components/DownloadAppGate.tsx';
 import { P2PDeskView } from './components/P2PDeskView.tsx';
 import { UsersBrandMark } from './components/UsersBrandMark.tsx';
@@ -125,7 +128,12 @@ export default function App() {
   const cached = React.useMemo(() => readCachedPublicSnapshot(), []);
   const initialSession = React.useMemo(() => readPersistedSessionSync(), []);
 
-  const [activeTab, setActiveTab] = useState<AppTab>('p2p');
+  const [activeTab, setActiveTab] = useState<AppTab>(() => {
+    if (typeof window === 'undefined') return 'universal';
+    const raw = new URLSearchParams(window.location.search).get('tab');
+    const validTabs: AppTab[] = ['universal', 'vaults', 'transfers', 'p2p', 'help'];
+    return raw && validTabs.includes(raw as AppTab) ? (raw as AppTab) : 'universal';
+  });
   const [helpSubTab, setHelpSubTab] = useState<HelpSubTab>('selfhelp');
   const [walletSubView, setWalletSubView] = useState<{ view: 'receive' | 'send' | 'history'; seq: number }>({
     view: 'receive',
@@ -141,6 +149,7 @@ export default function App() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [legalModalOpen, setLegalModalOpen] = useState(false);
   const [legalInitialTab, setLegalInitialTab] = useState<LegalSectionTab>('privacy');
+  const [pcExtModalOpen, setPcExtModalOpen] = useState(false);
 
   // Persistent session hydrated immediately on boot; never cleared unless user signs out or server returns 401
   const [token, setToken] = useState<string | null>(initialSession.token);
@@ -460,7 +469,7 @@ export default function App() {
       <DownloadAppGate
         appName="Ethio-Escrow"
         shortName="EthioEscrow"
-        subtitle="Safe P2P crypto buy & sell with Telebirr, CBE, and 32 more Ethiopian banks"
+        subtitle="Global escrow protection for money transfers, goods, freelance milestones, domains, vehicles, real estate, and digital assets"
         brandMark={<UsersBrandMark className="h-7 w-7" />}
         isInstallable={isInstallable}
         isIOS={isIOS}
@@ -478,7 +487,7 @@ export default function App() {
         <div className="px-safe mx-auto flex h-14 max-w-7xl items-center justify-between gap-2 px-3 sm:h-16 sm:gap-4 sm:px-6 lg:gap-8">
           <button
             type="button"
-            onClick={() => setActiveTab('p2p')}
+            onClick={() => setActiveTab('universal')}
             className="font-display flex shrink-0 items-center gap-2 whitespace-nowrap text-base font-bold tracking-tight text-slate-900 dark:text-slate-100 sm:text-lg"
           >
             <UsersBrandMark className="h-7 w-7" />
@@ -527,12 +536,12 @@ export default function App() {
                 <strong className="font-semibold text-slate-900 dark:text-slate-200">
                   {resolvePublicDisplayName(user)}
                 </strong>{' '}
-                · {escrows.length} {escrows.length === 1 ? 'trade' : 'trades'}
+                · {escrows.length} {escrows.length === 1 ? 'deal' : 'deals'}
                 {arbitrationCases.length > 0 ? ` · ${arbitrationCases.length} open problem` : ''}
               </span>
             ) : (
               <span>
-                Safe P2P Crypto Buy &amp; Sell · Money is locked before you pay
+                Global Escrow Protection · Money, Goods, Services &amp; Digital Assets
               </span>
             )}
           </div>
@@ -668,7 +677,7 @@ export default function App() {
 
       {/* Main Content */}
       <main className="px-safe mx-auto max-w-7xl px-3 pb-[calc(5.75rem+env(safe-area-inset-bottom,0px))] pt-5 sm:px-6 sm:pt-6 md:pb-12">
-        {loadingPublic && offers.length === 0 ? (
+        {activeTab === 'p2p' && loadingPublic && offers.length === 0 ? (
           lazyFallback
         ) : (
           <Suspense fallback={lazyFallback}>
@@ -707,6 +716,14 @@ export default function App() {
                 token={token}
                 paymentConfig={paymentConfig}
                 claimableBalances={claimableBalances}
+                balanceBreakdown={balanceBreakdown}
+                hideBalances={hideBalances}
+                onToggleHideBalances={handleToggleHideBalances}
+                onOpenWalletAction={(view) => {
+                  setWalletSubView((prev) => ({ view, seq: prev.seq + 1 }));
+                  setActiveTab('transfers');
+                }}
+                onOpenExchange={() => setActiveTab('p2p')}
                 onRequireAuth={() => setAuthModalOpen(true)}
                 onEscrowCreated={handleOrderCreated}
               />
@@ -828,8 +845,16 @@ export default function App() {
         {/* Play Store Legal, Anti-Scam Policy & Account Deletion Footer */}
         <footer className="mt-12 border-t border-slate-200 pt-6 text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <span>Ethio-Escrow · Safe P2P Crypto &amp; Money Protection</span>
+            <span>Ethio-Escrow · Global Escrow &amp; Digital Asset Protection</span>
             <div className="flex flex-wrap items-center gap-4">
+              <button
+                type="button"
+                onClick={() => setPcExtModalOpen(true)}
+                className="inline-flex items-center gap-1 hover:text-emerald-700 hover:underline dark:hover:text-emerald-400"
+              >
+                <Puzzle className="h-3.5 w-3.5" />
+                PC Extension
+              </button>
               <button
                 type="button"
                 onClick={() => openLegal('privacy')}
@@ -926,6 +951,57 @@ export default function App() {
             inAppFeeRate={paymentConfig?.cryptoSellerFeeRate}
             externalFeeRate={paymentConfig?.externalTransferFeeRate}
           />
+        )}
+        {pcExtModalOpen && (
+          <div
+            className="pb-safe pt-safe fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-3 backdrop-blur-xs sm:p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="PC Browser Extension"
+          >
+            <div className="max-h-[90dvh] w-full max-w-md overflow-y-auto rounded-2xl border border-slate-200 bg-white p-5 shadow-xl dark:border-slate-800 dark:bg-slate-900">
+              <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-3 dark:border-slate-800">
+                <div className="flex items-center gap-2">
+                  <Puzzle className="h-5 w-5 text-emerald-700 dark:text-emerald-400" />
+                  <h2 className="font-display text-base font-bold text-slate-900 dark:text-slate-100">
+                    Install on PC (Browser Extension)
+                  </h2>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPcExtModalOpen(false)}
+                  aria-label="Close PC extension modal"
+                  className="flex min-h-[36px] min-w-[36px] items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <p className="mt-3 text-xs leading-relaxed text-slate-600 dark:text-slate-400">
+                Install <strong>Ethio-Escrow</strong> as a browser extension in Chrome, Edge, Brave, or Opera on Windows, macOS, or Linux to open your escrow agreements, wallet, and deals in one click or pin them in the side panel.
+              </p>
+              <a
+                href={resolveApiUrl('/api/download/pc-extension')}
+                download="ethio-escrow-pc-extension.zip"
+                className="mt-4 inline-flex min-h-[42px] w-full items-center justify-center gap-2 rounded-lg bg-emerald-700 px-4 py-2 text-xs font-semibold text-white transition-colors hover:bg-emerald-800"
+              >
+                <Download className="h-4 w-4" />
+                Download PC Browser Extension (.zip)
+              </a>
+              <ol className="mt-3 list-decimal space-y-1.5 pl-5 text-xs leading-relaxed text-slate-700 dark:text-slate-300">
+                <li>Unzip the downloaded folder somewhere permanent.</li>
+                <li>
+                  Open <span className="font-mono">chrome://extensions</span> (or{' '}
+                  <span className="font-mono">edge://extensions</span> /{' '}
+                  <span className="font-mono">brave://extensions</span>).
+                </li>
+                <li>Turn ON <strong>Developer mode</strong> (top right).</li>
+                <li>
+                  Click <strong>Load unpacked</strong>, select the unzipped folder, and pin{' '}
+                  <strong>Ethio-Escrow</strong>.
+                </li>
+              </ol>
+            </div>
+          </div>
         )}
       </Suspense>
     </div>
